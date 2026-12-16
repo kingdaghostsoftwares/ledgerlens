@@ -566,6 +566,58 @@ body {
   border-color: var(--red-border);
 }
 
+/* --- COLLAPSIBLE VERIFICATION AUDIT CARDS --- */
+.verify-toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap;
+  margin-bottom: 12px; padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.verify-summary-counts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.verify-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+.verify-card-mismatch {
+  border-color: var(--red-border);
+  border-left: 4px solid var(--red);
+}
+.verify-card-summary {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap;
+  padding: 11px 14px;
+  cursor: pointer;
+  list-style: none;
+  background: var(--surface-alt);
+  user-select: none;
+}
+.verify-card-summary::-webkit-details-marker { display: none; }
+.verify-card-summary:hover { background: var(--primary-soft); }
+.verify-card-title {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  min-width: 0; flex: 1; overflow-wrap: anywhere;
+}
+.verify-card-title::before {
+  content: "▶";
+  font-size: 10px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+  display: inline-block;
+  margin-right: 2px;
+}
+.verify-card[open] > .verify-card-summary .verify-card-title::before {
+  transform: rotate(90deg);
+}
+.verify-card-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.verify-card-body {
+  padding: 12px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
 .toast {
   position: fixed; bottom: 20px; right: 20px; z-index: 120;
   background: var(--navy-900); color: #fff; padding: 10px 16px;

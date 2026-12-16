@@ -1645,22 +1645,97 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Verification modal
+  // Verification modal (collapsible cards, Mismatches sorted first and expanded by default)
+  const verifyBody = document.getElementById("verifyModalBody");
+  verifyBody.addEventListener("click", (e) => {
+    const jumpBtn = e.target.closest("button[data-jump-file]");
+    if (jumpBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      jumpToMismatchFilter(jumpBtn.dataset.jumpFile || "");
+      return;
+    }
+    if (e.target.closest("#btnExpandAllVerify")) {
+      verifyBody.querySelectorAll("details.verify-card").forEach((d) => { d.open = true; });
+    } else if (e.target.closest("#btnCollapseAllVerify")) {
+      verifyBody.querySelectorAll("details.verify-card").forEach((d) => { d.open = false; });
+    }
+  });
+
   document.getElementById("btnVerifyBadge").addEventListener("click", () => {
-    const stmts = state.data.statements;
-    document.getElementById("verifyModalBody").innerHTML = stmts.map((s) => `
-      <div class="card" style="margin-bottom:12px">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-          <h4 style="margin:0">${esc(s.source_file)} (${esc(s.account_label || s.bank_name)}) — <span class="${s.is_excluded ? "hint" : (s.is_verified ? "text-green" : "text-red")}">${s.is_excluded ? "EXCLUDED" : (s.is_verified ? "100% VERIFIED" : "MISMATCH")}</span></h4>
-          ${!s.is_excluded && !s.is_verified ? `<button class="btn btn-primary btn-sm" onclick="jumpToMismatchFilter('${esc(s.source_file)}')">Review Mismatches in All Transactions →</button>` : ""}
+    const rawStmts = (state.data && state.data.statements) || [];
+    if (!rawStmts.length) {
+      verifyBody.innerHTML = `<p class="hint">No statements loaded yet.</p>`;
+      document.getElementById("verifyModal").classList.remove("hidden");
+      return;
+    }
+
+    const rankOf = (s) => (s.is_excluded ? 2 : (s.is_verified ? 1 : 0));
+    const sortedStmts = rawStmts.slice().sort((a, b) => {
+      const ra = rankOf(a);
+      const rb = rankOf(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0) {
+        const ea = (a.balance_errors && a.balance_errors.length) || 0;
+        const eb = (b.balance_errors && b.balance_errors.length) || 0;
+        if (ea !== eb) return eb - ea;
+      }
+      return String(a.source_file || "").localeCompare(String(b.source_file || ""));
+    });
+
+    const mismatchCnt = sortedStmts.filter((s) => !s.is_excluded && !s.is_verified).length;
+    const verifiedCnt = sortedStmts.filter((s) => !s.is_excluded && s.is_verified).length;
+    const excludedCnt = sortedStmts.filter((s) => s.is_excluded).length;
+
+    const toolbarHtml = `
+      <div class="verify-toolbar">
+        <div class="verify-summary-counts">
+          ${mismatchCnt ? `<span class="tag badge-mismatch">${mismatchCnt} Mismatch</span>` : ""}
+          <span class="tag status-tallied">${verifiedCnt} Verified</span>
+          ${excludedCnt ? `<span class="tag status-excluded">${excludedCnt} Excluded</span>` : ""}
+          <span class="hint">Click any statement header to expand or collapse details.</span>
         </div>
-        <p class="hint">${esc(s.verification_mode)} • ${s.txn_count} txns • Withdrawals: ${fmtINR(s.computed_withdrawals)} (Printed: ${fmtINR(s.expected_withdrawals)}) • Deposits: ${fmtINR(s.computed_deposits)} (Printed: ${fmtINR(s.expected_deposits)}) • Closing: ${fmtINR(s.closing_balance)}</p>
-        ${s.balance_errors && s.balance_errors.length ? `<div class="suggestions-banner" style="background:var(--red-bg);border-color:var(--red-border);color:var(--red);margin:8px 0"><strong>Balance Mismatch Details (${s.balance_errors.length}):</strong><ul style="margin:4px 0 0;padding-left:18px">${s.balance_errors.slice(0, 10).map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
-        ${s.page_checks.length ? `<table class="data-table"><thead><tr><th>Page</th><th class="num">Computed W</th><th class="num">Printed W</th><th class="num">Computed D</th><th class="num">Printed D</th><th class="num">Closing Bal</th><th>Status</th></tr></thead><tbody>` +
-          s.page_checks.map((pc) => `<tr><td>Page ${pc.page_no}</td><td class="num">${fmtINR(pc.computed_w)}</td><td class="num">${fmtINR(pc.expected_w)}</td><td class="num">${fmtINR(pc.computed_d)}</td><td class="num">${fmtINR(pc.expected_d)}</td><td class="num">${fmtINR(pc.closing_balance)}</td><td><span class="tag ${pc.ok ? "status-tallied" : "status-paid"}">${pc.ok ? "OK" : "FAIL"}</span></td></tr>`).join("") +
-          `</tbody></table>` : ""}
+        <div style="display:flex;gap:6px">
+          <button type="button" id="btnExpandAllVerify" class="btn btn-secondary btn-xs">Expand All</button>
+          <button type="button" id="btnCollapseAllVerify" class="btn btn-secondary btn-xs">Collapse All</button>
+        </div>
       </div>
-    `).join("") || `<p class="hint">No statements loaded yet.</p>`;
+    `;
+
+    const cardsHtml = sortedStmts.map((s) => {
+      const isMismatch = !s.is_excluded && !s.is_verified;
+      const errCount = (s.balance_errors && s.balance_errors.length) || 0;
+      const statusCls = s.is_excluded ? "status-excluded" : (s.is_verified ? "status-tallied" : "badge-mismatch");
+      const statusTxt = s.is_excluded ? "EXCLUDED" : (s.is_verified ? "100% VERIFIED" : `MISMATCH${errCount ? ` (${errCount})` : ""}`);
+      const sortedPages = (s.page_checks || []).slice().sort((a, b) => {
+        if (Boolean(a.ok) !== Boolean(b.ok)) return a.ok ? 1 : -1;
+        return Number(a.page_no) - Number(b.page_no);
+      });
+
+      return `
+        <details class="verify-card ${isMismatch ? "verify-card-mismatch" : ""}" ${isMismatch ? "open" : ""}>
+          <summary class="verify-card-summary">
+            <span class="verify-card-title">
+              <strong>${esc(s.source_file)}</strong>
+              <span class="hint">(${esc(s.account_label || s.bank_name)} • ${s.txn_count} txns)</span>
+            </span>
+            <span class="verify-card-actions">
+              <span class="tag ${statusCls}">${esc(statusTxt)}</span>
+              ${isMismatch ? `<button type="button" class="btn btn-primary btn-xs" data-jump-file="${esc(s.source_file)}">Review Mismatches →</button>` : ""}
+            </span>
+          </summary>
+          <div class="verify-card-body">
+            <p class="hint" style="margin-top:0">${esc(s.verification_mode)} • Withdrawals: ${fmtINR(s.computed_withdrawals)} (Printed: ${fmtINR(s.expected_withdrawals)}) • Deposits: ${fmtINR(s.computed_deposits)} (Printed: ${fmtINR(s.expected_deposits)}) • Closing: ${fmtINR(s.closing_balance)}</p>
+            ${errCount ? `<div class="suggestions-banner" style="background:var(--red-bg);border-color:var(--red-border);color:var(--red);margin:8px 0"><strong>Balance Mismatch Details (${errCount}):</strong><ul style="margin:4px 0 0;padding-left:18px">${s.balance_errors.slice(0, 10).map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
+            ${sortedPages.length ? `<table class="data-table"><colgroup><col style="width:12%"/><col style="width:15%"/><col style="width:15%"/><col style="width:15%"/><col style="width:15%"/><col style="width:18%"/><col style="width:10%"/></colgroup><thead><tr><th>Page</th><th class="num">Computed W</th><th class="num">Printed W</th><th class="num">Computed D</th><th class="num">Printed D</th><th class="num">Closing Bal</th><th>Status</th></tr></thead><tbody>` +
+              sortedPages.map((pc) => `<tr class="${pc.ok ? "" : "row-mismatch"}"><td>Page ${pc.page_no}</td><td class="num">${fmtINR(pc.computed_w)}</td><td class="num">${fmtINR(pc.expected_w)}</td><td class="num">${fmtINR(pc.computed_d)}</td><td class="num">${fmtINR(pc.expected_d)}</td><td class="num">${fmtINR(pc.closing_balance)}</td><td><span class="tag ${pc.ok ? "status-tallied" : "badge-mismatch"}">${pc.ok ? "OK" : "FAIL"}</span></td></tr>`).join("") +
+              `</tbody></table>` : ""}
+          </div>
+        </details>
+      `;
+    }).join("");
+
+    verifyBody.innerHTML = toolbarHtml + cardsHtml;
     document.getElementById("verifyModal").classList.remove("hidden");
   });
 
