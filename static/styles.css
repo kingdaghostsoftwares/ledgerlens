@@ -550,6 +550,19 @@ body {
 .modal-body { padding: 16px; }
 .modal-actions { margin-top: 14px; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .merge-list { background: var(--surface-alt); padding: 10px 26px; border-radius: 6px; border: 1px solid var(--border); }
+.toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.merge-chips {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  background: var(--surface-alt); padding: 10px; border-radius: 7px;
+  border: 1px solid var(--border); margin-bottom: 12px; max-height: 150px; overflow-y: auto;
+}
+.merge-chip {
+  padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  background: var(--surface); border: 1px solid var(--border-strong); color: var(--text);
+  cursor: pointer; transition: all 0.12s ease;
+}
+.merge-chip:hover { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
+.merge-chip.active { background: var(--primary); border-color: var(--primary); color: #fff; }
 
 .edit-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .bal-calc-preview {

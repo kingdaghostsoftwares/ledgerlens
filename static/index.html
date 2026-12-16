@@ -130,7 +130,9 @@
           <button class="pill" data-pfilter="TALLIED">Tallied (Diff = 0)</button>
         </div>
         <div class="toolbar-right">
-          <button id="btnMergeSelected" class="btn btn-primary hidden">Merge Selected Parties (0)</button>
+          <input type="search" id="inpPartyQuickSearch" class="control control-sm" style="min-width:195px" placeholder="Filter parties to merge..." />
+          <button id="btnClearPartySelection" class="btn btn-secondary btn-sm hidden">Clear</button>
+          <button id="btnMergeSelected" class="btn btn-primary btn-sm hidden">Merge Selected Parties (0)</button>
         </div>
       </div>
 
@@ -444,7 +446,10 @@
           <h2 id="drawerPartyName">PARTY NAME</h2>
           <span id="drawerCategory" class="tag">Third Party</span>
         </div>
-        <button id="btnCloseDrawer" class="btn btn-icon-light" title="Close (Esc)">✕</button>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button id="btnMergeSingleParty" class="btn btn-sm btn-topbar" title="Merge this party into another or rename">Merge / Rename</button>
+          <button id="btnCloseDrawer" class="btn btn-icon-light" title="Close (Esc)">✕</button>
+        </div>
       </div>
       <div class="drawer-kpis">
         <div><small>Deposits (In)</small><strong id="drawerIn" class="text-green">₹0.00</strong></div>
@@ -585,14 +590,16 @@
   <div id="mergeModal" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>Merge Selected Parties</h3>
+        <h3>Merge / Rename Parties</h3>
         <button class="btn btn-sm btn-ghost modal-close">✕</button>
       </div>
       <div class="modal-body">
-        <p>Selected variant names to combine:</p>
-        <ul id="mergeSourcesList" class="merge-list"></ul>
-        <label for="inpMergeCanonical"><strong>Canonical Party Name:</strong></label>
-        <input type="text" id="inpMergeCanonical" class="control" style="width:100%;margin-top:6px" />
+        <p style="margin-top:0">Selected party name(s) (click a chip to use as target name):</p>
+        <div id="mergeSourcesList" class="merge-chips"></div>
+        <label for="inpMergeCanonical"><strong>Target Unified Party Name:</strong></label>
+        <input type="text" id="inpMergeCanonical" list="allPartiesDatalist" class="control" style="width:100%;margin-top:6px" placeholder="Type to search existing parties or enter new name..." />
+        <datalist id="allPartiesDatalist"></datalist>
+        <p class="hint" style="margin:6px 0 0">Pick a chip above, select an existing party from autocomplete, or type any new unified Party Name.</p>
         <div class="modal-actions">
           <button class="btn btn-secondary modal-close">Cancel</button>
           <button id="btnConfirmMerge" class="btn btn-primary">Confirm Merge</button>

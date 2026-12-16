@@ -18,6 +18,7 @@ const state = {
   partyFilter: "THIRD_PARTY",
   ycFilter: "THIRD_PARTY",
   txnFilter: "ALL",
+  partyQuickSearch: "",
   partySort: { key: "volume", dir: -1 },
   selectedParties: new Set(),
   drawerParty: null,
@@ -396,6 +397,11 @@ function renderPartyTally() {
   else if (state.partyFilter === "NEEDS_REMARK") rows = rows.filter((r) => r.entity_group === "THIRD_PARTY" && r.abs_net_difference >= 100000 && !(r.remark || "").trim());
   else if (state.partyFilter === "TALLIED") rows = rows.filter((r) => r.entity_group === "THIRD_PARTY" && r.status === "Tallied");
 
+  const pq = (state.partyQuickSearch || "").trim().toLowerCase();
+  if (pq) {
+    rows = rows.filter((r) => r.party_name.toLowerCase().includes(pq) || (r.remark || "").toLowerCase().includes(pq));
+  }
+
   const sk = state.partySort.key;
   const sd = state.partySort.dir;
   rows.sort((a, b) => {
@@ -451,14 +457,50 @@ function renderPartyTally() {
     label: "parties",
     onPage: (p) => { state.partyPage = p; renderPartyTally(); },
   });
+  const chkAll = document.getElementById("chkAllParties");
+  if (chkAll) {
+    chkAll.checked = pageRows.length > 0 && pageRows.every((p) => state.selectedParties.has(p.party_name));
+  }
   updateMergeButton();
 }
 
 function updateMergeButton() {
   const btn = document.getElementById("btnMergeSelected");
+  const clr = document.getElementById("btnClearPartySelection");
   const n = state.selectedParties.size;
-  btn.classList.toggle("hidden", n < 2);
-  btn.textContent = `Merge Selected Parties (${n})`;
+  btn.classList.toggle("hidden", n < 1);
+  if (clr) clr.classList.toggle("hidden", n < 1);
+  btn.textContent = n === 1 ? "Rename / Merge Into... (1)" : `Merge Selected Parties (${n})`;
+}
+
+function openManualMergeModal(partiesArr) {
+  const arr = (partiesArr || []).filter(Boolean);
+  if (!arr.length) return;
+  state.selectedParties = new Set(arr);
+  updateMergeButton();
+
+  const tallies = (state.data && state.data.party_tallies) || [];
+  const countMap = new Map(tallies.map((p) => [p.party_name, p.txn_count || 0]));
+  const sortedByCount = arr.slice().sort((a, b) => (countMap.get(b) || 0) - (countMap.get(a) || 0) || a.length - b.length);
+  const defaultCanonical = sortedByCount[0] || arr[0];
+
+  const dl = document.getElementById("allPartiesDatalist");
+  if (dl) {
+    dl.innerHTML = tallies.map((p) => `<option value="${esc(p.party_name)}"></option>`).join("");
+  }
+
+  const chipsEl = document.getElementById("mergeSourcesList");
+  chipsEl.innerHTML = arr.map((x) => `
+    <button type="button" class="merge-chip ${x === defaultCanonical ? "active" : ""}" data-chip-name="${esc(x)}">
+      ${esc(x)} (${countMap.get(x) || 0})
+    </button>
+  `).join("");
+
+  const inp = document.getElementById("inpMergeCanonical");
+  inp.value = defaultCanonical;
+  document.getElementById("mergeModal").classList.remove("hidden");
+  inp.focus();
+  inp.select();
 }
 
 function renderYearlyComparison() {
@@ -1538,6 +1580,20 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  const inpPartySearch = document.getElementById("inpPartyQuickSearch");
+  if (inpPartySearch) {
+    inpPartySearch.addEventListener("input", (e) => {
+      state.partyQuickSearch = e.target.value;
+      state.partyPage = 1;
+      renderPartyTally();
+    });
+  }
+
+  document.getElementById("btnClearPartySelection").addEventListener("click", () => {
+    state.selectedParties.clear();
+    renderPartyTally();
+  });
+
   document.getElementById("chkAllParties").addEventListener("change", (e) => {
     document.querySelectorAll(".party-chk").forEach((c) => {
       c.checked = e.target.checked;
@@ -1548,20 +1604,39 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("btnMergeSelected").addEventListener("click", () => {
-    const arr = Array.from(state.selectedParties);
-    document.getElementById("mergeSourcesList").innerHTML = arr.map((x) => `<li>${esc(x)}</li>`).join("");
-    document.getElementById("inpMergeCanonical").value = arr[0] || "";
-    document.getElementById("mergeModal").classList.remove("hidden");
+    openManualMergeModal(Array.from(state.selectedParties));
+  });
+
+  document.getElementById("mergeSourcesList").addEventListener("click", (e) => {
+    const chip = e.target.closest("button[data-chip-name]");
+    if (!chip) return;
+    const val = chip.dataset.chipName || "";
+    document.getElementById("inpMergeCanonical").value = val;
+    document.querySelectorAll("#mergeSourcesList .merge-chip").forEach((c) => {
+      c.classList.toggle("active", c === chip);
+    });
+  });
+
+  document.getElementById("btnMergeSingleParty").addEventListener("click", () => {
+    const party = state.drawerParty;
+    if (!party) return;
+    closePartyDrawer();
+    openManualMergeModal([party]);
   });
 
   document.getElementById("btnConfirmMerge").addEventListener("click", async () => {
-    const canonical = document.getElementById("inpMergeCanonical").value.trim();
-    if (!canonical) return;
+    const canonical = document.getElementById("inpMergeCanonical").value.trim().toUpperCase();
+    const sources = Array.from(state.selectedParties);
+    if (!canonical || !sources.length) return;
+    if (sources.length === 1 && sources[0] === canonical) {
+      document.getElementById("mergeModal").classList.add("hidden");
+      return;
+    }
     const qs = buildFilterQuery() + "&include_state=1";
     const res = await fetch("/api/rules/merge?" + qs, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sources: Array.from(state.selectedParties), canonical }),
+      body: JSON.stringify({ sources, canonical }),
     });
     const out = await res.json();
     state.selectedParties.clear();

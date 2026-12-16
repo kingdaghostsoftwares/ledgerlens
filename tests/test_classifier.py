@@ -70,6 +70,27 @@ class TestClassifier(unittest.TestCase):
         self.assertEqual(sbi_chq.channel, "CHEQUE TRANSFER")
         self.assertEqual(sbi_chq.raw_party, "SWASTIK EARTHMOVERS")
 
+        sib_m1 = classify_transaction(_mk_raw("TO:SIBLH24108342740:MSTC LIMITED", withdrawal="100000.00"))
+        sib_m2 = classify_transaction(_mk_raw("TO:SIBLH24292415531:MSTC LIMITED MEGHALAYA CO", withdrawal="200000.00"))
+        sib_m3 = classify_transaction(_mk_raw("TO:SIBLH23311477304:MSTC LIMITED", withdrawal="150000.00"))
+        self.assertEqual(sib_m1.raw_party, "MSTC LIMITED")
+        self.assertEqual(sib_m2.raw_party, "MSTC LIMITED MEGHALAYA CO")
+        self.assertEqual(sib_m3.raw_party, "MSTC LIMITED")
+        self.assertEqual(sib_m1.reference_no, "SIBLH24108342740")
+
+        sib_ep1 = classify_transaction(_mk_raw("TO:SIBLH24073494534:EPHIYOO MUKHIM", withdrawal="50000.00"))
+        sib_ep2 = classify_transaction(_mk_raw("EPHIYOO MUKHIM", withdrawal="50000.00"))
+        self.assertEqual(sib_ep1.raw_party, "EPHIYOO MUKHIM")
+        self.assertEqual(sib_ep2.raw_party, "EPHIYOO MUKHIM")
+
+        sib_ken = classify_transaction(_mk_raw("TO:SIBLH24143316823:KENNY KHARKONGOR", withdrawal="25000.00"))
+        self.assertEqual(sib_ken.raw_party, "KENNY KHARKONGOR")
+
+        sib_ret = classify_transaction(_mk_raw("RETURN AGAINST RTGS TRANSFER : SIBLH24219407231", deposit="100000.00"))
+        self.assertEqual(sib_ret.channel, "RTGS")
+        self.assertEqual(sib_ret.reference_no, "SIBLH24219407231")
+        self.assertEqual(sib_ret.raw_party, "RTGS RETURN (SIBLH24219407231)")
+
     def test_cash_branch_segregation(self):
         home1 = classify_transaction(_mk_raw("BY CASH BR:SHILLONG", deposit="500000.00"), home_branch="SHILLONG")
         home2 = classify_transaction(_mk_raw("BY CASH:Initial payment on 13-06-2022", deposit="10500.00"), home_branch="SHILLONG")

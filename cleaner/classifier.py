@@ -108,7 +108,11 @@ def _is_ref_or_code_token(token: str) -> bool:
     u = token.upper().strip()
     if re.match(r"^[A-Z]{4}0[A-Z0-9]{6}$", u):
         return True
-    if u in ("CR", "DR", "INWARD", "OUTWARD", "INW", "OUT", "NA", "NEFT", "RTGS", "SIBL", "HDFC", "ICIC", "SBIN"):
+    if u in (
+        "CR", "DR", "INWARD", "OUTWARD", "INW", "OUT", "NA",
+        "NEFT", "RTGS", "IMPS", "SIBL", "HDFC", "ICIC", "SBIN",
+        "TO", "FROM", "BY", "TRF", "TFR", "TRANSFER", "RETURN",
+    ):
         return True
     digit_count = sum(1 for ch in u if ch.isdigit())
     if digit_count >= 4:
@@ -119,12 +123,13 @@ def _is_ref_or_code_token(token: str) -> bool:
 def _extract_rtgs_neft_party(rest: str) -> tuple[str, str]:
     """Extract counterparty and reference from RTGS/NEFT narration variants."""
     cleaned = _clean_spaces(rest)
-    if "/" in cleaned:
-        parts = [p.strip() for p in cleaned.split("/") if p.strip()]
-        candidates = [p for p in parts if not _is_ref_or_code_token(p)]
-        ref = next((p for p in parts if sum(1 for c in p if c.isdigit()) >= 6), "")
-        party = candidates[0] if candidates else parts[-1]
-        return party.upper(), ref
+    for sep in ("/", ":", "*"):
+        if sep in cleaned:
+            parts = [p.strip() for p in cleaned.split(sep) if p.strip()]
+            candidates = [p for p in parts if not _is_ref_or_code_token(p)]
+            ref = next((p for p in parts if sum(1 for c in p if c.isdigit()) >= 6), "")
+            party = candidates[0] if candidates else parts[-1]
+            return party.upper(), ref
     if "-" in cleaned and not cleaned.startswith("-"):
         parts = [p.strip() for p in cleaned.split("-") if p.strip()]
         candidates = [p for p in parts if not _is_ref_or_code_token(p)]
@@ -359,11 +364,12 @@ def classify_transaction(
         if m_cmp:
             reference_no = m_cmp.group(1)
 
-    elif sbi_body and re.match(r"^(NEFT|RTGS)\*", sbi_up):
-        parts = [seg.strip() for seg in sbi_body.split("*") if seg.strip()]
+    elif (sbi_body and re.match(r"^(NEFT|RTGS)\*", sbi_up)) or re.match(r"^(NEFT|RTGS)\*", up):
+        star_body = sbi_body or p
+        parts = [seg.strip() for seg in star_body.split("*") if seg.strip()]
         channel = parts[0].upper()
         reference_no = re.sub(r"\s+", "", parts[2]) if len(parts) > 2 else ""
-        party_cand = _clean_spaces(parts[3]).upper() if len(parts) > 3 else sbi_up
+        party_cand = _clean_spaces(parts[3]).upper() if len(parts) > 3 else (sbi_up or up)
         raw_party = party_cand
         if len(parts) > 4:
             sub_tag = _clean_spaces(parts[4])
@@ -588,6 +594,43 @@ def classify_transaction(
             else:
                 channel = "MOB"
                 raw_party = up
+
+    # 12b. Return / Reversal RTGS / NEFT / IMPS narrations (e.g. RETURN AGAINST RTGS TRANSFER : SIBLH24219407231)
+    elif re.match(r"^RETURN\s+AGAINST\s+(RTGS|NEFT|IMPS)\s+TRANSFER\s*[:/\-\s]+([A-Z0-9]+)(.*)$", p, re.IGNORECASE):
+        m_ret = re.match(r"^RETURN\s+AGAINST\s+(RTGS|NEFT|IMPS)\s+TRANSFER\s*[:/\-\s]+([A-Z0-9]+)(.*)$", p, re.IGNORECASE)
+        channel = m_ret.group(1).upper()
+        reference_no = m_ret.group(2).upper()
+        sub_tag = "Return / Reversal"
+        trail = _clean_spaces(m_ret.group(3).lstrip(":/- ")).upper()
+        if trail and not _is_ref_or_code_token(trail):
+            raw_party = trail
+        else:
+            raw_party = f"{channel} RETURN ({reference_no})"
+
+    # 12c. Colon-delimited bank UTR prefixes (e.g. TO:SIBLH24108342740:MSTC LIMITED)
+    elif re.match(r"^(?:TO|FROM|BY)\s*:\s*([A-Z0-9]{6,})\s*:\s*(.+)$", p, re.IGNORECASE) and (
+        sum(1 for ch in re.match(r"^(?:TO|FROM|BY)\s*:\s*([A-Z0-9]{6,})\s*:\s*(.+)$", p, re.IGNORECASE).group(1) if ch.isdigit()) >= 4
+    ):
+        m_utr = re.match(r"^(?:TO|FROM|BY)\s*:\s*([A-Z0-9]{6,})\s*:\s*(.+)$", p, re.IGNORECASE)
+        utr = m_utr.group(1).upper()
+        party_part = _clean_spaces(m_utr.group(2)).upper()
+        reference_no = utr
+        channel = "RTGS" if ("RTGS" in utr or utr.startswith("SIBLH")) else ("NEFT" if "NEFT" in utr else "BANK TRANSFER")
+        raw_party = party_part
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            is_contra = True
+            raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
+
+    # 12d. Leading TO:/FROM:/BY: wrapper without UTR (e.g. TO:EPHIYOO MUKHIM)
+    elif re.match(r"^(?:TO|FROM|BY)\s*:\s*([^:]+)$", p, re.IGNORECASE):
+        m_wrap = re.match(r"^(?:TO|FROM|BY)\s*:\s*([^:]+)$", p, re.IGNORECASE)
+        channel = "CHEQUE" if raw.chq_no else "BANK TRANSFER"
+        raw_party = _clean_spaces(m_wrap.group(1)).upper()
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            is_contra = True
+            raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
 
     # 13. SELF Cheque & Plain Counterparty Names
     elif up == "SELF":

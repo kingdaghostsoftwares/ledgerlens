@@ -328,6 +328,59 @@ class TestMismatchEditAndMerge(unittest.TestCase):
             finally:
                 srv.shutdown()
 
+    def test_sib_utr_stripping_mstc_automerge_and_manual_single_party_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = app_mod.create_workspace(data_dir=td, clean_start=True)
+            srv = make_server("127.0.0.1", 0, app_mod.create_app(ws))
+            port = srv.server_port
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+
+            try:
+                _http_json(f"{base}/api/clients", "POST", {"name": "SIB UTR Client"})
+                csv_bytes = (
+                    "Date,Particulars,Withdrawal,Deposit,Balance\n"
+                    "01-04-2024,TO:SIBLH24108342740:MSTC LIMITED,1000.00,,9000.00\n"
+                    "02-04-2024,TO:SIBLH24292415531:MSTC LIMITED MEGHALAYA CO,2000.00,,7000.00\n"
+                    "03-04-2024,TO:SIBLH23311477304:MSTC LIMITED,1500.00,,5500.00\n"
+                    "04-04-2024,MSTC LTD,500.00,,5000.00\n"
+                    "05-04-2024,TO:SIBLH24073494534:EPHIYOO MUKHIM,300.00,,4700.00\n"
+                    "06-04-2024,EPHIYOO MUKHIM,200.00,,4500.00\n"
+                    "07-04-2024,RETURN AGAINST RTGS TRANSFER : SIBLH24219407231,,1000.00,5500.00\n"
+                ).encode("utf-8")
+                mapping = {
+                    "header_row_index": 0,
+                    "column_map": {"date": 0, "particulars": 1, "withdrawal": 2, "deposit": 3, "balance": 4},
+                    "bank_name": "South Indian Bank",
+                    "account_type": "CURRENT",
+                }
+                st_code, _ = _upload_multipart(base, "sib_utr.csv", csv_bytes, mapping)
+                self.assertEqual(st_code, 200)
+
+                _, state_res = _http_json(f"{base}/api/state?scope=all")
+                parties = {p["party_name"]: p for p in state_res["party_tallies"]}
+                # All 4 MSTC variants must auto-merge into ONE party, and both Ephiyoo Mukhim rows into ONE party
+                mstc_parties = [k for k in parties if "MSTC" in k]
+                self.assertEqual(len(mstc_parties), 1, mstc_parties)
+                self.assertEqual(parties[mstc_parties[0]]["txn_count"], 4)
+                self.assertIn("EPHIYOO MUKHIM", parties)
+                self.assertEqual(parties["EPHIYOO MUKHIM"]["txn_count"], 2)
+                self.assertIn("RTGS RETURN (SIBLH24219407231)", parties)
+
+                # Manual single-party merge: merge the RTGS return entry into MSTC's unified party
+                mstc_name = mstc_parties[0]
+                _, man_res = _http_json(
+                    f"{base}/api/rules/merge?scope=all&include_state=1",
+                    "POST",
+                    {"sources": ["RTGS RETURN (SIBLH24219407231)"], "canonical": mstc_name},
+                )
+                self.assertTrue(man_res["ok"])
+                parties2 = {p["party_name"]: p for p in man_res["state"]["party_tallies"]}
+                self.assertNotIn("RTGS RETURN (SIBLH24219407231)", parties2)
+                self.assertEqual(parties2[mstc_name]["txn_count"], 5)
+            finally:
+                srv.shutdown()
+
     def test_6000_txns_single_merge_under_100ms_and_progress_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = app_mod.create_workspace(data_dir=td, clean_start=True)

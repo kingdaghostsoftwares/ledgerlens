@@ -301,11 +301,50 @@ def _strip_alnum(s: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", s.upper())
 
 
-def _score_name_pair(a: str, b: str, sa: str, sb: str, pre_ratio: int | None = None) -> tuple[int, str]:
+_HONORIFIC_PREFIX_RE = re.compile(r"^(?:M/S|MS|MR|MRS|SHRI|SMT|DR)\.?\s+", re.IGNORECASE)
+_LEGAL_SUFFIX_RE = re.compile(
+    r"\b(?:PRIVATE\s+LIMITED|PVT\.?\s*LTD\.?|LIMITED|LTD\.?|LLP|COMPANY|CO\.?|ENTERPRISES|ENTERPRISE|CORPORATION|CORP\.?)\b",
+    re.IGNORECASE,
+)
+
+
+def _core_party_key(name: str) -> tuple[str, bool]:
+    """Return (alnum_core_name, had_legal_suffix) after stripping titles & legal entity suffixes."""
+    s = re.sub(r"\s+", " ", name.upper()).strip()
+    s = _HONORIFIC_PREFIX_RE.sub("", s).strip()
+    s_no_suf = _LEGAL_SUFFIX_RE.sub(" ", s)
+    had_suffix = s_no_suf != s
+    return _strip_alnum(s_no_suf), had_suffix
+
+
+def _is_multiword_prefix_match(a: str, b: str, sa: str, sb: str) -> bool:
+    if min(len(sa), len(sb)) < 8:
+        return False
+    shorter = a if len(sa) <= len(sb) else b
+    if len(shorter.split()) < 2:
+        return False
+    return sa.startswith(sb) or sb.startswith(sa)
+
+
+def _score_name_pair(
+    a: str,
+    b: str,
+    sa: str,
+    sb: str,
+    pre_ratio: int | None = None,
+    core_a: tuple[str, bool] | None = None,
+    core_b: tuple[str, bool] | None = None,
+) -> tuple[int, str]:
     if sa == sb:
         return 100, "Exact match ignoring spaces"
     if min(len(sa), len(sb)) >= 10 and (sa.startswith(sb) or sb.startswith(sa)):
         return 95, "Truncated name prefix match"
+    ca, has_suf_a = core_a if core_a is not None else _core_party_key(a)
+    cb, has_suf_b = core_b if core_b is not None else _core_party_key(b)
+    if ca and ca == cb and (len(ca) >= 6 or (len(ca) >= 4 and has_suf_a and has_suf_b)):
+        return 96, "Same business name (suffix/title normalized)"
+    if _is_multiword_prefix_match(a, b, sa, sb):
+        return 93, "Same party name with branch/location suffix"
     # Fast length-ratio pre-filter: token_sort_ratio cannot reach 84% if lengths differ by > ~28%
     if pre_ratio is None:
         la, lb = len(a), len(b)
@@ -339,6 +378,7 @@ def find_merge_suggestions(
             continue
 
         stripped = [_strip_alnum(name) for name in names]
+        cores = [_core_party_key(name) for name in names]
 
         if n <= 250:
             mat = process.cdist(names, names, scorer=fuzz.token_sort_ratio, score_cutoff=84)
@@ -347,13 +387,22 @@ def find_merge_suggestions(
                 sa = stripped[i]
                 if not sa:
                     continue
+                ca, has_suf_a = cores[i]
                 row_scores = mat[i]
                 for j in range(i + 1, n):
                     sb = stripped[j]
                     if not sb:
                         continue
                     sc = int(row_scores[j])
-                    if sc >= 84 or sa == sb or (min(len(sa), len(sb)) >= 10 and (sa.startswith(sb) or sb.startswith(sa))):
+                    cb, has_suf_b = cores[j]
+                    same_core = bool(ca and ca == cb and (len(ca) >= 6 or (len(ca) >= 4 and has_suf_a and has_suf_b)))
+                    if (
+                        sc >= 84
+                        or sa == sb
+                        or same_core
+                        or (min(len(sa), len(sb)) >= 10 and (sa.startswith(sb) or sb.startswith(sa)))
+                        or _is_multiword_prefix_match(names[i], names[j], sa, sb)
+                    ):
                         candidate_pairs.append((i, j, sc if sc >= 84 else None))
         else:
             buckets: dict[str, list[int]] = defaultdict(list)
@@ -362,6 +411,9 @@ def find_merge_suggestions(
                 if not s:
                     continue
                 buckets[f"E:{s}"].append(idx)
+                ck, _ = cores[idx]
+                if len(ck) >= 4:
+                    buckets[f"C:{ck}"].append(idx)
                 if len(s) >= 6:
                     buckets[f"P:{s[:6]}"].append(idx)
                 for tok in name.upper().split():
@@ -400,7 +452,7 @@ def find_merge_suggestions(
             sa, sb = stripped[i], stripped[j]
             if not sa or not sb:
                 continue
-            score, reason = _score_name_pair(a, b, sa, sb, pre_sc)
+            score, reason = _score_name_pair(a, b, sa, sb, pre_sc, cores[i], cores[j])
             if min_score <= score <= max_score:
                 if len(a) > len(b) or (len(a) == len(b) and counts.get(a, 0) >= counts.get(b, 0)):
                     suggested_canonical = a
