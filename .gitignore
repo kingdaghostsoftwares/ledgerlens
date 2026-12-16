@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+data/
+build/
+dist/
+*.spec
+*.db
+*.db-*
+*.enc
+*.log
+*.tmp
+anonymized_samples/
+.pytest_cache/

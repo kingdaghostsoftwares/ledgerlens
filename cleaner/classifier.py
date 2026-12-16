@@ -1,0 +1,624 @@
+"""Transaction classifier: extracts channel, clean counterparty, cash branch, account metadata, and entity group."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+import re
+
+from parsers.models import RawTransaction
+
+ENTITY_GROUP_LABELS = {
+    "THIRD_PARTY": "Third Party",
+    "SELF_OWN": "Self / Own Account",
+    "CASH_HOME_BRANCH": "Cash Deposit (Home Branch)",
+    "CASH_OTHER_BRANCH": "Cash Deposit (Other Branch)",
+    "BANK_CHARGES": "Bank Charges & Fees",
+    "ATM_POS": "ATM / POS Card",
+    "EXPORT_BILLS": "Export / Bill Realization",
+    "CTS_REVERSAL": "CTS Cheque / Reversal",
+    "INTEREST_INCOME": "Interest Credit",
+}
+
+
+@dataclass
+class CleanedTransaction:
+    """Normalized, classified, and enriched bank transaction."""
+
+    txn_id: str
+    date: date
+    fy: str
+    month_key: str
+    month_label: str
+    source_file: str
+    page_no: int
+    row_idx: int
+    particulars: str
+    chq_no: str
+    withdrawal: Decimal
+    deposit: Decimal
+    balance: Decimal | None
+    balance_type: str
+    channel: str
+    entity_group: str
+    raw_party: str
+    party_name: str
+    sub_tag: str
+    reference_no: str
+    cash_branch: str
+    cash_scope: str
+    is_cash_handling_charge: bool = False
+    cts_pair_id: str = ""
+    remark: str = ""
+    bank_name: str = ""
+    account_no: str = ""
+    account_type: str = "UNKNOWN"
+    account_label: str = ""
+    is_contra: bool = False
+    contra_match_id: str = ""
+
+
+def compute_fy(d: date) -> str:
+    """Return Indian Financial Year string (Apr-Mar), e.g. 'FY 2022-23'."""
+    start_year = d.year if d.month >= 4 else d.year - 1
+    end_short = str((start_year + 1) % 100).zfill(2)
+    return f"FY {start_year}-{end_short}"
+
+
+def _clean_spaces(text: str) -> str:
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def _is_holder_name(name: str, holder_aliases: list[str] | str) -> bool:
+    """Return True if name matches or is a truncated prefix of any client holder alias."""
+    norm_name = re.sub(r"[^A-Z0-9\s]", "", name.upper()).strip()
+    if not norm_name:
+        return False
+    aliases = [holder_aliases] if isinstance(holder_aliases, str) else list(holder_aliases or [])
+    for alias in aliases:
+        norm_holder = re.sub(r"[^A-Z0-9\s]", "", str(alias).upper()).strip()
+        if not norm_holder:
+            continue
+        if norm_name == norm_holder:
+            return True
+        if len(norm_name) >= 7 and (norm_holder.startswith(norm_name) or norm_name.startswith(norm_holder)):
+            return True
+    return False
+
+
+def _is_home_branch(branch: str, home_branch: str) -> bool:
+    b = re.sub(r"[^A-Z0-9]", "", branch.upper())
+    h = re.sub(r"[^A-Z0-9]", "", home_branch.upper())
+    if not h:
+        return False
+    return b == h or h in b
+
+
+def _is_ref_or_code_token(token: str) -> bool:
+    u = token.upper().strip()
+    if re.match(r"^[A-Z]{4}0[A-Z0-9]{6}$", u):
+        return True
+    if u in ("CR", "DR", "INWARD", "OUTWARD", "INW", "OUT", "NA", "NEFT", "RTGS", "SIBL", "HDFC", "ICIC", "SBIN"):
+        return True
+    digit_count = sum(1 for ch in u if ch.isdigit())
+    if digit_count >= 4:
+        return True
+    return False
+
+
+def _extract_rtgs_neft_party(rest: str) -> tuple[str, str]:
+    """Extract counterparty and reference from RTGS/NEFT narration variants."""
+    cleaned = _clean_spaces(rest)
+    if "/" in cleaned:
+        parts = [p.strip() for p in cleaned.split("/") if p.strip()]
+        candidates = [p for p in parts if not _is_ref_or_code_token(p)]
+        ref = next((p for p in parts if sum(1 for c in p if c.isdigit()) >= 6), "")
+        party = candidates[0] if candidates else parts[-1]
+        return party.upper(), ref
+    if "-" in cleaned and not cleaned.startswith("-"):
+        parts = [p.strip() for p in cleaned.split("-") if p.strip()]
+        candidates = [p for p in parts if not _is_ref_or_code_token(p)]
+        ref = next((p for p in parts if sum(1 for c in p if c.isdigit()) >= 6), "")
+        party = candidates[0] if candidates else parts[-1]
+        return party.upper(), ref
+    return cleaned.upper(), ""
+
+
+def _strip_sbi_trailing_branch(text: str) -> str:
+    """Remove trailing SBI branch stamp like '0098328162092 AT 09154 MAWLAI MAWDATBAKI'."""
+    cleaned = re.sub(r"\b\d{10,16}\s*AT\s*\d{4,5}\s+[A-Z0-9 ()\-]+$", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bAT\s+\d{4,5}\s+[A-Z0-9 ()\-]+$", "", cleaned, flags=re.IGNORECASE)
+    return _clean_spaces(cleaned)
+
+
+def _matches_known_account(acct_fragment: str, known_accounts: set[str]) -> str:
+    """Return matching full/masked account string if fragment matches client's own accounts."""
+    digits = re.sub(r"\D", "", acct_fragment)
+    if not digits:
+        return ""
+    for ka in known_accounts:
+        kd = re.sub(r"\D", "", ka)
+        if not kd:
+            continue
+        if digits == kd or (len(digits) >= 4 and kd.endswith(digits)) or (len(kd) >= 4 and digits.endswith(kd)):
+            return ka
+    return ""
+
+
+def classify_transaction(
+    raw: RawTransaction,
+    home_branch: str = "SHILLONG",
+    account_holder: str | list[str] = "BRYAN KINGSLEY KHONGDEIT",
+    known_accounts: set[str] | None = None,
+) -> CleanedTransaction:
+    """Classify a RawTransaction into channel, entity_group, party, contra flag, and cash branch."""
+    p = _clean_spaces(raw.particulars)
+    up = p.upper()
+    fy = compute_fy(raw.date)
+    month_key = raw.date.strftime("%Y-%m")
+    month_label = raw.date.strftime("%b %Y")
+
+    holder_aliases = [account_holder] if isinstance(account_holder, str) else list(account_holder or [])
+    known_accts = set(known_accounts or set())
+
+    channel = "BANK TRANSFER"
+    entity_group = "THIRD_PARTY"
+    raw_party = up
+    sub_tag = ""
+    reference_no = raw.chq_no or ""
+    cash_branch = ""
+    cash_scope = ""
+    is_cash_handling = False
+    is_contra = False
+
+    # Strip SBI outer wrapper ("WDL TFR " / "DEP TFR ") into body for inner inspection
+    sbi_body = ""
+    m_sbi_wrap = re.match(r"^(?:WDL|DEP)\s+TFR\s+(.+)$", p, re.IGNORECASE)
+    if m_sbi_wrap:
+        sbi_body = _strip_sbi_trailing_branch(m_sbi_wrap.group(1))
+    sbi_up = sbi_body.upper()
+
+    # 1. Cash Deposits (SIB, SBI, HDFC, IDFC, generic)
+    m_cash_br = re.match(r"^BY CASH\s+BR\s*:\s*(.+)$", p, re.IGNORECASE)
+    if m_cash_br:
+        channel = "CASH DEPOSIT"
+        cash_branch = _clean_spaces(m_cash_br.group(1)).upper()
+        if _is_home_branch(cash_branch, home_branch):
+            entity_group = "CASH_HOME_BRANCH"
+            cash_scope = "HOME_BRANCH"
+        else:
+            entity_group = "CASH_OTHER_BRANCH"
+            cash_scope = "OTHER_BRANCH"
+        raw_party = f"CASH DEPOSIT ({cash_branch})"
+    elif re.match(r"^(?:BY\s+CASH\s*:|CASH\s*DEP|CDM\s*DEP|CASH\s+DEPOSIT|BY\s+CASH\b)", p, re.IGNORECASE):
+        channel = "CASH DEPOSIT"
+        m_br_hint = re.search(r"(?:BR\s*:|BRANCH\s*:|AT\s+|-\s*)([A-Z0-9 ,.-]+)$", up)
+        if m_br_hint and "INITIAL" not in up:
+            cash_branch = _clean_spaces(m_br_hint.group(1))
+        else:
+            cash_branch = f"{home_branch.upper()} (INITIAL DEPOSIT)" if "INITIAL" in up else home_branch.upper()
+        if _is_home_branch(cash_branch, home_branch):
+            entity_group = "CASH_HOME_BRANCH"
+            cash_scope = "HOME_BRANCH"
+        else:
+            entity_group = "CASH_OTHER_BRANCH"
+            cash_scope = "OTHER_BRANCH"
+        raw_party = f"CASH DEPOSIT ({cash_branch})"
+
+    # 2. Interest Credit & Loan/OD Debit Interest
+    elif up == "INTEREST CREDIT" or "INT.PD" in up or up.startswith("CREDIT INTEREST"):
+        channel = "INTEREST"
+        entity_group = "INTEREST_INCOME"
+        raw_party = "BANK INTEREST CREDIT"
+    elif up in ("TO INTEREST", "INTEREST DEBIT", "INTEREST CHARGED") or up.startswith("TO INTEREST"):
+        channel = "INTEREST"
+        entity_group = "BANK_CHARGES"
+        raw_party = "LOAN / OD INTEREST CHARGED"
+
+    # 3. Cash Handling & Bank Charges / DD / SBI Fees
+    elif "CASH HANDLING CHARGE" in up:
+        channel = "BANK CHARGES"
+        entity_group = "BANK_CHARGES"
+        raw_party = "CASH HANDLING CHARGE"
+        is_cash_handling = True
+        sub_tag = "Cash Handling"
+    elif any(
+        k in up
+        for k in (
+            "ATM CARD ISSUANCE CHG",
+            "GST FOR ATM CARD",
+            "SMS CHARGES",
+            "CONSOLIDATED CHARGE DEBIT",
+            "COMMISSION ON DD",
+            "DD/CC ISSUED",
+            "SERVICE CHARGE",
+            "MIN BAL",
+            "AC KEEPING FEES",
+            "ATMCARD AMC",
+            "MANDATE FAIL CHRG",
+            "PMSBY RENEWAL",
+            "COMM ON LOAN PROCESSING",
+            "CERSAI CHARGES",
+            "FUNDS INSUFFIC",
+        )
+    ):
+        channel = "BANK CHARGES"
+        entity_group = "BANK_CHARGES"
+        if "COMMISSION ON DD" in up:
+            raw_party = "DD/TT COMMISSION"
+        elif "DD/CC ISSUED" in up:
+            raw_party = "DD/CC ISSUED CHARGES"
+        elif "CONSOLIDATED CHARGE" in up:
+            raw_party = "CONSOLIDATED BANK CHARGES"
+        elif "AC KEEPING FEES" in up:
+            raw_party = "A/C KEEPING FEES"
+        elif "ATMCARD AMC" in up:
+            raw_party = "ATM CARD AMC"
+        elif "MANDATE FAIL CHRG" in up:
+            raw_party = "MANDATE FAIL CHARGE"
+        elif "PMSBY RENEWAL" in up:
+            raw_party = "PMSBY INSURANCE RENEWAL"
+        elif "COMM ON LOAN PROCESSING" in up:
+            raw_party = "LOAN PROCESSING COMMISSION"
+        elif "CERSAI CHARGES" in up:
+            raw_party = "CERSAI CHARGES"
+        elif "FUNDS INSUFFIC" in up:
+            raw_party = "CHEQUE BOUNCE / INSUFFICIENT FUNDS CHG"
+        else:
+            raw_party = "ATM / SMS / BANK CHARGES"
+
+    # 4. Export / Foreign Bill Realization
+    elif re.match(r"^BILL ID\s*:\s*\[([^\]]+)\]\s*:\s*REALIZE", p, re.IGNORECASE):
+        m_bill = re.match(r"^BILL ID\s*:\s*\[([^\]]+)\]\s*:\s*(.+)$", p, re.IGNORECASE)
+        bill_id = m_bill.group(1).strip().upper()
+        channel = "BILL REALIZATION"
+        entity_group = "EXPORT_BILLS"
+        reference_no = bill_id
+        raw_party = f"BILL REALIZATION ({bill_id})"
+
+    # 5. CTS Cheque Clearing / Bounces
+    elif re.match(r"^(\d{5,8})\s*:\s*(?:SOUTH O/W|CTS-)", p, re.IGNORECASE) or re.match(
+        r"^INST\s+(\d{5,8})\s*:\s*(.+)$", p, re.IGNORECASE
+    ):
+        channel = "CTS CLEARING"
+        entity_group = "CTS_REVERSAL"
+        m1 = re.match(r"^(\d{5,8})\s*:\s*(.+)$", p)
+        m2 = re.match(r"^INST\s+(\d{5,8})\s*:\s*(.+)$", p, re.IGNORECASE)
+        inst = (m1 or m2).group(1)
+        desc = (m1 or m2).group(2).strip().upper()
+        reference_no = inst
+        sub_tag = desc
+        raw_party = f"CTS CHEQUE #{inst}"
+
+    # 6. ATM & POS Shopping (SIB + SBI "ATM WDL ATM CASH ...")
+    elif up.startswith("ATM WITHDRAWAL") or up.startswith("ATM WDL"):
+        channel = "ATM"
+        entity_group = "ATM_POS"
+        raw_party = "ATM WITHDRAWAL"
+        m_rrn = re.search(r"(?:RRN-|ATM CASH\s+)(\d+)", up)
+        if m_rrn:
+            reference_no = m_rrn.group(1)
+        sub_tag = p.split(":", 1)[1].strip() if ":" in p else p
+    elif up.startswith("SHOPPING:"):
+        channel = "POS/CARD"
+        entity_group = "ATM_POS"
+        rest = p.split(":", 1)[1].strip()
+        m_rrn = re.search(r"RRN-(\d+)", rest, re.IGNORECASE)
+        if m_rrn:
+            reference_no = m_rrn.group(1)
+        merchant = re.sub(r"/RRN-\d+.*$", "", rest, flags=re.IGNORECASE).strip()
+        raw_party = merchant.upper() or "POS SHOPPING"
+
+    # 7. SBI NACH / CMP Mandate / INB / PFN / SBIY Transfer / SBI IMPS / SBI UPI
+    elif up.startswith("DEBIT CMP MANDATE DEBIT"):
+        channel = "NACH / MANDATE"
+        entity_group = "THIRD_PARTY"
+        rest = re.sub(r"^DEBIT\s+CMP\s+MANDATE\s+DEBIT\s+", "", p, flags=re.IGNORECASE)
+        rest = re.sub(r"\s*-\s*SI$", "", rest, flags=re.IGNORECASE).strip()
+        raw_party = rest.upper() or "NACH MANDATE"
+        sub_tag = "Mandate SI"
+
+    elif sbi_body and sbi_up.startswith("CMP "):
+        channel = "NACH / MANDATE"
+        entity_group = "THIRD_PARTY"
+        m_cmp = re.search(r"\bOF\s+([A-Z0-9 &.\-]+?)$", sbi_up)
+        raw_party = m_cmp.group(1).strip() if m_cmp else sbi_up
+
+    elif sbi_body and sbi_up.startswith("INB "):
+        channel = "INTERNET BANKING"
+        m_acct = re.search(r"(\d{9,16})\s+OF\s+(?:SHRI|SMT|MR|MS|MRS)?\.?\s*(.+)$", sbi_up)
+        if m_acct:
+            target_acct = m_acct.group(1)
+            target_name = _clean_spaces(m_acct.group(2))
+            if _matches_known_account(target_acct, known_accts) or _is_holder_name(target_name, holder_aliases):
+                entity_group = "SELF_OWN"
+                is_contra = True
+                raw_party = f"OWN A/C (SBI ..{target_acct[-4:]})"
+            else:
+                entity_group = "THIRD_PARTY"
+                raw_party = target_name
+        else:
+            entity_group = "THIRD_PARTY"
+            raw_party = _clean_spaces(sbi_body[4:]).upper()
+
+    elif sbi_body and sbi_up.startswith("PFN "):
+        channel = "NEFT / PF CLAIM"
+        entity_group = "THIRD_PARTY"
+        raw_party = "PF CLAIM PAYMENT"
+        m_cmp = re.match(r"PFN\s+([A-Z0-9]+)", sbi_up)
+        if m_cmp:
+            reference_no = m_cmp.group(1)
+
+    elif sbi_body and re.match(r"^(NEFT|RTGS)\*", sbi_up):
+        parts = [seg.strip() for seg in sbi_body.split("*") if seg.strip()]
+        channel = parts[0].upper()
+        reference_no = re.sub(r"\s+", "", parts[2]) if len(parts) > 2 else ""
+        party_cand = _clean_spaces(parts[3]).upper() if len(parts) > 3 else sbi_up
+        raw_party = party_cand
+        if len(parts) > 4:
+            sub_tag = _clean_spaces(parts[4])
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            is_contra = True
+
+    elif up.startswith("REMT THRU CHQ RTGS") or (sbi_body and (sbi_up.startswith("RTGS") or "RTGS UTR NO" in sbi_up)):
+        channel = "RTGS"
+        m_utr = re.search(r"UTR\s*NO\s*[:\s]*([A-Z0-9]+)", up)
+        if m_utr:
+            reference_no = m_utr.group(1)
+        m_acct = re.search(r"(\d{9,16})\s+OF\s+(?:SHRI|SMT|MR|MS|MRS)?\.?\s*(.+)$", sbi_up or up)
+        if m_acct:
+            target_name = _clean_spaces(m_acct.group(2))
+            raw_party = target_name
+        else:
+            cleaned_rtgs = re.sub(r"RTGS\s*(?:UTR\s*NO\s*[:\s]*)?[A-Z0-9]{12,}", "", sbi_up or up).strip()
+            cleaned_rtgs = re.sub(r"^REMT\s+THRU\s+CHQ\s*", "", cleaned_rtgs).strip()
+            raw_party = _clean_spaces(cleaned_rtgs) or f"RTGS ({reference_no or 'TRANSFER'})"
+
+    elif (
+        up.startswith("CAS CHQ XFER")
+        or up.startswith("CHQ TRFR")
+        or up.startswith("DIRECT DR")
+        or (
+            sbi_body
+            and (
+                sbi_up.startswith("SBIY")
+                or "TRANSFER TO FA" in sbi_up
+                or re.search(r"\b\d{9,16}\s+OF\s+", sbi_up)
+            )
+        )
+    ):
+        body_norm = _strip_sbi_trailing_branch(sbi_body or p)
+        body_up = body_norm.upper()
+        channel = "CHEQUE TRANSFER" if ("CHQ" in body_up or "CHQ" in up) else "SBI TRANSFER"
+        m_ref = re.match(r"^(SBI[A-Z0-9]+)", body_up)
+        if m_ref:
+            reference_no = m_ref.group(1)
+        if "OD UTILISATION" in body_up:
+            sub_tag = "OD Utilisation"
+        elif "FUND TRF" in body_up:
+            sub_tag = "Fund Transfer"
+        m_acct = re.search(r"(\d{9,16})\s+OF\s+(?:SHRI|SMT|MR|MS|MRS)?\.?\s*(.+)$", body_up)
+        if m_acct:
+            target_acct = m_acct.group(1)
+            target_name = _clean_spaces(m_acct.group(2))
+            matched_acct = _matches_known_account(target_acct, known_accts)
+            if matched_acct or _is_holder_name(target_name, holder_aliases):
+                entity_group = "SELF_OWN"
+                is_contra = True
+                raw_party = f"OWN A/C (SBI ..{target_acct[-4:]})"
+            else:
+                entity_group = "THIRD_PARTY"
+                raw_party = target_name
+        else:
+            raw_party = body_up
+
+    elif sbi_body and sbi_up.startswith("IMPS/"):
+        channel = "IMPS"
+        parts = [seg.strip() for seg in sbi_body.split("/") if seg.strip()]
+        reference_no = parts[1] if len(parts) > 1 and parts[1].isdigit() else ""
+        # Format: IMPS/<RRN>/<BANK>-XX<LAST3>-<NAME>/<REMARK> or IMPS/<RRN>/<BANK> <NAME>/<REMARK>
+        mid = parts[2] if len(parts) > 2 else ""
+        sub_tag = parts[3] if len(parts) > 3 else ""
+        m_masked = re.match(r"^([A-Z0-9]+)[-\s]+XX?(\d{3,4})[-\s]+(.+)$", mid, re.IGNORECASE)
+        if m_masked:
+            bank_tag = m_masked.group(1).upper()
+            last_digits = m_masked.group(2)
+            name_part = _clean_spaces(m_masked.group(3)).upper()
+            if _is_holder_name(name_part, holder_aliases) or _matches_known_account(last_digits, known_accts):
+                entity_group = "SELF_OWN"
+                is_contra = True
+                norm_bank = "HDFC" if bank_tag in ("RE1", "HDFC") else ("SIB" if bank_tag in ("SIB", "SIBL") else bank_tag)
+                raw_party = f"OWN A/C ({norm_bank} ..{last_digits})"
+            else:
+                entity_group = "THIRD_PARTY"
+                raw_party = name_part
+        else:
+            raw_party = mid.upper() or sbi_up
+            if _is_holder_name(raw_party, holder_aliases):
+                entity_group = "SELF_OWN"
+                is_contra = True
+
+    elif sbi_body and sbi_up.startswith("UPI/"):
+        channel = "UPI"
+        parts = [seg.strip() for seg in sbi_body.split("/") if seg.strip()]
+        # SBI UPI format: UPI/DR|CR/<RRN>/<PARTY>/<BANK>/<VPA>/<REMARK>
+        reference_no = next((s for s in parts if re.match(r"^\d{10,}$", s)), "")
+        candidates = [
+            s
+            for s in parts[1:]
+            if s != reference_no and s.upper() not in ("DR", "CR", "UPI", "NA")
+        ]
+        raw_party = _clean_spaces(candidates[0]).upper() if candidates else sbi_up
+        sub_tag = _clean_spaces(candidates[2] if len(candidates) > 2 else (candidates[1] if len(candidates) > 1 else ""))
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            is_contra = True
+            raw_party = f"OWN A/C (UPI - {holder_aliases[0]})" if holder_aliases else raw_party
+
+    # 8. Standing Instruction / Own Deposit
+    elif up.startswith("SI CREDIT TO"):
+        channel = "STANDING INSTRUCTION"
+        entity_group = "SELF_OWN"
+        acct = up.replace("SI CREDIT TO", "").strip()
+        reference_no = acct
+        raw_party = f"SI CREDIT A/C {acct}"
+    elif re.match(r"^TO DEPOSIT\s*-\s*(.+)$", p, re.IGNORECASE):
+        m_dep = re.match(r"^TO DEPOSIT\s*-\s*(.+)$", p, re.IGNORECASE)
+        holder = _clean_spaces(m_dep.group(1)).upper()
+        channel = "BANK TRANSFER"
+        if _is_holder_name(holder, holder_aliases):
+            entity_group = "SELF_OWN"
+            raw_party = holder_aliases[0].upper() if holder_aliases else holder
+        else:
+            entity_group = "THIRD_PARTY"
+            raw_party = holder
+        sub_tag = "To Deposit"
+
+    # 9. RTGS & NEFT (SIB / HDFC / IDFC / Generic)
+    elif re.match(r"^RTGS[:/\-\s]+(.+)$", p, re.IGNORECASE):
+        m_rtgs = re.match(r"^RTGS[:/\-\s]+(.+)$", p, re.IGNORECASE)
+        channel = "RTGS"
+        party, ref = _extract_rtgs_neft_party(m_rtgs.group(1))
+        raw_party = party
+        if ref:
+            reference_no = ref
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            is_contra = True
+
+    elif re.match(r"^NEFT[:/\-\s]+(.+)$", p, re.IGNORECASE):
+        m_neft = re.match(r"^NEFT[:/\-\s]+(.+)$", p, re.IGNORECASE)
+        channel = "NEFT"
+        party, ref = _extract_rtgs_neft_party(m_neft.group(1))
+        raw_party = party
+        if ref:
+            reference_no = ref
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            is_contra = True
+
+    # 10. UPI (SIB / HDFC / IDFC / Generic)
+    elif up.startswith("UPI/") or up.startswith("UPI-"):
+        channel = "UPI"
+        m_upi = re.match(r"^UPI/([^/]+)/RRN-(\d+)/([^/]+)(?:/(.*))?$", p, re.IGNORECASE)
+        if m_upi:
+            reference_no = m_upi.group(2)
+            raw_party = _clean_spaces(m_upi.group(3)).upper()
+            sub_tag = _clean_spaces(m_upi.group(4) or "")
+        else:
+            sep = "/" if "/" in p else "-"
+            parts = [seg.strip() for seg in p.split(sep) if seg.strip()]
+            rrn_cand = next((s for s in parts if re.match(r"^(?:RRN-)?\d{8,}$", s, re.IGNORECASE)), "")
+            reference_no = rrn_cand.replace("RRN-", "").replace("rrn-", "")
+            name_cands = [
+                s
+                for s in parts[1:]
+                if s != rrn_cand
+                and s.upper() not in ("DR", "CR", "P2A", "P2M", "UPI", "NA")
+                and not re.match(r"^[A-Z]{4}$", s.upper())
+            ]
+            raw_party = _clean_spaces(name_cands[0]).upper() if name_cands else up
+            sub_tag = _clean_spaces(name_cands[1]) if len(name_cands) > 1 else ""
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
+
+    # 11. IMPS (SIB / HDFC / Generic)
+    elif up.startswith("IMPS/") or up.startswith("IMPS-"):
+        channel = "IMPS"
+        m_imps = re.match(r"^IMPS/([^/]+)/(\d+)/([^/]+)(?:/(.*))?$", p, re.IGNORECASE)
+        if m_imps:
+            reference_no = m_imps.group(2)
+            raw_party = _clean_spaces(m_imps.group(3)).upper()
+            sub_tag = _clean_spaces(m_imps.group(4) or "")
+        else:
+            sep = "/" if "/" in p else "-"
+            parts = [seg.strip() for seg in p.split(sep) if seg.strip()]
+            rrn_cand = next((s for s in parts if re.match(r"^\d{8,}$", s)), "")
+            reference_no = rrn_cand
+            name_cands = [s for s in parts[1:] if s != rrn_cand and s.upper() not in ("NA", "IMPS", "MOBLTA")]
+            raw_party = _clean_spaces(name_cands[0]).upper() if name_cands else up
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
+
+    # 12. Mobile Banking (MOB/...)
+    elif up.startswith("MOB/"):
+        m_mob_rrn = re.match(r"^MOB/RRN-(\d+)/(.+?)(?:/(IMPS|NEFT|RTGS|UPI|IM))?$", p, re.IGNORECASE)
+        if m_mob_rrn:
+            reference_no = m_mob_rrn.group(1)
+            middle = _clean_spaces(m_mob_rrn.group(2))
+            sub_chan = (m_mob_rrn.group(3) or "").upper()
+            if sub_chan == "IM":
+                sub_chan = "IMPS"
+            channel = f"MOB ({sub_chan})" if sub_chan else "MOB"
+            if middle.upper() == "OWN ACCOUNT":
+                entity_group = "SELF_OWN"
+                raw_party = "OWN ACCOUNT (IMPS)"
+            else:
+                m_pref = re.match(r"^(Field trip|Fees payment)\s+(.+)$", middle, re.IGNORECASE)
+                if m_pref:
+                    sub_tag = m_pref.group(1).title()
+                    raw_party = _clean_spaces(m_pref.group(2)).upper()
+                else:
+                    raw_party = middle.upper()
+                if _is_holder_name(raw_party, holder_aliases):
+                    entity_group = "SELF_OWN"
+                    raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
+        else:
+            m_mob_tag = re.match(r"^MOB/([^/]+)/(.+)$", p, re.IGNORECASE)
+            if m_mob_tag:
+                channel = "MOB"
+                sub_tag = _clean_spaces(m_mob_tag.group(1))
+                raw_party = _clean_spaces(m_mob_tag.group(2)).upper()
+                if _is_holder_name(raw_party, holder_aliases):
+                    entity_group = "SELF_OWN"
+                    raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
+            else:
+                channel = "MOB"
+                raw_party = up
+
+    # 13. SELF Cheque & Plain Counterparty Names
+    elif up == "SELF":
+        channel = "CHEQUE" if raw.chq_no else "BANK TRANSFER"
+        entity_group = "SELF_OWN"
+        raw_party = "SELF (CHEQUE)"
+    else:
+        channel = "CHEQUE" if raw.chq_no else "BANK TRANSFER"
+        raw_party = up
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
+
+    return CleanedTransaction(
+        txn_id=raw.txn_id,
+        date=raw.date,
+        fy=fy,
+        month_key=month_key,
+        month_label=month_label,
+        source_file=raw.source_file,
+        page_no=raw.page_no,
+        row_idx=raw.row_idx,
+        particulars=p,
+        chq_no=raw.chq_no,
+        withdrawal=raw.withdrawal,
+        deposit=raw.deposit,
+        balance=raw.balance,
+        balance_type=raw.balance_type,
+        channel=channel,
+        entity_group=entity_group,
+        raw_party=raw_party,
+        party_name=raw_party,
+        sub_tag=sub_tag,
+        reference_no=reference_no,
+        cash_branch=cash_branch,
+        cash_scope=cash_scope,
+        is_cash_handling_charge=is_cash_handling,
+        bank_name=raw.bank_name,
+        account_no=raw.account_no,
+        account_type=raw.account_type,
+        account_label=raw.account_label,
+        is_contra=is_contra,
+    )

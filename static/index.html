@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Transaction Cleaner &amp; Party Reconciliation</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">₹</div>
+      <div>
+        <h1>Transaction Cleaner &amp; Reconciliation</h1>
+        <p id="activeScopeBanner" class="subtitle">Loading workspace...</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <div class="client-switcher">
+        <select id="selClient" class="control client-select" title="Switch active client"></select>
+        <button id="btnEditClient" class="btn btn-sm btn-topbar" title="Edit active client profile">Edit</button>
+        <button id="btnNewClient" class="btn btn-sm btn-topbar" title="Create a new isolated client profile">+ Client</button>
+        <button id="btnDeleteClient" class="btn btn-sm btn-topbar-danger" title="Delete active client workspace">Delete</button>
+      </div>
+      <button id="btnVerifyBadge" class="badge-btn" title="Click to inspect Page &amp; Grand Total audit">Checking...</button>
+      <button id="btnOpenUpload" class="btn btn-topbar">+ Import Statement</button>
+      <div class="dropdown">
+        <button id="btnExportMenu" class="btn btn-primary">Export Report ▾</button>
+        <div id="exportDropdown" class="dropdown-menu hidden">
+          <a id="dlPdfFull" href="#" class="dropdown-item">📄 Full Reconciliation Report (.pdf)</a>
+          <a id="dlExcelFull" href="#" class="dropdown-item">📊 Full 7-Sheet Workbook (.xlsx)</a>
+          <div class="dropdown-sep"></div>
+          <a data-csv="party_tally" href="#" class="dropdown-item dl-csv">👥 Party Tally (.csv)</a>
+          <a data-csv="yearly_comparison" href="#" class="dropdown-item dl-csv">📅 Yearly Comparison (.csv)</a>
+          <a data-csv="monthly_summary" href="#" class="dropdown-item dl-csv">🗓️ Monthly Summary (.csv)</a>
+          <a data-csv="cash_deposits" href="#" class="dropdown-item dl-csv">🏦 Cash Deposits Segregated (.csv)</a>
+          <a data-csv="ledger" href="#" class="dropdown-item dl-csv">📑 Cleaned Master Ledger (.csv)</a>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <section class="filter-bar">
+    <div class="scope-pills" role="group" aria-label="Time Scope">
+      <button class="scope-pill active" data-scope="all">All Years</button>
+      <button class="scope-pill" data-scope="fy">Financial Year</button>
+      <button class="scope-pill" data-scope="file">Statement File</button>
+      <button class="scope-pill" data-scope="month">Single Month</button>
+      <button class="scope-pill" data-scope="range">Date Range</button>
+    </div>
+
+    <div id="scopeControls" class="scope-controls">
+      <select id="selFy" class="control hidden"></select>
+      <select id="selFile" class="control hidden"></select>
+      <select id="selMonth" class="control hidden"></select>
+      <div id="rangeInputs" class="range-inputs hidden">
+        <input type="date" id="inpFrom" class="control" />
+        <span>to</span>
+        <input type="date" id="inpTo" class="control" />
+      </div>
+    </div>
+
+    <select id="selBank" class="control"><option value="">All Banks</option></select>
+    <select id="selAcctType" class="control"><option value="">All Types</option></select>
+    <select id="selAccount" class="control"><option value="">All Accounts</option></select>
+    <select id="selChannel" class="control"><option value="">All Channels</option></select>
+    <input type="search" id="inpSearch" class="control search-box" placeholder="Search party, narration, RRN, cheque... (/)" />
+    <button id="btnResetFilters" class="btn btn-secondary">Reset</button>
+  </section>
+
+  <section class="kpi-strip">
+    <div class="kpi-card kpi-green">
+      <div class="kpi-label">Total Deposits (In)</div>
+      <div id="kpiDeposits" class="kpi-value text-green">₹0.00</div>
+      <div id="kpiTxns" class="kpi-sub">0 transactions</div>
+    </div>
+    <div class="kpi-card kpi-red">
+      <div class="kpi-label">Total Withdrawals (Out)</div>
+      <div id="kpiWithdrawals" class="kpi-value text-red">₹0.00</div>
+      <div id="kpiNet" class="kpi-sub">Net: ₹0.00</div>
+    </div>
+    <div class="kpi-card kpi-navy">
+      <div class="kpi-label">Cash: Home Branch (<span id="kpiHomeBranchName">SHILLONG</span>)</div>
+      <div id="kpiCashHome" class="kpi-value text-navy">₹0.00</div>
+      <div id="kpiCashHomeCount" class="kpi-sub">0 deposits</div>
+    </div>
+    <div class="kpi-card kpi-amber">
+      <div class="kpi-label">Cash: Other Branches</div>
+      <div id="kpiCashOther" class="kpi-value text-amber">₹0.00</div>
+      <div id="kpiCashOtherCount" class="kpi-sub">0 deposits</div>
+    </div>
+    <div class="kpi-card kpi-blue">
+      <div class="kpi-label">Third Parties</div>
+      <div id="kpiParties" class="kpi-value">0</div>
+      <div id="kpiUnbalanced" class="kpi-sub">0 with net difference</div>
+    </div>
+  </section>
+
+  <section id="auditStrip" class="audit-strip hidden">
+    <div class="audit-strip-chips" id="auditStripChips"></div>
+    <span class="hint" id="auditStripHint">CA Audit Readiness Alerts</span>
+  </section>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="party-tally">Party Tally</button>
+    <button class="tab" data-tab="yearly-comparison">Yearly Comparison</button>
+    <button class="tab" data-tab="monthly-summary">Monthly Summary</button>
+    <button class="tab" data-tab="cash-deposits">Cash Deposits</button>
+    <button class="tab" data-tab="all-txns">All Transactions</button>
+    <button class="tab" data-tab="self-charges">Self &amp; Charges</button>
+    <button class="tab" data-tab="rules-import">Rules &amp; Import</button>
+  </nav>
+
+  <main class="main-content">
+    <!-- TAB 1: PARTY TALLY -->
+    <section id="tab-party-tally" class="tab-panel active">
+      <div id="suggestionsBanner" class="suggestions-banner hidden"></div>
+
+      <div class="panel-toolbar">
+        <div class="filter-pills">
+          <button class="pill active" data-pfilter="THIRD_PARTY">Third Parties</button>
+          <button class="pill" data-pfilter="SELF_OWN">Self / Own Account</button>
+          <button class="pill" data-pfilter="ALL">All Parties</button>
+          <button class="pill" data-pfilter="UNBALANCED">Unbalanced Only</button>
+          <button class="pill" data-pfilter="NEEDS_REMARK">Needs Remarks</button>
+          <button class="pill" data-pfilter="TALLIED">Tallied (Diff = 0)</button>
+        </div>
+        <div class="toolbar-right">
+          <button id="btnMergeSelected" class="btn btn-primary hidden">Merge Selected Parties (0)</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:34px"><input type="checkbox" id="chkAllParties" title="Select all" /></th>
+              <th class="sortable" data-sort="party_name">Party Name</th>
+              <th class="num sortable" data-sort="total_deposits">Deposits From Party (In)</th>
+              <th class="num sortable" data-sort="total_withdrawals">Withdrawals To Party (Out)</th>
+              <th class="num sortable" data-sort="net_difference">Net Difference</th>
+              <th>Status</th>
+              <th>Channels</th>
+              <th class="num sortable" data-sort="txn_count">Txns</th>
+              <th>Reason / Remarks (Auto-saves)</th>
+            </tr>
+          </thead>
+          <tbody id="partyTallyBody"></tbody>
+        </table>
+      </div>
+      <div id="partyTallyPager" class="pager"></div>
+    </section>
+
+    <!-- TAB 2: YEARLY COMPARISON -->
+    <section id="tab-yearly-comparison" class="tab-panel">
+      <div class="panel-toolbar">
+        <div class="filter-pills">
+          <button class="pill active" data-ycfilter="THIRD_PARTY">Third Parties</button>
+          <button class="pill" data-ycfilter="SELF_OWN">Self / Own Account</button>
+          <button class="pill" data-ycfilter="ALL">All Parties</button>
+        </div>
+        <span class="hint">Always compares all included Financial Years side-by-side + Combined All-Years Total.</span>
+      </div>
+      <div class="table-wrap" id="yearlyPartyWrap"></div>
+      <div id="yearlyPartyPager" class="pager"></div>
+
+      <h3 class="section-heading">Cash Deposits — Yearly Side-by-Side Comparison (Home vs Other Branches)</h3>
+      <div class="table-wrap" id="yearlyCashWrap"></div>
+    </section>
+
+    <!-- TAB 3: MONTHLY SUMMARY -->
+    <section id="tab-monthly-summary" class="tab-panel">
+      <div class="panel-toolbar">
+        <span class="hint">Click any month row to filter the entire dashboard to that month.</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Month</th>
+              <th>FY</th>
+              <th class="num">Txns</th>
+              <th class="num">Total Deposits</th>
+              <th class="num">Total Withdrawals</th>
+              <th class="num">Net Flow</th>
+              <th class="num">Home Branch Cash</th>
+              <th class="num">Other Branch Cash</th>
+              <th class="num">Month-End Balance</th>
+            </tr>
+          </thead>
+          <tbody id="monthlySummaryBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 4: CASH DEPOSITS -->
+    <section id="tab-cash-deposits" class="tab-panel">
+      <div class="home-branch-bar">
+        <label for="inpHomeBranch"><strong>Default Home Branch:</strong></label>
+        <input type="text" id="inpHomeBranch" class="control" value="SHILLONG" />
+        <button id="btnSaveHomeBranch" class="btn btn-primary">Update Default</button>
+        <span class="hint">Each account can also use its own Home Branch below.</span>
+      </div>
+
+      <div id="accountHomeBranchList" class="card" style="margin-bottom:14px">
+        <h3>Per-Account Home Branches</h3>
+        <div id="accountHomeBranchRows"></div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <h3>Branch-Wise Cash Deposit Summary</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Scope</th><th>Branch</th><th class="num">Count</th><th class="num">Total Cash</th><th class="num">Share</th></tr>
+              </thead>
+              <tbody id="cashBranchSummaryBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Linked Cash Handling Charges</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Date</th><th>Account</th><th>Particulars</th><th class="num">Charge</th></tr>
+              </thead>
+              <tbody id="cashChargesBody"></tbody>
+            </table>
+          </div>
+          <div id="cashChargesPager" class="pager"></div>
+        </div>
+      </div>
+
+      <div class="two-col" style="margin-top:16px">
+        <div class="card">
+          <h3>Home Branch Cash Deposits</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Date</th><th>Branch</th><th class="num">Deposit</th><th>Particulars</th></tr>
+              </thead>
+              <tbody id="cashHomeBody"></tbody>
+            </table>
+          </div>
+          <div id="cashHomePager" class="pager"></div>
+        </div>
+        <div class="card">
+          <h3>Other Branch Cash Deposits</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>Date</th><th>Branch</th><th class="num">Deposit</th><th>Particulars</th></tr>
+              </thead>
+              <tbody id="cashOtherBody"></tbody>
+            </table>
+          </div>
+          <div id="cashOtherPager" class="pager"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: ALL TRANSACTIONS -->
+    <section id="tab-all-txns" class="tab-panel">
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>FY</th>
+              <th>Account</th>
+              <th>Channel</th>
+              <th>Category</th>
+              <th>Clean Party Name</th>
+              <th>Ref / Chq</th>
+              <th class="num">Withdrawal</th>
+              <th class="num">Deposit</th>
+              <th class="num">Balance</th>
+              <th>Raw Particulars</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="allTxnsBody"></tbody>
+        </table>
+      </div>
+      <div id="allTxnsPager" class="pager"></div>
+    </section>
+
+    <!-- TAB 6: SELF & CHARGES -->
+    <section id="tab-self-charges" class="tab-panel">
+      <div id="selfOtherCards" class="cards-grid"></div>
+      <div class="card" style="margin-top:16px">
+        <h3>Detailed Non-Third-Party Transactions (Self / Contra, Bank Charges, Interest, Bills, ATM/POS, CTS)</h3>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Date</th><th>Account</th><th>Category</th><th>Channel</th><th>Label / Party</th><th>Ref / Chq</th><th class="num">Withdrawal</th><th class="num">Deposit</th><th>Raw Particulars</th></tr>
+            </thead>
+            <tbody id="selfOtherBody"></tbody>
+          </table>
+        </div>
+        <div id="selfOtherPager" class="pager"></div>
+      </div>
+    </section>
+
+    <!-- TAB 7: RULES & IMPORT -->
+    <section id="tab-rules-import" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <h3>Loaded Statements for Active Client</h3>
+          <p class="hint" style="margin-top:-4px;margin-bottom:10px">Uncheck any statement to exclude it from tallies &amp; exports without deleting the file, or click Remove to delete uploaded files.</p>
+          <div id="lockedFilesBanner" class="suggestions-banner hidden"></div>
+          <div id="uploadProgress" class="upload-progress hidden"></div>
+          <div id="loadedFilesList"></div>
+          <div class="upload-box" id="dropZone">
+            <p><strong>Drag &amp; Drop Statements Here (Multi-File Supported)</strong></p>
+            <p class="hint">SIB, SBI, HDFC, IDFC, Other Bank PDFs (text, scanned, or password-locked) + CSV / Excel. 100% offline.</p>
+            <input type="file" id="fileInput" accept=".pdf,.csv,.xlsx,.xlsm" multiple hidden />
+            <button id="btnTriggerUpload" class="btn btn-primary" style="margin-top:8px">Choose Statement File(s)</button>
+          </div>
+
+          <h3 style="margin-top:18px">Encrypted Local Password Vault (Client-Only)</h3>
+          <p class="hint">Protected via Windows DPAPI + Fernet encryption. Plaintext passwords never leave your PC or appear here.</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Label</th><th>Saved On</th><th>Action</th></tr></thead>
+              <tbody id="vaultBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Saved Alias Merges (Client-Specific Rules)</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Raw / Variant Name</th><th>Mapped Canonical Party</th><th>Action</th></tr></thead>
+              <tbody id="aliasesBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- PARTY DRILL-DOWN DRAWER + BACKDROP -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="partyDrawer" class="drawer hidden">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawerPartyName">PARTY NAME</h2>
+        <span id="drawerCategory" class="tag">Third Party</span>
+      </div>
+      <button id="btnCloseDrawer" class="btn btn-icon-light" title="Close (Esc)">✕</button>
+    </div>
+    <div class="drawer-kpis">
+      <div><small>Deposits (In)</small><strong id="drawerIn" class="text-green">₹0.00</strong></div>
+      <div><small>Withdrawals (Out)</small><strong id="drawerOut" class="text-red">₹0.00</strong></div>
+      <div><small>Net Difference</small><strong id="drawerNet">₹0.00</strong></div>
+    </div>
+    <div class="drawer-remark">
+      <label for="drawerRemarkInput"><strong>Reason / Explanation for Difference:</strong></label>
+      <div style="display:flex;gap:8px;margin-top:4px">
+        <input type="text" id="drawerRemarkInput" class="control" style="flex:1" placeholder="Enter reason or note..." />
+        <button id="btnSaveDrawerRemark" class="btn btn-primary">Save</button>
+      </div>
+    </div>
+    <div class="drawer-section">
+      <h4>Channel Breakdown</h4>
+      <div id="drawerChannels" class="channel-chips"></div>
+    </div>
+    <div class="drawer-controls">
+      <div class="filter-pills">
+        <button class="pill active" data-dmode="txns">All Transactions</button>
+        <button class="pill" data-dmode="month">Month-Wise</button>
+        <button class="pill" data-dmode="year">Year-Wise</button>
+      </div>
+      <div class="drawer-export-btns">
+        <button id="btnExportPartyPdf" class="btn btn-sm btn-primary">Export (.pdf)</button>
+        <button id="btnExportPartyXlsx" class="btn btn-sm btn-secondary">Export (.xlsx)</button>
+        <button id="btnExportPartyCsv" class="btn btn-sm btn-ghost">(.csv)</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="drawerTableWrap"></div>
+    <div id="drawerPager" class="pager" style="padding:8px 18px;border-top:1px solid var(--border);margin-top:0"></div>
+  </aside>
+
+  <!-- CLIENT CREATE / EDIT MODAL -->
+  <div id="clientModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="clientModalTitle">Create Client Profile</h3>
+        <button id="btnCloseClientModal" class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="clientModalIntro" class="hint">Each client gets an isolated workspace, ruleset, and encrypted password vault.</p>
+        <label><strong>Client / Business Name *</strong></label>
+        <input type="text" id="inpClientName" class="control" style="width:100%;margin:4px 0 10px" placeholder="e.g., Bryan Kingsley Khongdeit or ABC Traders" />
+        <div class="two-col" style="grid-template-columns:1fr 1fr;gap:8px">
+          <div>
+            <label><strong>PAN (Optional)</strong></label>
+            <input type="text" id="inpClientPan" class="control" style="width:100%;margin:4px 0 10px" placeholder="ABCDE1234F" />
+          </div>
+          <div>
+            <label><strong>GSTIN (Optional)</strong></label>
+            <input type="text" id="inpClientGstin" class="control" style="width:100%;margin:4px 0 10px" placeholder="17ABCDE1234F1Z5" />
+          </div>
+        </div>
+        <label><strong>Account Holder Aliases (comma-separated, for Self/Contra detection)</strong></label>
+        <input type="text" id="inpClientAliases" class="control" style="width:100%;margin:4px 0 10px" placeholder="e.g., ABC TRADERS, PROPRIETOR NAME" />
+        <label><strong>Default Home Branch (for Cash Deposit segregation)</strong></label>
+        <input type="text" id="inpClientHomeBranch" class="control" style="width:100%;margin:4px 0 10px" value="SHILLONG" />
+        <div class="modal-actions">
+          <button id="btnSaveClient" class="btn btn-primary">Save Client Workspace</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- DELETE CLIENT CONFIRMATION MODAL -->
+  <div id="deleteClientModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Delete Client Workspace Permanently?</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="delClientWarn" class="hint"></p>
+        <label for="inpConfirmClientName"><strong>Type client name to confirm:</strong></label>
+        <input type="text" id="inpConfirmClientName" class="control" style="width:100%;margin:6px 0 10px" placeholder="Type exact client name..." />
+        <div class="modal-actions">
+          <button class="btn btn-secondary modal-close">Cancel</button>
+          <button id="btnConfirmDeleteClient" class="btn btn-danger-solid" disabled>Delete Client Permanently</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GENERIC CONFIRMATION DIALOG MODAL -->
+  <div id="confirmModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="confirmModalTitle">Confirm Action</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmModalMsg"></p>
+        <div class="modal-actions">
+          <button class="btn btn-secondary modal-close">Cancel</button>
+          <button id="btnConfirmOk" class="btn btn-danger-solid">Confirm</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PDF PASSWORD PROMPT MODAL -->
+  <div id="passwordModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Password-Protected PDF Statement</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="pwModalMsg" class="hint"></p>
+        <label for="inpPdfPassword"><strong>Enter PDF Password:</strong></label>
+        <input type="password" id="inpPdfPassword" class="control" style="width:100%;margin:6px 0 10px" placeholder="PDF password..." />
+        <label style="display:flex;align-items:center;gap:8px">
+          <input type="checkbox" id="chkSavePdfPassword" checked />
+          <span>Securely store this password locally for this client (DPAPI + Fernet encrypted)</span>
+        </label>
+        <p class="hint" style="margin-top:8px">100% offline: passwords are encrypted locally and never transmitted anywhere.</p>
+        <div class="modal-actions">
+          <button id="btnSubmitPdfPassword" class="btn btn-primary">Unlock &amp; Import</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VERIFICATION MODAL -->
+  <div id="verifyModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>3-Layer Statement Mathematical Audit</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div id="verifyModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- MERGE MODAL -->
+  <div id="mergeModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Merge Selected Parties</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p>Selected variant names to combine:</p>
+        <ul id="mergeSourcesList" class="merge-list"></ul>
+        <label for="inpMergeCanonical"><strong>Canonical Party Name:</strong></label>
+        <input type="text" id="inpMergeCanonical" class="control" style="width:100%;margin-top:6px" />
+        <div class="modal-actions">
+          <button class="btn btn-secondary modal-close">Cancel</button>
+          <button id="btnConfirmMerge" class="btn btn-primary">Confirm Merge</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- EDIT TRANSACTION MODAL -->
+  <div id="editTxnModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Edit Transaction Classification</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="editTxnDesc" class="hint"></p>
+        <label><strong>Clean Party Name:</strong></label>
+        <input type="text" id="editTxnParty" class="control" style="width:100%;margin:4px 0 10px" />
+        <label><strong>Category:</strong></label>
+        <select id="editTxnGroup" class="control" style="width:100%;margin:4px 0 10px">
+          <option value="THIRD_PARTY">Third Party</option>
+          <option value="SELF_OWN">Self / Own Account</option>
+          <option value="CASH_HOME_BRANCH">Cash Deposit (Home Branch)</option>
+          <option value="CASH_OTHER_BRANCH">Cash Deposit (Other Branch)</option>
+          <option value="BANK_CHARGES">Bank Charges &amp; Fees</option>
+          <option value="INTEREST_INCOME">Interest Credit</option>
+          <option value="ATM_POS">ATM / POS Card</option>
+          <option value="EXPORT_BILLS">Export / Bill Realization</option>
+          <option value="CTS_REVERSAL">CTS Cheque / Reversal</option>
+        </select>
+        <label><strong>Remark:</strong></label>
+        <input type="text" id="editTxnRemark" class="control" style="width:100%;margin:4px 0 10px" />
+        <label style="display:flex;align-items:center;gap:8px;margin-top:6px">
+          <input type="checkbox" id="editTxnApplyAll" />
+          <span>Also map all transactions with the same Raw Party to this name</span>
+        </label>
+        <div class="modal-actions">
+          <button class="btn btn-secondary modal-close">Cancel</button>
+          <button id="btnSaveTxnOverride" class="btn btn-primary">Save Override</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TABULAR COLUMN MAPPING MODAL -->
+  <div id="mapModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>Map Columns for CSV / Excel Import</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div id="mapModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

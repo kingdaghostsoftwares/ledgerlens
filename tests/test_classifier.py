@@ -1,0 +1,111 @@
+"""Tests for multi-channel classification, cash branch segregation, and total integrity."""
+
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from cleaner.aggregator import annotate_cts_pairs, build_cash_summary, build_party_tallies
+from cleaner.classifier import classify_transaction
+from parsers.models import RawTransaction
+from parsers.sib_pdf import parse_sib_pdf
+
+SIB_DIR = Path(__file__).resolve().parents[2] / "SIB"
+
+
+def _mk_raw(particulars: str, withdrawal: str = "0.00", deposit: str = "0.00", chq_no: str = "", d: date = date(2023, 5, 20)) -> RawTransaction:
+    w, dep = Decimal(withdrawal), Decimal(deposit)
+    return RawTransaction(
+        txn_id="t1",
+        date=d,
+        particulars=particulars,
+        chq_no=chq_no,
+        withdrawal=w,
+        deposit=dep,
+        balance=Decimal("1000.00"),
+        balance_type="Cr",
+        page_no=1,
+        row_idx=1,
+        source_file="synthetic.pdf",
+    )
+
+
+class TestClassifier(unittest.TestCase):
+    def test_multi_channel_and_rtgs_upi_neft_imps(self):
+        rtgs = classify_transaction(_mk_raw("RTGS/HDFCR52023052012345678/USER A TRADERS", deposit="5000000.00"))
+        self.assertEqual(rtgs.channel, "RTGS")
+        self.assertEqual(rtgs.raw_party, "USER A TRADERS")
+        self.assertEqual(rtgs.entity_group, "THIRD_PARTY")
+
+        upi = classify_transaction(_mk_raw("UPI/UTIB/RRN-314157888609/SHEKH EMAMUL HAQUE/Payment f", deposit="50000.00"))
+        self.assertEqual(upi.channel, "UPI")
+        self.assertEqual(upi.raw_party, "SHEKH EMAMUL HAQUE")
+
+        neft = classify_transaction(_mk_raw("NEFT:MAHMUDUL HASSAN", deposit="190000.00"))
+        self.assertEqual(neft.channel, "NEFT")
+        self.assertEqual(neft.raw_party, "MAHMUDUL HASSAN")
+
+        imps = classify_transaction(_mk_raw("IMPS/ICIC/314017200066/K G N GARMENTS/bryan", deposit="170000.00"))
+        self.assertEqual(imps.channel, "IMPS")
+        self.assertEqual(imps.raw_party, "K G N GARMENTS")
+
+        mob_f = classify_transaction(_mk_raw("MOB/Family/TEILANG PDE", withdrawal="500000.00"))
+        mob_b = classify_transaction(_mk_raw("MOB/Bill Payment/TEILANG PDE", withdrawal="129500.00"))
+        mob_p = classify_transaction(_mk_raw("MOB/payment/TEILANG PDE", deposit="100000.00"))
+        chq_t = classify_transaction(_mk_raw("TEILANG PDE", withdrawal="1325000.00", chq_no="1020029"))
+        self.assertEqual({mob_f.raw_party, mob_b.raw_party, mob_p.raw_party, chq_t.raw_party}, {"TEILANG PDE"})
+
+        sbi_neft = classify_transaction(
+            _mk_raw("DEP TFR NEFT*INDB0000006*INDBH05054 116697*MSTC LIMITED ME 0099509044300 AT 18628 TRADERS BRANCH SHILLONG", deposit="9987200.00")
+        )
+        self.assertEqual(sbi_neft.channel, "NEFT")
+        self.assertEqual(sbi_neft.raw_party, "MSTC LIMITED ME")
+
+        sbi_chq = classify_transaction(
+            _mk_raw("CAS CHQ XFER WD CHEQUE TRANSFER TO 0037580961683 OF SWASTIK EARTHMOVERS AT 18628 TRADERS BRANCH SHILLONG", withdrawal="500000.00")
+        )
+        self.assertEqual(sbi_chq.channel, "CHEQUE TRANSFER")
+        self.assertEqual(sbi_chq.raw_party, "SWASTIK EARTHMOVERS")
+
+    def test_cash_branch_segregation(self):
+        home1 = classify_transaction(_mk_raw("BY CASH BR:SHILLONG", deposit="500000.00"), home_branch="SHILLONG")
+        home2 = classify_transaction(_mk_raw("BY CASH:Initial payment on 13-06-2022", deposit="10500.00"), home_branch="SHILLONG")
+        other1 = classify_transaction(_mk_raw("BY CASH BR:SALT LAKE, KOLKATA", deposit="800000.00"), home_branch="SHILLONG")
+        other2 = classify_transaction(_mk_raw("BY CASH BR:KANKURGACHI, KOLKATA", deposit="292000.00"), home_branch="SHILLONG")
+
+        self.assertEqual(home1.entity_group, "CASH_HOME_BRANCH")
+        self.assertEqual(home2.entity_group, "CASH_HOME_BRANCH")
+        self.assertEqual(other1.entity_group, "CASH_OTHER_BRANCH")
+        self.assertEqual(other2.entity_group, "CASH_OTHER_BRANCH")
+
+        cs = build_cash_summary([home1, home2, other1, other2], "SHILLONG")
+        self.assertEqual(cs["home_total"], 510500.00)
+        self.assertEqual(cs["other_total"], 1092000.00)
+        self.assertEqual(cs["grand_total"], 1602500.00)
+
+    def test_full_statements_sum_integrity_and_teilang_tally(self):
+        all_cleaned = []
+        for fn in ("SIB 22-23.pdf", "SIB 23-24.pdf"):
+            parsed = parse_sib_pdf(SIB_DIR / fn)
+            for raw in parsed.transactions:
+                all_cleaned.append(classify_transaction(raw, home_branch="SHILLONG", account_holder="BRYAN KINGSLEY KHONGDEIT"))
+        annotate_cts_pairs(all_cleaned)
+
+        tot_d = sum((t.deposit for t in all_cleaned), Decimal("0.00"))
+        tot_w = sum((t.withdrawal for t in all_cleaned), Decimal("0.00"))
+        self.assertEqual(tot_d, Decimal("3985500.00") + Decimal("5768325.42"))
+        self.assertEqual(tot_w, Decimal("3802287.34") + Decimal("5331936.69"))
+
+        tallies = build_party_tallies(all_cleaned)
+        teilang = next(p for p in tallies if p["party_name"] == "TEILANG PDE")
+        self.assertEqual(teilang["total_deposits"], 3100000.00)
+        self.assertEqual(teilang["total_withdrawals"], 4742500.00)
+        self.assertEqual(teilang["net_difference"], -1642500.00)
+        self.assertGreaterEqual(len(teilang["channel_breakdown"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,150 @@
+"""UTF-8 BOM CSV exporter for Excel-compatible downloads across all views."""
+
+from __future__ import annotations
+
+import csv
+import io
+
+from cleaner.aggregator import (
+    build_cash_summary,
+    build_monthly_summary,
+    build_party_tallies,
+    build_yearly_comparison,
+    serialize_txn,
+)
+from cleaner.classifier import CleanedTransaction
+
+
+def _rows_to_csv_bytes(headers: list[str], rows: list[list]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(headers)
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def export_csv_dataset(
+    dataset: str,
+    filtered_txns: list[CleanedTransaction],
+    all_txns: list[CleanedTransaction],
+    state: dict,
+    party_name: str = "",
+    group_by: str = "none",
+) -> tuple[str, bytes]:
+    """Export the requested dataset ('ledger', 'party_tally', 'cash_deposits', 'monthly_summary', 'yearly_comparison', 'party_detail') as UTF-8 BOM CSV."""
+    home_branch = (state.get("home_branch") or "SHILLONG").upper()
+    party_remarks = state.get("party_remarks") or {}
+
+    if dataset == "party_tally":
+        tallies = [p for p in build_party_tallies(filtered_txns, party_remarks) if p["entity_group"] == "THIRD_PARTY"]
+        headers = [
+            "Party Name", "Deposits From Party (In)", "Withdrawals To Party (Out)", "Net Difference",
+            "Tally Status", "Txn Count", "Channels", "First Date", "Last Date", "Reason / Remarks",
+        ]
+        rows = [
+            [
+                p["party_name"], f"{p['total_deposits']:.2f}", f"{p['total_withdrawals']:.2f}",
+                f"{p['net_difference']:.2f}", p["status"], p["txn_count"],
+                ", ".join(f"{c['channel']} ({c['count']})" for c in p["channel_breakdown"]),
+                p["first_date"], p["last_date"], p["remark"],
+            ]
+            for p in tallies
+        ]
+        return "Party_Tally.csv", _rows_to_csv_bytes(headers, rows)
+
+    if dataset == "cash_deposits":
+        cash = build_cash_summary(filtered_txns, home_branch)
+        headers = ["Cash Scope", "Date", "FY", "Statement", "Branch", "Deposit Amount", "Raw Particulars", "Remarks"]
+        rows = []
+        for lbl, items in [("Home Branch", cash["home_transactions"]), ("Other Branch", cash["other_transactions"])]:
+            for t in items:
+                rows.append([
+                    lbl, t["date_display"], t["fy"], t["source_file"],
+                    t["cash_branch"] or home_branch, f"{t['deposit']:.2f}", t["particulars"], t["remark"],
+                ])
+        return "Cash_Deposits_Segregated.csv", _rows_to_csv_bytes(headers, rows)
+
+    if dataset == "monthly_summary":
+        monthly = build_monthly_summary(filtered_txns)
+        headers = [
+            "Month", "FY", "Txn Count", "Total Deposits", "Total Withdrawals",
+            "Net Flow", "Home Branch Cash", "Other Branch Cash", "Total Cash", "Month-End Balance",
+        ]
+        rows = [
+            [
+                m["month_label"], m["fy"], m["txn_count"], f"{m['total_deposits']:.2f}",
+                f"{m['total_withdrawals']:.2f}", f"{m['net_flow']:.2f}", f"{m['cash_home_deposits']:.2f}",
+                f"{m['cash_other_deposits']:.2f}", f"{m['cash_total_deposits']:.2f}",
+                f"{m['month_end_balance']:.2f}" if m["month_end_balance"] is not None else "",
+            ]
+            for m in monthly
+        ]
+        return "Monthly_Summary.csv", _rows_to_csv_bytes(headers, rows)
+
+    if dataset == "yearly_comparison":
+        yc = build_yearly_comparison(all_txns, party_remarks, home_branch)
+        fys = yc["fys"]
+        headers = ["Party Name", "Category"]
+        for fy in fys:
+            headers.extend([f"{fy} Deposits", f"{fy} Withdrawals", f"{fy} Net"])
+        headers.extend(["All-Years Deposits", "All-Years Withdrawals", "All-Years Net", "Status", "Reason / Remarks"])
+        rows = []
+        for pr in yc["party_rows"]:
+            row = [pr["party_name"], pr["entity_group_label"]]
+            for fy in fys:
+                b = pr["by_fy"].get(fy, {"deposits": 0.0, "withdrawals": 0.0, "net": 0.0})
+                row.extend([f"{b['deposits']:.2f}", f"{b['withdrawals']:.2f}", f"{b['net']:.2f}"])
+            c = pr["combined"]
+            row.extend([f"{c['deposits']:.2f}", f"{c['withdrawals']:.2f}", f"{c['net']:.2f}", pr["status"], pr["remark"]])
+            rows.append(row)
+        return "Yearly_Comparison.csv", _rows_to_csv_bytes(headers, rows)
+
+    if dataset == "party_detail":
+        tallies = build_party_tallies(filtered_txns, party_remarks)
+        match = next((p for p in tallies if p["party_name"] == party_name), None)
+        if not match:
+            return "Party_Empty.csv", _rows_to_csv_bytes(["Message"], [["Party not found in active filter scope."]])
+        safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in party_name)[:40]
+        if group_by == "month":
+            headers = ["Month", "FY", "Txn Count", "Deposits (In)", "Withdrawals (Out)", "Net Difference"]
+            rows = [
+                [m["month_label"], m["fy"], m["count"], f"{m['deposits']:.2f}", f"{m['withdrawals']:.2f}", f"{m['net']:.2f}"]
+                for m in match["monthly_breakdown"]
+            ]
+            return f"{safe_name}_Monthly.csv", _rows_to_csv_bytes(headers, rows)
+        if group_by == "year":
+            headers = ["Financial Year", "Txn Count", "Deposits (In)", "Withdrawals (Out)", "Net Difference"]
+            rows = [
+                [y["fy"], y["count"], f"{y['deposits']:.2f}", f"{y['withdrawals']:.2f}", f"{y['net']:.2f}"]
+                for y in match["yearly_breakdown"]
+            ]
+            return f"{safe_name}_Yearly.csv", _rows_to_csv_bytes(headers, rows)
+
+        headers = ["Date", "FY", "Month", "Statement", "Channel", "Sub-Tag", "Ref / Chq", "Deposit (In)", "Withdrawal (Out)", "Running Party Net", "Raw Particulars", "Remarks"]
+        rows = [
+            [
+                t["date_display"], t["fy"], t["month_label"], t["source_file"], t["channel"],
+                t["sub_tag"], t["reference_no"] or t["chq_no"], f"{t['deposit']:.2f}",
+                f"{t['withdrawal']:.2f}", f"{t['running_party_net']:.2f}", t["particulars"], t["remark"],
+            ]
+            for t in match["transactions"]
+        ]
+        return f"{safe_name}_Ledger.csv", _rows_to_csv_bytes(headers, rows)
+
+    # Default: Master Ledger
+    headers = [
+        "Date", "FY", "Month", "Statement File", "Channel", "Category", "Clean Party Name",
+        "Raw Party", "Sub-Tag", "Ref / Chq No", "Withdrawal", "Deposit", "Balance",
+        "Cash Branch", "Cash Scope", "CTS Pair", "Raw Particulars", "Remarks",
+    ]
+    rows = []
+    for t in filtered_txns:
+        st = serialize_txn(t)
+        rows.append([
+            st["date_display"], st["fy"], st["month_label"], st["source_file"], st["channel"],
+            st["entity_group_label"], st["party_name"], st["raw_party"], st["sub_tag"],
+            st["reference_no"] or st["chq_no"], f"{st['withdrawal']:.2f}", f"{st['deposit']:.2f}",
+            f"{st['balance']:.2f}" if st["balance"] is not None else "", st["cash_branch"],
+            st["cash_scope"], st["cts_pair_id"], st["particulars"], st["remark"],
+        ])
+    return "Cleaned_Master_Ledger.csv", _rows_to_csv_bytes(headers, rows)
