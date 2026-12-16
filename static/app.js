@@ -515,60 +515,43 @@ function renderYearlyComparison() {
   const start = (state.yearlyPage - 1) * pageSize;
   const pageRows = rows.slice(start, start + pageSize);
 
-  // Compact stacked In / Out / Net per FY so multi-year matrices fit cleanly without horizontal scrolling
-  const fyCount = Math.max(1, fys.length);
-  const partyW = Math.max(16, 26 - fyCount * 2);
-  const catW = 10;
-  const combW = 14;
-  const statusW = 10;
-  const eachFyW = Math.max(10, Math.floor((100 - partyW - catW - combW - statusW) / fyCount));
-  const remW = 100 - (partyW + catW + combW + statusW + eachFyW * fyCount);
+  const fyGroupHeads = fys.map((f) => `<th colspan="3" class="fy-group-head">${esc(f)}</th>`).join("");
+  const fySubHeads = fys.map(() => `<th class="num fy-group-start">In (₹)</th><th class="num">Out (₹)</th><th class="num">Net (₹)</th>`).join("");
 
-  const colGroup = `
-    <colgroup>
-      <col style="width:${partyW + remW}%" />
-      <col style="width:${catW}%" />
-      ${fys.map(() => `<col style="width:${eachFyW}%" />`).join("")}
-      <col style="width:${combW}%" />
-      <col style="width:${statusW}%" />
-    </colgroup>`;
-
-  const headCols = fys.map((f) => `<th class="num">${esc(f)}<span class="cell-sub" style="text-align:right">In / Out / Net</span></th>`).join("");
   document.getElementById("yearlyPartyWrap").innerHTML = `
-    <table class="data-table">
-      ${colGroup}
+    <table class="data-table yearly-table">
       <thead>
         <tr>
-          <th>Party Name</th>
-          <th>Category</th>
-          ${headCols}
-          <th class="num">All-Years<span class="cell-sub" style="text-align:right">In / Out / Net</span></th>
-          <th>Status</th>
+          <th rowspan="2" class="yearly-party-col">Party Name</th>
+          <th rowspan="2">Category</th>
+          ${fyGroupHeads}
+          <th colspan="3" class="fy-group-head">All-Years Combined</th>
+          <th rowspan="2">Status</th>
+        </tr>
+        <tr>
+          ${fySubHeads}
+          <th class="num fy-group-start">In (₹)</th>
+          <th class="num">Out (₹)</th>
+          <th class="num">Net (₹)</th>
         </tr>
       </thead>
       <tbody>
         ${pageRows.map((r) => {
           const fyCells = fys.map((f) => {
             const b = r.by_fy[f] || { deposits: 0, withdrawals: 0, net: 0 };
-            return `<td class="num"><div class="fy-stack">
-              <span class="text-green">+${fmtINR(b.deposits)}</span>
-              <span class="text-red">-${fmtINR(b.withdrawals)}</span>
-              <strong>${fmtINR(b.net)}</strong>
-            </div></td>`;
+            return `<td class="num text-green fy-group-start">${fmtINR(b.deposits)}</td><td class="num text-red">${fmtINR(b.withdrawals)}</td><td class="num"><strong>${fmtINR(b.net)}</strong></td>`;
           }).join("");
           const stCls = r.status === "Tallied" ? "status-tallied" : (r.status === "Net Received" ? "status-received" : "status-paid");
           return `<tr class="clickable" data-party="${esc(r.party_name)}">
-            <td><strong>${esc(r.party_name)}</strong></td>
+            <td class="yearly-party-col"><strong>${esc(r.party_name)}</strong></td>
             <td><span class="tag">${esc(r.entity_group_label)}</span></td>
             ${fyCells}
-            <td class="num"><div class="fy-stack">
-              <span class="text-green">+${fmtINR(r.combined.deposits)}</span>
-              <span class="text-red">-${fmtINR(r.combined.withdrawals)}</span>
-              <strong>${fmtINR(r.combined.net)}</strong>
-            </div></td>
+            <td class="num text-green fy-group-start"><strong>${fmtINR(r.combined.deposits)}</strong></td>
+            <td class="num text-red"><strong>${fmtINR(r.combined.withdrawals)}</strong></td>
+            <td class="num"><strong>${fmtINR(r.combined.net)}</strong></td>
             <td><span class="tag ${stCls}">${esc(r.status)}</span></td>
           </tr>`;
-        }).join("") || `<tr><td colspan="${fys.length + 4}" class="hint" style="text-align:center;padding:20px">No yearly comparison data.</td></tr>`}
+        }).join("") || `<tr><td colspan="${fys.length * 3 + 6}" class="hint" style="text-align:center;padding:20px">No yearly comparison data.</td></tr>`}
       </tbody>
     </table>
   `;
@@ -581,16 +564,16 @@ function renderYearlyComparison() {
     onPage: (p) => { state.yearlyPage = p; renderYearlyComparison(); },
   });
 
-  const cashCols = fys.map((f) => `<th class="num">${esc(f)} Cash</th>`).join("");
+  const cashCols = fys.map((f) => `<th class="num fy-group-start">${esc(f)} Cash</th>`).join("");
   document.getElementById("yearlyCashWrap").innerHTML = `
-    <table class="data-table">
-      <thead><tr><th style="width:28%">Branch / Scope</th>${cashCols}<th class="num">All-Years Combined</th></tr></thead>
+    <table class="data-table yearly-table">
+      <thead><tr><th class="yearly-party-col">Branch / Scope</th>${cashCols}<th class="num fy-group-start">All-Years Combined</th></tr></thead>
       <tbody>
         ${yc.cash_rows.map((cr) => {
           const isSum = cr.scope === "HOME_SUMMARY" || cr.scope === "OTHER_SUMMARY" || cr.scope === "GRAND_TOTAL";
-          const style = isSum ? 'style="background:#f1f5f9;font-weight:700"' : "";
-          const fyCells = fys.map((f) => `<td class="num">${fmtINR(cr.by_fy[f] || 0)}</td>`).join("");
-          return `<tr ${style}><td>${esc(cr.label)}</td>${fyCells}<td class="num">${fmtINR(cr.combined)}</td></tr>`;
+          const rowCls = isSum ? 'class="yearly-sum-row"' : "";
+          const fyCells = fys.map((f) => `<td class="num fy-group-start">${fmtINR(cr.by_fy[f] || 0)}</td>`).join("");
+          return `<tr ${rowCls}><td class="yearly-party-col">${esc(cr.label)}</td>${fyCells}<td class="num fy-group-start">${fmtINR(cr.combined)}</td></tr>`;
         }).join("")}
       </tbody>
     </table>

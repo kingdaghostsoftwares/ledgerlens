@@ -336,10 +336,65 @@ body {
   max-height: 70vh;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
 }
+.table-wrap-scroll {
+  overflow-x: auto;
+}
 .data-table {
   width: 100%;
   table-layout: fixed;
   border-collapse: collapse;
+}
+.data-table.yearly-table {
+  table-layout: auto;
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.yearly-table th,
+.yearly-table td {
+  white-space: nowrap !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+  padding: 8px 11px;
+  vertical-align: middle;
+}
+.yearly-table thead tr:first-child th {
+  top: 0;
+  height: 34px;
+  z-index: 4;
+}
+.yearly-table thead tr:nth-child(2) th {
+  top: 34px;
+  z-index: 4;
+}
+.yearly-table .yearly-party-col {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  min-width: 210px;
+  max-width: 280px;
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
+  background: var(--surface);
+  border-right: 1px solid var(--border-strong);
+  box-shadow: 2px 0 6px rgba(15, 23, 42, 0.05);
+}
+.yearly-table thead .yearly-party-col {
+  z-index: 6;
+  background: var(--surface-alt);
+}
+.yearly-table tbody tr:nth-child(even) .yearly-party-col { background: #fafbfd; }
+.yearly-table tbody tr:hover .yearly-party-col { background: var(--primary-soft); }
+.yearly-table tbody tr.yearly-sum-row td { background: #f1f5f9; font-weight: 700; }
+.yearly-table tbody tr.yearly-sum-row .yearly-party-col { background: #f1f5f9; }
+.fy-group-head {
+  text-align: center !important;
+  background: #eef2f6 !important;
+  border-left: 1px solid var(--border-strong);
+}
+.fy-group-start {
+  border-left: 1px solid var(--border-strong);
 }
 .data-table th {
   position: sticky; top: 0; z-index: 2;
