@@ -1,23 +1,38 @@
-"""PyInstaller build script to package TxnCleaner into a standalone offline Windows app."""
+"""PyInstaller build script to package LedgerLens into a standalone offline Windows app."""
 
+from __future__ import annotations
+
+import argparse
 from pathlib import Path
+import sys
 import PyInstaller.__main__
 
 BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from version import get_version, write_pyinstaller_version_file
 
 
-def build() -> None:
+def build(onefile: bool = False) -> Path:
+    ver = get_version()
+    ico_path = BASE_DIR / "assets" / "ledgerlens.ico"
+    ver_file = write_pyinstaller_version_file(ver, BASE_DIR / "build_version_info.txt")
+
     args = [
         str(BASE_DIR / "desktop_app.py"),
-        "--name=TxnCleaner",
-        "--onefile",
+        "--name=LedgerLens",
+        "--onefile" if onefile else "--onedir",
         "--windowed",
         "--noconfirm",
         "--clean",
         f"--distpath={BASE_DIR / 'dist'}",
         f"--workpath={BASE_DIR / 'build'}",
         f"--specpath={BASE_DIR}",
+        f"--version-file={ver_file}",
         f"--add-data={BASE_DIR / 'static'};static",
+        f"--add-data={BASE_DIR / 'VERSION'};.",
+        f"--add-data={BASE_DIR / 'assets'};assets",
         "--hidden-import=bottle",
         "--hidden-import=sqlite3",
         "--hidden-import=openpyxl",
@@ -75,9 +90,17 @@ def build() -> None:
         "--exclude-module=wx",
         "--exclude-module=gi",
     ]
+    if ico_path.exists():
+        args.insert(3, f"--icon={ico_path}")
+
     PyInstaller.__main__.run(args)
-    print(f"Standalone build complete: {BASE_DIR / 'dist' / 'TxnCleaner.exe'}")
+    out_exe = (BASE_DIR / "dist" / "LedgerLens.exe") if onefile else (BASE_DIR / "dist" / "LedgerLens" / "LedgerLens.exe")
+    print(f"Standalone build complete (v{ver}): {out_exe}")
+    return out_exe
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(description="Build LedgerLens desktop executable")
+    parser.add_argument("--onefile", action="store_true", help="Bundle as a single-file exe instead of --onedir")
+    ns = parser.parse_args()
+    build(onefile=ns.onefile)

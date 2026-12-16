@@ -27,6 +27,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from app import create_app, create_workspace
+from version import get_version
 
 
 class _ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
@@ -144,7 +145,7 @@ def main() -> None:
 
             webview.settings["ALLOW_DOWNLOADS"] = True
             webview.create_window(
-                "Transaction Cleaner & Party Reconciliation (Offline)",
+                f"LedgerLens v{get_version()} — Bank Statement Cleaner & Reconciliation (Offline)",
                 url,
                 width=1360,
                 height=860,

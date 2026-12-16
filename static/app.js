@@ -239,6 +239,11 @@ function renderAll() {
   syncFilterControls();
 
   const d = state.data;
+  if (d.app_version) {
+    const vb = document.getElementById("appVersionBadge");
+    if (vb) vb.textContent = "v" + d.app_version;
+    document.title = `LedgerLens v${d.app_version} — Transaction Cleaner & Party Reconciliation`;
+  }
   if (d.needs_onboarding) {
     openClientModal("onboarding");
   }

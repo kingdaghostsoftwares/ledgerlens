@@ -14,3 +14,6 @@ dist/
 *.tmp
 anonymized_samples/
 .pytest_cache/
+installer_out/
+build_version_info.txt
+

@@ -12,12 +12,19 @@ import sys
 
 
 def resolve_data_root(explicit_data_dir: str | Path | None = None) -> Path:
-    """Resolve persistent app data directory (AppData when frozen, local data/ in dev)."""
+    """Resolve persistent app data directory (AppData\\LedgerLens when frozen, local data/ in dev)."""
     if explicit_data_dir is not None:
         return Path(explicit_data_dir)
     if getattr(sys, "frozen", False):
         base = Path(os.environ.get("LOCALAPPDATA", Path.home()))
-        return base / "TxnCleaner"
+        target = base / "LedgerLens"
+        legacy = base / "TxnCleaner"
+        if not target.exists() and legacy.exists():
+            try:
+                shutil.copytree(legacy, target)
+            except Exception:
+                pass
+        return target
     return Path(__file__).resolve().parents[1] / "data"
 
 

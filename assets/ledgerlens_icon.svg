@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="ledgerGrad" x1="24" y1="18" x2="172" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#24477a" />
+      <stop offset="55%" stop-color="#1b365d" />
+      <stop offset="100%" stop-color="#0f2544" />
+    </linearGradient>
+    <linearGradient id="lensRingGrad" x1="94" y1="88" x2="210" y2="204" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b82f6" />
+      <stop offset="50%" stop-color="#1d4ed8" />
+      <stop offset="100%" stop-color="#1e40af" />
+    </linearGradient>
+    <linearGradient id="handleGrad" x1="192" y1="186" x2="236" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1d4ed8" />
+      <stop offset="100%" stop-color="#0f2544" />
+    </linearGradient>
+    <linearGradient id="badgeGrad" x1="176" y1="74" x2="220" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22c55e" />
+      <stop offset="100%" stop-color="#15803d" />
+    </linearGradient>
+  </defs>
+
+  <!-- Stylized Bank Ledger Sheet (transparent canvas, no background) -->
+  <rect x="24" y="18" width="150" height="194" rx="22" fill="url(#ledgerGrad)" />
+  <rect x="25.5" y="19.5" width="147" height="191" rx="20.5" stroke="#ffffff" stroke-opacity="0.18" stroke-width="3" />
+
+  <!-- Ledger Header Strip & Top Accent -->
+  <rect x="44" y="42" width="76" height="12" rx="6" fill="#60a5fa" />
+  <rect x="130" y="42" width="24" height="12" rx="6" fill="#22c55e" />
+
+  <!-- Ledger Rows -->
+  <rect x="44" y="74" width="110" height="9" rx="4.5" fill="#e2e8f0" fill-opacity="0.92" />
+  <rect x="44" y="98" width="84" height="9" rx="4.5" fill="#cbd5e1" fill-opacity="0.72" />
+  <rect x="44" y="122" width="66" height="9" rx="4.5" fill="#cbd5e1" fill-opacity="0.62" />
+  <rect x="44" y="146" width="52" height="9" rx="4.5" fill="#cbd5e1" fill-opacity="0.52" />
+  <rect x="44" y="172" width="64" height="10" rx="5" fill="#60a5fa" fill-opacity="0.82" />
+
+  <!-- Magnifying Lens Handle -->
+  <path d="M192 186 L228 222" stroke="url(#handleGrad)" stroke-width="26" stroke-linecap="round" />
+  <path d="M192 186 L228 222" stroke="#ffffff" stroke-opacity="0.18" stroke-width="6" stroke-linecap="round" />
+
+  <!-- Magnifying Lens Glass & Ring -->
+  <circle cx="152" cy="146" r="58" fill="#f8fafc" fill-opacity="0.96" />
+  <circle cx="152" cy="146" r="58" stroke="url(#lensRingGrad)" stroke-width="15" />
+  <circle cx="152" cy="146" r="49" stroke="#ffffff" stroke-opacity="0.65" stroke-width="2" />
+
+  <!-- Geometric Rupee Symbol (pure vector path, zero font dependency) -->
+  <path
+    d="M132 120 H172
+       M132 135 H172
+       M136 120 H150
+       C161 120 165 127 165 135
+       C165 144 159 150 147 150
+       H134
+       L163 177"
+    stroke="#0f2544"
+    stroke-width="10.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Verified Audit Checkmark Badge -->
+  <circle cx="198" cy="96" r="24" fill="url(#badgeGrad)" stroke="#ffffff" stroke-width="4.5" />
+  <path
+    d="M188 96 L195 103 L209 89"
+    stroke="#ffffff"
+    stroke-width="6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

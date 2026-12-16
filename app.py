@@ -61,6 +61,7 @@ from parsers.models import ParsedStatement, PasswordRequiredError, Reconciliatio
 from parsers.ocr_engine import file_sha256, release_ocr_engine, set_ocr_progress_callback
 from parsers.router import parse_any_statement, unlock_pdf_password
 from parsers.tabular import inspect_tabular_headers
+from version import get_version
 from workspace.client_manager import ClientManager
 from workspace.store import WorkspaceStore
 from workspace.vault import PasswordVault
@@ -563,6 +564,7 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
     edited_total = sum(1 for t in filtered_txns if t.is_manually_edited)
 
     return {
+        "app_version": get_version(),
         "clients": clients_list,
         "active_client_id": ws.client_id,
         "client_profile": ws.profile,
@@ -1419,7 +1421,7 @@ def main() -> None:
         handler_class=_FastWSGIHandler,
     )
     url = f"http://{args.host}:{args.port}"
-    print(f"LedgerLens | Active client: {ws.profile.get('name', '(Onboarding)')} | Statements: {len(ws.statements)} | {url}")
+    print(f"LedgerLens v{get_version()} | Active client: {ws.profile.get('name', '(Onboarding)')} | Statements: {len(ws.statements)} | {url}")
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:
