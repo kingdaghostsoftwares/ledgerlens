@@ -57,6 +57,15 @@ class CleanedTransaction:
     account_label: str = ""
     is_contra: bool = False
     contra_match_id: str = ""
+    has_balance_mismatch: bool = False
+    expected_balance: Decimal | None = None
+    prev_balance: Decimal | None = None
+    mismatch_note: str = ""
+    is_manually_edited: bool = False
+    original_withdrawal: Decimal | None = None
+    original_deposit: Decimal | None = None
+    original_balance: Decimal | None = None
+    is_first_row_in_statement: bool = False
 
 
 def compute_fy(d: date) -> str:

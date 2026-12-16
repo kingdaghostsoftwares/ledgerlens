@@ -34,6 +34,8 @@ class _ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
 
 
 class _QuietWSGIHandler(WSGIRequestHandler):
+    disable_nagle_algorithm = True
+
     def log_message(self, format: str, *args: object) -> None:
         return
 

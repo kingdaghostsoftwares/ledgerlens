@@ -17,6 +17,7 @@ const state = {
   },
   partyFilter: "THIRD_PARTY",
   ycFilter: "THIRD_PARTY",
+  txnFilter: "ALL",
   partySort: { key: "volume", dir: -1 },
   selectedParties: new Set(),
   drawerParty: null,
@@ -38,6 +39,7 @@ const state = {
   clientModalMode: "create",
   pendingPasswordAction: null,
   uploadQueue: [],
+  isUploading: false,
 };
 
 function resetPages() {
@@ -114,7 +116,7 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.remove("hidden");
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.add("hidden"), 3000);
+  showToast._t = setTimeout(() => el.classList.add("hidden"), 3200);
 }
 
 function askConfirm(title, msg, okLabel = "Confirm", okClass = "btn-danger-solid") {
@@ -155,11 +157,16 @@ function buildFilterQuery() {
   return p.toString();
 }
 
+function applyStatePayload(payload) {
+  state.data = payload;
+  renderAll();
+}
+
 async function fetchState() {
   const qs = buildFilterQuery();
   const res = await fetch("/api/state?" + qs);
-  state.data = await res.json();
-  renderAll();
+  const data = await res.json();
+  applyStatePayload(data);
 }
 
 function syncFilterControls() {
@@ -217,6 +224,16 @@ function syncFilterControls() {
   });
 }
 
+function updateTxnFilterPills(mismatchCount, editedCount) {
+  const mBtn = document.getElementById("pillTxnMismatch");
+  const eBtn = document.getElementById("pillTxnEdited");
+  if (mBtn) mBtn.textContent = `Mismatches Only (${mismatchCount ?? 0})`;
+  if (eBtn) eBtn.textContent = `Manually Edited (${editedCount ?? 0})`;
+  document.querySelectorAll("[data-txnfilter]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.txnfilter === state.txnFilter);
+  });
+}
+
 function renderAll() {
   if (!state.data) return;
   syncFilterControls();
@@ -256,6 +273,7 @@ function renderAll() {
   document.getElementById("kpiParties").textContent = k.third_party_count;
   document.getElementById("kpiUnbalanced").textContent = `${k.third_party_unbalanced_count} with net difference`;
 
+  updateTxnFilterPills(d.mismatch_total, d.edited_total);
   renderAuditStrip();
   renderActiveTab();
 
@@ -284,7 +302,7 @@ function renderAuditStrip() {
     chips.push(`<button class="audit-chip chip-info" onclick="jumpToAudit('remarks')">Large Party Diffs (≥ ₹1L) Missing Remarks: ${aa.missing_remarks.length}</button>`);
   }
   if (aa.unverified_or_locked && aa.unverified_or_locked.length) {
-    chips.push(`<button class="audit-chip chip-danger" onclick="jumpToAudit('files')">Locked / Unverified Files: ${aa.unverified_or_locked.length}</button>`);
+    chips.push(`<button class="audit-chip chip-danger" onclick="jumpToAudit('mismatches')">Locked / Unverified Files: ${aa.unverified_or_locked.length}</button>`);
   }
   if (!chips.length) {
     strip.classList.add("hidden");
@@ -302,36 +320,68 @@ window.jumpToAudit = function (kind) {
     document.querySelectorAll("[data-pfilter]").forEach((x) => x.classList.toggle("active", x.dataset.pfilter === "NEEDS_REMARK"));
     switchTab("party-tally");
     renderPartyTally();
+  } else if (kind === "mismatches") {
+    if (state.data && state.data.mismatch_total > 0) {
+      jumpToMismatchFilter("");
+    } else {
+      switchTab("rules-import");
+    }
   } else if (kind === "files") {
     switchTab("rules-import");
+  }
+};
+
+window.jumpToMismatchFilter = function (sourceFile = "") {
+  const vm = document.getElementById("verifyModal");
+  if (vm) vm.classList.add("hidden");
+  if (sourceFile) {
+    state.filter.scope = "file";
+    state.filter.file = sourceFile;
+  }
+  state.txnFilter = "MISMATCH";
+  state.txnsPage = 1;
+  switchTab("all-txns");
+  if (sourceFile) {
+    fetchState();
   }
 };
 
 function renderPartyTally() {
   const d = state.data;
   const banner = document.getElementById("suggestionsBanner");
-  if (d.merge_suggestions && d.merge_suggestions.length) {
+  const sugs = d.merge_suggestions || [];
+  if (sugs.length) {
     banner.classList.remove("hidden");
-    const limit = state.showAllSuggestions ? d.merge_suggestions.length : 15;
-    const shown = d.merge_suggestions.slice(0, limit);
-    const moreBtn = d.merge_suggestions.length > 15
-      ? `<button class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="toggleShowAllSuggestions()">${state.showAllSuggestions ? "Show top 15" : `Show all ${d.merge_suggestions.length}`}</button>`
+    const limit = state.showAllSuggestions ? sugs.length : 15;
+    const shown = sugs.slice(0, limit);
+    const moreBtn = sugs.length > 15
+      ? `<button class="btn btn-secondary btn-sm" data-action="toggle-all-sugs">${state.showAllSuggestions ? "Show top 15" : `Show all ${sugs.length}`}</button>`
       : "";
-    banner.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px"><strong>Smart Merge Suggestions (${d.merge_suggestions.length})</strong>${moreBtn}</div>` +
-      shown.map((s) => `
+    banner.innerHTML = `
+      <div class="suggestions-header">
+        <strong>Smart Merge Suggestions — Review (&lt; 90%) (${sugs.length})</strong>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-primary btn-sm" data-action="merge-all">Merge All (${sugs.length})</button>
+          ${moreBtn}
+        </div>
+      </div>` +
+      shown.map((s, idx) => `
         <div class="suggestion-row">
-          <span><strong>${esc(s.a)}</strong> (${s.count_a}) ↔ <strong>${esc(s.b)}</strong> (${s.count_b})
-            <span class="tag">${esc(s.reason)}</span></span>
-          <span style="display:flex;gap:6px">
-            <button class="btn btn-primary btn-sm" onclick="acceptSuggestion('${esc(s.a)}','${esc(s.b)}','${esc(s.suggested_canonical)}')">
+          <span class="suggestion-names">
+            <strong>${esc(s.a)}</strong> (${s.count_a}) ↔ <strong>${esc(s.b)}</strong> (${s.count_b})
+            <span class="tag">${esc(s.reason)}</span>
+          </span>
+          <span class="suggestion-actions">
+            <button class="btn btn-primary btn-sm" data-action="merge-one" data-idx="${idx}">
               Merge as "${esc(s.suggested_canonical)}"
             </button>
-            <button class="btn btn-secondary btn-sm" onclick="dismissSuggestion('${esc(s.a)}','${esc(s.b)}')">Ignore</button>
+            <button class="btn btn-secondary btn-sm" data-action="dismiss-one" data-idx="${idx}">Ignore</button>
           </span>
         </div>
       `).join("");
   } else {
     banner.classList.add("hidden");
+    banner.innerHTML = "";
   }
 
   let rows = d.party_tallies.slice();
@@ -399,11 +449,6 @@ function renderPartyTally() {
   updateMergeButton();
 }
 
-window.toggleShowAllSuggestions = function () {
-  state.showAllSuggestions = !state.showAllSuggestions;
-  renderPartyTally();
-};
-
 function updateMergeButton() {
   const btn = document.getElementById("btnMergeSelected");
   const n = state.selectedParties.size;
@@ -423,17 +468,34 @@ function renderYearlyComparison() {
   const start = (state.yearlyPage - 1) * pageSize;
   const pageRows = rows.slice(start, start + pageSize);
 
-  const headCols = fys.map((f) => `<th class="num">${esc(f)} In</th><th class="num">${esc(f)} Out</th><th class="num">${esc(f)} Net</th>`).join("");
+  // Compact stacked In / Out / Net per FY so multi-year matrices fit cleanly without horizontal scrolling
+  const fyCount = Math.max(1, fys.length);
+  const partyW = Math.max(16, 26 - fyCount * 2);
+  const catW = 10;
+  const combW = 14;
+  const statusW = 10;
+  const eachFyW = Math.max(10, Math.floor((100 - partyW - catW - combW - statusW) / fyCount));
+  const remW = 100 - (partyW + catW + combW + statusW + eachFyW * fyCount);
+
+  const colGroup = `
+    <colgroup>
+      <col style="width:${partyW + remW}%" />
+      <col style="width:${catW}%" />
+      ${fys.map(() => `<col style="width:${eachFyW}%" />`).join("")}
+      <col style="width:${combW}%" />
+      <col style="width:${statusW}%" />
+    </colgroup>`;
+
+  const headCols = fys.map((f) => `<th class="num">${esc(f)}<span class="cell-sub" style="text-align:right">In / Out / Net</span></th>`).join("");
   document.getElementById("yearlyPartyWrap").innerHTML = `
     <table class="data-table">
+      ${colGroup}
       <thead>
         <tr>
           <th>Party Name</th>
           <th>Category</th>
           ${headCols}
-          <th class="num">All-Years In</th>
-          <th class="num">All-Years Out</th>
-          <th class="num">All-Years Net</th>
+          <th class="num">All-Years<span class="cell-sub" style="text-align:right">In / Out / Net</span></th>
           <th>Status</th>
         </tr>
       </thead>
@@ -441,19 +503,25 @@ function renderYearlyComparison() {
         ${pageRows.map((r) => {
           const fyCells = fys.map((f) => {
             const b = r.by_fy[f] || { deposits: 0, withdrawals: 0, net: 0 };
-            return `<td class="num text-green">${fmtINR(b.deposits)}</td><td class="num text-red">${fmtINR(b.withdrawals)}</td><td class="num">${fmtINR(b.net)}</td>`;
+            return `<td class="num"><div class="fy-stack">
+              <span class="text-green">+${fmtINR(b.deposits)}</span>
+              <span class="text-red">-${fmtINR(b.withdrawals)}</span>
+              <strong>${fmtINR(b.net)}</strong>
+            </div></td>`;
           }).join("");
           const stCls = r.status === "Tallied" ? "status-tallied" : (r.status === "Net Received" ? "status-received" : "status-paid");
-          return `<tr class="clickable" onclick="openPartyDrawer('${esc(r.party_name)}')">
+          return `<tr class="clickable" data-party="${esc(r.party_name)}">
             <td><strong>${esc(r.party_name)}</strong></td>
             <td><span class="tag">${esc(r.entity_group_label)}</span></td>
             ${fyCells}
-            <td class="num text-green"><strong>${fmtINR(r.combined.deposits)}</strong></td>
-            <td class="num text-red"><strong>${fmtINR(r.combined.withdrawals)}</strong></td>
-            <td class="num"><strong>${fmtINR(r.combined.net)}</strong></td>
+            <td class="num"><div class="fy-stack">
+              <span class="text-green">+${fmtINR(r.combined.deposits)}</span>
+              <span class="text-red">-${fmtINR(r.combined.withdrawals)}</span>
+              <strong>${fmtINR(r.combined.net)}</strong>
+            </div></td>
             <td><span class="tag ${stCls}">${esc(r.status)}</span></td>
           </tr>`;
-        }).join("")}
+        }).join("") || `<tr><td colspan="${fys.length + 4}" class="hint" style="text-align:center;padding:20px">No yearly comparison data.</td></tr>`}
       </tbody>
     </table>
   `;
@@ -469,7 +537,7 @@ function renderYearlyComparison() {
   const cashCols = fys.map((f) => `<th class="num">${esc(f)} Cash</th>`).join("");
   document.getElementById("yearlyCashWrap").innerHTML = `
     <table class="data-table">
-      <thead><tr><th>Branch / Scope</th>${cashCols}<th class="num">All-Years Combined</th></tr></thead>
+      <thead><tr><th style="width:28%">Branch / Scope</th>${cashCols}<th class="num">All-Years Combined</th></tr></thead>
       <tbody>
         ${yc.cash_rows.map((cr) => {
           const isSum = cr.scope === "HOME_SUMMARY" || cr.scope === "OTHER_SUMMARY" || cr.scope === "GRAND_TOTAL";
@@ -539,7 +607,7 @@ function renderCashDeposits() {
   });
   const acctHtml = Array.from(seenAccts.values()).map((s) => `
     <div style="display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap">
-      <span style="min-width:210px"><strong>${esc(s.account_label || s.account_no)}</strong></span>
+      <span style="min-width:200px"><strong>${esc(s.account_label || s.account_no)}</strong></span>
       <input type="text" class="control control-sm acct-hb-inp" data-acct="${esc(s.account_no)}" value="${esc(s.home_branch || cs.home_branch)}" />
       <button class="btn btn-secondary btn-sm" onclick="saveAccountHomeBranch('${esc(s.account_no)}', this)">Save</button>
     </div>
@@ -584,28 +652,54 @@ function renderCashDeposits() {
 
 async function renderAllTxns() {
   const body = document.getElementById("allTxnsBody");
-  const data = await fetchPagedTransactions({ page: state.txnsPage, page_size: state.txnsPageSize });
+  const extra = { page: state.txnsPage, page_size: state.txnsPageSize };
+  if (state.txnFilter === "MISMATCH") extra.mismatch_only = "1";
+  else if (state.txnFilter === "EDITED") extra.edited_only = "1";
+
+  const data = await fetchPagedTransactions(extra);
   state.txnsPage = data.page;
-  body.innerHTML = data.items.map((t) => `
-    <tr>
-      <td style="white-space:nowrap">${esc(t.date_display)}</td>
-      <td style="white-space:nowrap">${esc(t.fy)}</td>
-      <td style="white-space:nowrap">${esc(t.account_label || t.source_file)}</td>
-      <td><span class="tag">${esc(t.channel)}</span></td>
-      <td><span class="tag">${esc(t.entity_group_label)}</span></td>
-      <td>
-        <strong>${esc(t.party_name)}</strong>
-        ${t.is_contra ? `<span class="tag status-received">Contra${t.contra_match_id ? " " + esc(t.contra_match_id) : ""}</span>` : ""}
-        ${t.cts_pair_id ? `<span class="tag status-paid">CTS Bounce Pair</span>` : ""}
-      </td>
-      <td>${esc(t.reference_no || t.chq_no)}</td>
-      <td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td>
-      <td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td>
-      <td class="num">${fmtINR(t.balance)}</td>
-      <td style="max-width:260px">${esc(t.particulars)}</td>
-      <td><button class="btn btn-secondary btn-sm" onclick="openEditTxn('${esc(t.txn_id)}')">Edit</button></td>
-    </tr>
-  `).join("") || `<tr><td colspan="12" class="hint" style="text-align:center;padding:24px">No transactions match filter.</td></tr>`;
+  updateTxnFilterPills(data.mismatch_count, data.edited_count);
+
+  body.innerHTML = data.items.map((t) => {
+    const rowCls = t.has_balance_mismatch ? "row-mismatch" : "";
+    const refTxt = t.reference_no || t.chq_no;
+    return `
+      <tr class="${rowCls}">
+        <td>
+          <strong>${esc(t.date_display)}</strong>
+          <span class="cell-sub">${esc(t.fy)}</span>
+        </td>
+        <td>
+          <div>${esc(t.account_label || t.source_file)}</div>
+          <div style="margin-top:2px">
+            <span class="tag">${esc(t.channel)}</span>
+            <span class="tag">${esc(t.entity_group_label)}</span>
+          </div>
+        </td>
+        <td>
+          <div>
+            <strong>${esc(t.party_name)}</strong>
+            ${t.is_contra ? `<span class="tag status-received">Contra${t.contra_match_id ? " " + esc(t.contra_match_id) : ""}</span>` : ""}
+            ${t.cts_pair_id ? `<span class="tag status-paid">CTS Bounce Pair</span>` : ""}
+            ${t.is_manually_edited ? `<span class="tag badge-edited">Edited</span>` : ""}
+            ${t.has_balance_mismatch ? `<span class="tag badge-mismatch">Mismatch</span>` : ""}
+          </div>
+          ${t.remark ? `<span class="cell-sub">Note: ${esc(t.remark)}</span>` : ""}
+        </td>
+        <td>
+          <div>${esc(t.particulars)}</div>
+          ${refTxt ? `<span class="cell-sub">Ref/Chq: ${esc(refTxt)}</span>` : ""}
+        </td>
+        <td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td>
+        <td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td>
+        <td class="num">
+          <div>${fmtINR(t.balance)}</div>
+          ${t.has_balance_mismatch && t.expected_balance !== null ? `<span class="mismatch-inline">⚠ Exp ${fmtINR(t.expected_balance)}</span>` : ""}
+        </td>
+        <td><button class="btn btn-secondary btn-xs" onclick="openEditTxn('${esc(t.txn_id)}')">Edit</button></td>
+      </tr>
+    `;
+  }).join("") || `<tr><td colspan="8" class="hint" style="text-align:center;padding:24px">${state.txnFilter === "MISMATCH" ? "No balance mismatches in this filter scope." : "No transactions match filter."}</td></tr>`;
 
   renderPager("allTxnsPager", {
     page: data.page,
@@ -632,19 +726,20 @@ async function renderSelfCharges() {
   const data = await fetchPagedTransactions({ entity_groups: groups, page: state.selfPage, page_size: 100 });
   state.selfPage = data.page;
 
-  document.getElementById("selfOtherBody").innerHTML = data.items.map((t) => `
-    <tr>
-      <td>${esc(t.date_display)}</td>
-      <td>${esc(t.account_label || t.source_file)}</td>
-      <td><span class="tag">${esc(t.entity_group_label)}</span></td>
-      <td><span class="tag">${esc(t.channel)}</span></td>
-      <td><strong>${esc(t.party_name)}</strong> ${t.is_contra ? '<span class="tag status-received">Contra</span>' : ""}</td>
-      <td>${esc(t.reference_no || t.chq_no)}</td>
-      <td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td>
-      <td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td>
-      <td>${esc(t.particulars)}</td>
-    </tr>
-  `).join("") || `<tr><td colspan="9" class="hint" style="text-align:center;padding:20px">No transactions in selected scope.</td></tr>`;
+  document.getElementById("selfOtherBody").innerHTML = data.items.map((t) => {
+    const refTxt = t.reference_no || t.chq_no;
+    return `
+      <tr>
+        <td>${esc(t.date_display)}</td>
+        <td>${esc(t.account_label || t.source_file)}</td>
+        <td><span class="tag">${esc(t.entity_group_label)}</span><span class="tag">${esc(t.channel)}</span></td>
+        <td><strong>${esc(t.party_name)}</strong> ${t.is_contra ? '<span class="tag status-received">Contra</span>' : ""}</td>
+        <td><div>${esc(t.particulars)}</div>${refTxt ? `<span class="cell-sub">Ref/Chq: ${esc(refTxt)}</span>` : ""}</td>
+        <td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td>
+        <td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td>
+      </tr>
+    `;
+  }).join("") || `<tr><td colspan="7" class="hint" style="text-align:center;padding:20px">No transactions in selected scope.</td></tr>`;
 
   renderPager("selfOtherPager", {
     page: data.page,
@@ -669,7 +764,7 @@ function renderRulesAndFiles() {
 
   document.getElementById("loadedFilesList").innerHTML = d.statements.map((s) => `
     <div class="file-row ${s.is_excluded ? "file-excluded" : ""}">
-      <div>
+      <div style="min-width:0;flex:1">
         <strong>${esc(s.source_file)}</strong> — ${esc(s.account_label || s.bank_name)} (${s.txn_count} txns)
         <div class="hint">${esc(s.parser_used)}${s.is_ocr ? " • OCR" : ""} • ${esc(s.period_from)} to ${esc(s.period_to)}</div>
       </div>
@@ -679,7 +774,7 @@ function renderRulesAndFiles() {
           <span>${s.is_excluded ? "Excluded" : "Included"}</span>
         </label>
         <span class="tag ${s.is_excluded ? "status-excluded" : (s.is_verified ? "status-tallied" : "status-paid")}">
-          ${s.is_excluded ? "Excluded" : (s.is_verified ? "Verified" : "Check")}
+          ${s.is_excluded ? "Excluded" : (s.is_verified ? "Verified" : "Mismatch")}
         </span>
         ${s.is_readonly ? '<span class="tag">Source Folder</span>' : `<button class="btn btn-danger btn-sm" onclick="confirmDeleteUploadedFile('${esc(s.source_file)}')">Remove</button>`}
       </div>
@@ -697,11 +792,11 @@ function renderRulesAndFiles() {
 
   const aliases = (d.rules && d.rules.aliases) || {};
   const entries = Object.entries(aliases);
-  document.getElementById("aliasesBody").innerHTML = entries.map(([raw, can]) => `
+  document.getElementById("aliasesBody").innerHTML = entries.map(([raw, can], idx) => `
     <tr>
       <td>${esc(raw)}</td>
       <td><strong>${esc(can)}</strong></td>
-      <td><button class="btn btn-secondary btn-sm" onclick="deleteAlias('${esc(raw)}')">Undo</button></td>
+      <td><button class="btn btn-secondary btn-xs" data-undo-idx="${idx}">Undo</button></td>
     </tr>
   `).join("") || `<tr><td colspan="3" class="hint">No alias rules saved yet.</td></tr>`;
 }
@@ -730,25 +825,24 @@ async function openPartyDrawer(partyName, page = 1) {
   ).join("");
 
   renderDrawerBody(p);
-  document.getElementById("drawerBackdrop").classList.remove("hidden");
-  document.getElementById("partyDrawer").classList.remove("hidden");
+  document.getElementById("partyModal").classList.remove("hidden");
 }
 
 function renderDrawerBody(p) {
   const wrap = document.getElementById("drawerTableWrap");
   if (state.drawerMode === "month") {
-    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Month</th><th>FY</th><th class="num">Txns</th><th class="num">In</th><th class="num">Out</th><th class="num">Net</th></tr></thead><tbody>` +
+    wrap.innerHTML = `<table class="data-table"><colgroup><col style="width:20%"/><col style="width:16%"/><col style="width:10%"/><col style="width:18%"/><col style="width:18%"/><col style="width:18%"/></colgroup><thead><tr><th>Month</th><th>FY</th><th class="num">Txns</th><th class="num">In</th><th class="num">Out</th><th class="num">Net</th></tr></thead><tbody>` +
       p.monthly_breakdown.map((m) => `<tr><td><strong>${esc(m.month_label)}</strong></td><td>${esc(m.fy)}</td><td class="num">${m.count}</td><td class="num text-green">${fmtINR(m.deposits)}</td><td class="num text-red">${fmtINR(m.withdrawals)}</td><td class="num"><strong>${fmtINR(m.net)}</strong></td></tr>`).join("") +
       `</tbody></table>`;
     renderPager("drawerPager", { page: 1, totalPages: 1, total: 0, pageSize: 100 });
   } else if (state.drawerMode === "year") {
-    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Financial Year</th><th class="num">Txns</th><th class="num">In</th><th class="num">Out</th><th class="num">Net</th></tr></thead><tbody>` +
+    wrap.innerHTML = `<table class="data-table"><colgroup><col style="width:28%"/><col style="width:12%"/><col style="width:20%"/><col style="width:20%"/><col style="width:20%"/></colgroup><thead><tr><th>Financial Year</th><th class="num">Txns</th><th class="num">In</th><th class="num">Out</th><th class="num">Net</th></tr></thead><tbody>` +
       p.yearly_breakdown.map((y) => `<tr><td><strong>${esc(y.fy)}</strong></td><td class="num">${y.count}</td><td class="num text-green">${fmtINR(y.deposits)}</td><td class="num text-red">${fmtINR(y.withdrawals)}</td><td class="num"><strong>${fmtINR(y.net)}</strong></td></tr>`).join("") +
       `</tbody></table>`;
     renderPager("drawerPager", { page: 1, totalPages: 1, total: 0, pageSize: 100 });
   } else {
-    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Date</th><th>Account</th><th>Channel</th><th class="num">In</th><th class="num">Out</th><th class="num">Party Net</th><th>Particulars</th></tr></thead><tbody>` +
-      p.transactions.map((t) => `<tr><td style="white-space:nowrap">${esc(t.date_display)}</td><td>${esc(t.account_label || t.source_file)}</td><td><span class="tag">${esc(t.channel)}</span></td><td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td><td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td><td class="num"><strong>${fmtINR(t.running_party_net)}</strong></td><td>${esc(t.particulars)}</td></tr>`).join("") +
+    wrap.innerHTML = `<table class="data-table"><colgroup><col style="width:11%"/><col style="width:16%"/><col style="width:11%"/><col style="width:11%"/><col style="width:11%"/><col style="width:12%"/><col style="width:28%"/></colgroup><thead><tr><th>Date</th><th>Account</th><th>Channel</th><th class="num">In</th><th class="num">Out</th><th class="num">Party Net</th><th>Particulars</th></tr></thead><tbody>` +
+      p.transactions.map((t) => `<tr><td>${esc(t.date_display)}</td><td>${esc(t.account_label || t.source_file)}</td><td><span class="tag">${esc(t.channel)}</span></td><td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td><td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td><td class="num"><strong>${fmtINR(t.running_party_net)}</strong></td><td>${esc(t.particulars)}</td></tr>`).join("") +
       `</tbody></table>`;
     renderPager("drawerPager", {
       page: p.page,
@@ -765,8 +859,7 @@ function closePartyDrawer() {
   state.drawerParty = null;
   state.drawerPartyData = null;
   state.drawerPage = 1;
-  document.getElementById("partyDrawer").classList.add("hidden");
-  document.getElementById("drawerBackdrop").classList.add("hidden");
+  document.getElementById("partyModal").classList.add("hidden");
 }
 
 function openClientModal(mode = "create") {
@@ -806,13 +899,13 @@ window.toggleStatementExcluded = async function (fileName, excluded) {
 
 window.confirmDeleteUploadedFile = async function (fn) {
   const ok = await askConfirm(
-    "Remove Statement?",
-    `Remove "${fn}" from this client's workspace? This deletes the uploaded copy and recalculates all totals.`,
+    "Remove Statement & Transactions?",
+    `Remove "${fn}" from this client's workspace? This deletes the uploaded file, all imported transactions belonging to it, and any manual edits for that statement.`,
     "Remove Statement"
   );
   if (!ok) return;
   await fetch("/api/files/" + encodeURIComponent(fn), { method: "DELETE" });
-  showToast("Removed " + fn);
+  showToast("Removed " + fn + " and its transactions");
   fetchState();
 };
 
@@ -844,30 +937,75 @@ window.jumpToMonth = function (monthKey) {
   fetchState();
 };
 
-window.acceptSuggestion = async function (a, b, canonical) {
-  await fetch("/api/rules/merge", {
+async function acceptSuggestionByIdx(idx, btn) {
+  const sugs = (state.data && state.data.merge_suggestions) || [];
+  const s = sugs[idx];
+  if (!s) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Merging...";
+  }
+  try {
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/rules/merge?" + qs, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sources: [s.a, s.b], canonical: s.suggested_canonical }),
+    });
+    const out = await res.json();
+    if (!res.ok) {
+      showToast(out.error || "Merge failed");
+      return;
+    }
+    showToast(`Merged into "${s.suggested_canonical}"`);
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+  } catch (err) {
+    showToast("Merge failed: " + err.message);
+  }
+}
+
+async function dismissSuggestionByIdx(idx, btn) {
+  const sugs = (state.data && state.data.merge_suggestions) || [];
+  const s = sugs[idx];
+  if (!s) return;
+  if (btn) btn.disabled = true;
+  const qs = buildFilterQuery() + "&include_state=1";
+  const res = await fetch("/api/rules/dismiss-suggestion?" + qs, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sources: [a, b], canonical }),
+    body: JSON.stringify({ a: s.a, b: s.b }),
   });
-  showToast(`Merged into "${canonical}"`);
-  fetchState();
-};
+  const out = await res.json();
+  if (out.state) applyStatePayload(out.state);
+  else await fetchState();
+}
 
-window.dismissSuggestion = async function (a, b) {
-  await fetch("/api/rules/dismiss-suggestion", {
+async function mergeAllSuggestions(btn) {
+  const sugs = (state.data && state.data.merge_suggestions) || [];
+  if (!sugs.length) return;
+  const ok = await askConfirm(
+    "Merge All Suggestions?",
+    `Automatically merge all ${sugs.length} suggested party variant pair(s) (< 90%)? You can undo any merged alias later in Rules & Import.`,
+    `Merge All (${sugs.length})`,
+    "btn-primary"
+  );
+  if (!ok) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Merging All...";
+  }
+  const qs = buildFilterQuery() + "&include_state=1";
+  const res = await fetch("/api/rules/merge-all?" + qs, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ a, b }),
+    body: JSON.stringify({ min_score: 84 }),
   });
-  fetchState();
-};
-
-window.deleteAlias = async function (raw) {
-  await fetch("/api/rules/alias?raw=" + encodeURIComponent(raw), { method: "DELETE" });
-  showToast("Alias removed");
-  fetchState();
-};
+  const out = await res.json();
+  showToast(`Merged ${out.merged_count || 0} party variant(s)`);
+  if (out.state) applyStatePayload(out.state);
+  else await fetchState();
+}
 
 window.promptUnlockExisting = function (fileName) {
   state.pendingPasswordAction = { type: "existing", fileName };
@@ -877,15 +1015,73 @@ window.promptUnlockExisting = function (fileName) {
   document.getElementById("inpPdfPassword").focus();
 };
 
+function updateEditBalancePreview() {
+  const t = state.editingTxn;
+  if (!t) return;
+  const typeVal = document.getElementById("editTxnType").value;
+  const amtRaw = document.getElementById("editTxnAmount").value;
+  const amtNum = Number(amtRaw);
+  const openingInp = document.getElementById("editTxnOpening");
+
+  let prevBal = t.prev_balance;
+  if (t.is_first_row_in_statement && openingInp && openingInp.value.trim() !== "") {
+    const ob = Number(openingInp.value);
+    if (!Number.isNaN(ob)) prevBal = ob;
+  }
+
+  const previewEl = document.getElementById("editTxnBalPreview");
+  if (prevBal === null || prevBal === undefined || Number.isNaN(amtNum)) {
+    previewEl.classList.remove("is-mismatch");
+    previewEl.innerHTML = `<strong>Original Parsed Balance:</strong> ${fmtINR(t.original_balance ?? t.balance)}`;
+    return;
+  }
+
+  const newBal = typeVal === "DEPOSIT" ? (prevBal + amtNum) : (prevBal - amtNum);
+  const opSym = typeVal === "DEPOSIT" ? "+" : "−";
+  const origBal = t.original_balance ?? t.balance;
+  const mismatchHtml = t.has_balance_mismatch
+    ? `<div class="text-red" style="margin-top:4px"><strong>Current Status:</strong> Mismatch (${esc(t.mismatch_note)})</div>`
+    : `<div class="text-green" style="margin-top:4px"><strong>Current Status:</strong> Running balance matches</div>`;
+
+  previewEl.classList.toggle("is-mismatch", !!t.has_balance_mismatch);
+  previewEl.innerHTML = `
+    <div><strong>Previous Row Balance:</strong> ${fmtINR(prevBal)}</div>
+    <div><strong>Auto-Calculated Balance:</strong> ${fmtINR(prevBal)} ${opSym} ${fmtINR(amtNum)} = <strong class="text-navy">${fmtINR(newBal)}</strong> <span class="hint">(${newBal < 0 ? "Dr" : "Cr"})</span></div>
+    <div class="hint">Original Parsed Balance: ${fmtINR(origBal)}</div>
+    ${mismatchHtml}
+  `;
+}
+
 window.openEditTxn = function (txnId) {
   const t = state.txnById.get(txnId);
   if (!t) return;
   state.editingTxn = t;
-  document.getElementById("editTxnDesc").textContent = `${t.date_display} | ${t.particulars}`;
+
+  const isDep = t.deposit > 0 && Number(t.withdrawal) === 0;
+  const amt = isDep ? Number(t.deposit) : Number(t.withdrawal);
+  document.getElementById("editTxnDesc").textContent = `${t.date_display} • ${t.source_file} • ${t.particulars}`;
+  document.getElementById("editTxnType").value = isDep ? "DEPOSIT" : "WITHDRAWAL";
+  document.getElementById("editTxnAmount").value = amt.toFixed(2);
+  document.getElementById("editTxnCascade").checked = false;
+
+  const openWrap = document.getElementById("editTxnOpeningWrap");
+  const openInp = document.getElementById("editTxnOpening");
+  if (t.is_first_row_in_statement) {
+    openWrap.classList.remove("hidden");
+    const ovMap = (state.data && state.data.rules && state.data.rules.statement_opening_overrides) || {};
+    openInp.value = ovMap[t.source_file] !== undefined ? ovMap[t.source_file] : (t.prev_balance !== null && t.prev_balance !== undefined ? Number(t.prev_balance).toFixed(2) : "");
+  } else {
+    openWrap.classList.add("hidden");
+    openInp.value = "";
+  }
+
   document.getElementById("editTxnParty").value = t.party_name;
   document.getElementById("editTxnGroup").value = t.entity_group;
   document.getElementById("editTxnRemark").value = t.remark || "";
   document.getElementById("editTxnApplyAll").checked = false;
+  document.getElementById("btnResetTxnOverride").classList.toggle("hidden", !t.is_manually_edited);
+
+  updateEditBalancePreview();
   document.getElementById("editTxnModal").classList.remove("hidden");
 };
 
@@ -906,14 +1102,59 @@ function switchTab(tabId) {
   renderActiveTab();
 }
 
-async function uploadPdfWithOptionalPassword(file, password = "", savePassword = false, forceDup = false) {
+function updateUploadProgressUI({ title, detail, percent, visible = true }) {
+  const box = document.getElementById("uploadProgress");
+  if (!box) return;
+  if (!visible) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  document.getElementById("uploadProgressTitle").textContent = title || "Importing...";
+  document.getElementById("uploadProgressDetail").textContent = detail || "";
+  const pct = Math.max(0, Math.min(100, Math.round(percent || 0)));
+  document.getElementById("uploadProgressPct").textContent = `${pct}%`;
+  document.getElementById("uploadProgressBar").style.width = `${pct}%`;
+}
+
+async function uploadPdfWithOptionalPassword(file, password = "", savePassword = false, forceDup = false, fileIdx = 1, totalFiles = 1) {
+  const jobId = "job_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
   const fd = new FormData();
   fd.append("file", file);
+  fd.append("job_id", jobId);
   if (password) fd.append("password", password);
   if (savePassword) fd.append("save_password", "true");
   if (forceDup) fd.append("force", "true");
-  const res = await fetch("/api/upload", { method: "POST", body: fd });
-  const data = await res.json();
+
+  updateUploadProgressUI({
+    title: `Importing ${fileIdx} of ${totalFiles}: ${file.name}`,
+    detail: "Uploading statement...",
+    percent: 8,
+    visible: true,
+  });
+
+  const pollTimer = setInterval(async () => {
+    try {
+      const pr = await fetch("/api/upload/progress/" + encodeURIComponent(jobId));
+      if (!pr.ok) return;
+      const info = await pr.json();
+      updateUploadProgressUI({
+        title: `Importing ${fileIdx} of ${totalFiles}: ${file.name}`,
+        detail: info.detail || "Processing...",
+        percent: info.percent || 10,
+        visible: true,
+      });
+    } catch (_) {}
+  }, 250);
+
+  let res;
+  let data;
+  try {
+    res = await fetch("/api/upload", { method: "POST", body: fd });
+    data = await res.json();
+  } finally {
+    clearInterval(pollTimer);
+  }
 
   if (res.status === 409 && data.duplicate) {
     const keepAnyway = await askConfirm(
@@ -923,13 +1164,13 @@ async function uploadPdfWithOptionalPassword(file, password = "", savePassword =
       "btn-primary"
     );
     if (keepAnyway) {
-      return uploadPdfWithOptionalPassword(file, password, savePassword, true);
+      return uploadPdfWithOptionalPassword(file, password, savePassword, true, fileIdx, totalFiles);
     }
     return false;
   }
 
   if (res.status === 423 && data.password_required) {
-    state.pendingPasswordAction = { type: "upload", file };
+    state.pendingPasswordAction = { type: "upload", file, fileIdx, totalFiles };
     document.getElementById("pwModalMsg").textContent = data.message || `"${file.name}" requires a password.`;
     document.getElementById("inpPdfPassword").value = "";
     document.getElementById("passwordModal").classList.remove("hidden");
@@ -942,32 +1183,46 @@ async function uploadPdfWithOptionalPassword(file, password = "", savePassword =
     return false;
   }
   document.getElementById("passwordModal").classList.add("hidden");
-  showToast("Imported " + file.name);
+  updateUploadProgressUI({
+    title: `Imported ${fileIdx} of ${totalFiles}: ${file.name}`,
+    detail: `Done (${data.statement ? data.statement.txn_count : 0} transactions)`,
+    percent: 100,
+    visible: true,
+  });
+  const autoNote = data.auto_merged_count ? ` • Auto-merged ${data.auto_merged_count} ≥90% variants` : "";
+  showToast(`Imported ${file.name}${autoNote}`);
   return true;
 }
 
 async function processUploadQueue() {
-  const prog = document.getElementById("uploadProgress");
+  if (state.isUploading) return;
+  state.isUploading = true;
+  const triggerBtn = document.getElementById("btnTriggerUpload");
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Importing...";
+  }
   const total = state.uploadQueue.length;
   let idx = 0;
   try {
     while (state.uploadQueue.length) {
       idx += 1;
       const file = state.uploadQueue[0];
-      if (prog) {
-        prog.textContent = `Importing ${idx} of ${total}: ${file.name}...`;
-        prog.classList.remove("hidden");
-      }
       const ext = file.name.split(".").pop().toLowerCase();
       if (ext === "pdf") {
-        const outcome = await uploadPdfWithOptionalPassword(file);
+        const outcome = await uploadPdfWithOptionalPassword(file, "", false, false, idx, Math.max(total, idx));
         if (outcome === "waiting_password") {
-          // Pause queue until password modal submits or closes
           return;
         }
         state.uploadQueue.shift();
       } else {
         state.uploadQueue.shift();
+        updateUploadProgressUI({
+          title: `Inspecting ${idx} of ${Math.max(total, idx)}: ${file.name}`,
+          detail: "Detecting spreadsheet columns...",
+          percent: 35,
+          visible: true,
+        });
         const fd = new FormData();
         fd.append("file", file);
         const res = await fetch("/api/upload/inspect", { method: "POST", body: fd });
@@ -980,9 +1235,13 @@ async function processUploadQueue() {
       }
     }
   } finally {
-    if (prog && !state.uploadQueue.length) {
-      prog.classList.add("hidden");
-      prog.textContent = "";
+    state.isUploading = false;
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = "Choose Statement File(s)";
+    }
+    if (!state.uploadQueue.length) {
+      updateUploadProgressUI({ visible: false });
     }
   }
   fetchState();
@@ -1058,7 +1317,42 @@ document.addEventListener("DOMContentLoaded", () => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
 
-  // Delegated listeners for Party Tally table (attached once)
+  // Delegated click handler for Smart Merge Suggestions banner (no inline onclick quotes issue)
+  const suggBanner = document.getElementById("suggestionsBanner");
+  suggBanner.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action]");
+    if (!btn) return;
+    const act = btn.dataset.action;
+    if (act === "toggle-all-sugs") {
+      state.showAllSuggestions = !state.showAllSuggestions;
+      renderPartyTally();
+    } else if (act === "merge-all") {
+      mergeAllSuggestions(btn);
+    } else if (act === "merge-one") {
+      acceptSuggestionByIdx(Number(btn.dataset.idx), btn);
+    } else if (act === "dismiss-one") {
+      dismissSuggestionByIdx(Number(btn.dataset.idx), btn);
+    }
+  });
+
+  // Delegated Undo handler for Saved Aliases table
+  document.getElementById("aliasesBody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-undo-idx]");
+    if (!btn) return;
+    const aliases = (state.data && state.data.rules && state.data.rules.aliases) || {};
+    const entries = Object.entries(aliases);
+    const pair = entries[Number(btn.dataset.undoIdx)];
+    if (!pair) return;
+    btn.disabled = true;
+    const qs = buildFilterQuery() + "&include_state=1&raw=" + encodeURIComponent(pair[0]);
+    const res = await fetch("/api/rules/alias?" + qs, { method: "DELETE" });
+    const out = await res.json();
+    showToast("Alias undone & marked ignored");
+    if (out.state) applyStatePayload(out.state);
+    else fetchState();
+  });
+
+  // Delegated listeners for Party Tally table & Yearly Comparison party click
   const partyTallyBody = document.getElementById("partyTallyBody");
   partyTallyBody.addEventListener("click", (e) => {
     if (e.target.closest("input, button")) return;
@@ -1075,6 +1369,21 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  document.getElementById("yearlyPartyWrap").addEventListener("click", (e) => {
+    const tr = e.target.closest("tr.clickable");
+    if (tr && tr.dataset.party) openPartyDrawer(tr.dataset.party);
+  });
+
+  // All Transactions filter pills
+  document.querySelectorAll("[data-txnfilter]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.txnFilter = b.dataset.txnfilter;
+      state.txnsPage = 1;
+      document.querySelectorAll("[data-txnfilter]").forEach((x) => x.classList.toggle("active", x === b));
+      renderAllTxns();
+    });
+  });
+
   // Client Switcher, Create, Edit & Delete
   document.getElementById("selClient").addEventListener("change", async (e) => {
     const cid = e.target.value;
@@ -1086,6 +1395,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     state.selectedParties.clear();
     state.txnById.clear();
+    state.txnFilter = "ALL";
     resetPages();
     closePartyDrawer();
     state.filter = { scope: "all", fy: "", file: "", month: "", date_from: "", date_to: "", bank: "", account_type: "", account_no: "", channel: "", search: "" };
@@ -1150,7 +1460,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const act = state.pendingPasswordAction;
     if (!act || !pw) return;
     if (act.type === "upload") {
-      const outcome = await uploadPdfWithOptionalPassword(act.file, pw, savePw);
+      const outcome = await uploadPdfWithOptionalPassword(act.file, pw, savePw, false, act.fileIdx || 1, act.totalFiles || 1);
       if (outcome !== "waiting_password") {
         state.uploadQueue.shift();
         await processUploadQueue();
@@ -1190,6 +1500,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("btnResetFilters").addEventListener("click", () => {
     state.filter = { scope: "all", fy: "", file: "", month: "", date_from: "", date_to: "", bank: "", account_type: "", account_no: "", channel: "", search: "" };
+    state.txnFilter = "ALL";
     document.getElementById("inpSearch").value = "";
     resetPages();
     fetchState();
@@ -1241,20 +1552,35 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnConfirmMerge").addEventListener("click", async () => {
     const canonical = document.getElementById("inpMergeCanonical").value.trim();
     if (!canonical) return;
-    await fetch("/api/rules/merge", {
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/rules/merge?" + qs, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sources: Array.from(state.selectedParties), canonical }),
     });
+    const out = await res.json();
     state.selectedParties.clear();
     document.getElementById("mergeModal").classList.add("hidden");
     showToast(`Merged into "${canonical}"`);
-    fetchState();
+    if (out.state) applyStatePayload(out.state);
+    else fetchState();
   });
 
-  // Drawer + Backdrop
+  // Party Modal controls + Click-outside-to-close on all non-onboarding modals
   document.getElementById("btnCloseDrawer").addEventListener("click", closePartyDrawer);
-  document.getElementById("drawerBackdrop").addEventListener("click", closePartyDrawer);
+  document.querySelectorAll(".modal").forEach((m) => {
+    m.addEventListener("click", (e) => {
+      if (e.target !== m) return;
+      if (m.id === "clientModal" && state.data && state.data.needs_onboarding) return;
+      if (m.id === "partyModal") {
+        closePartyDrawer();
+        return;
+      }
+      if (m.id === "passwordModal") state.uploadQueue = [];
+      m.classList.add("hidden");
+    });
+  });
+
   document.getElementById("btnSaveDrawerRemark").addEventListener("click", () => {
     if (state.drawerParty) savePartyRemark(state.drawerParty, document.getElementById("drawerRemarkInput").value);
   });
@@ -1319,9 +1645,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const stmts = state.data.statements;
     document.getElementById("verifyModalBody").innerHTML = stmts.map((s) => `
       <div class="card" style="margin-bottom:12px">
-        <h4>${esc(s.source_file)} (${esc(s.account_label || s.bank_name)}) — <span class="${s.is_excluded ? "hint" : (s.is_verified ? "text-green" : "text-red")}">${s.is_excluded ? "EXCLUDED" : (s.is_verified ? "100% VERIFIED" : "MISMATCH")}</span></h4>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <h4 style="margin:0">${esc(s.source_file)} (${esc(s.account_label || s.bank_name)}) — <span class="${s.is_excluded ? "hint" : (s.is_verified ? "text-green" : "text-red")}">${s.is_excluded ? "EXCLUDED" : (s.is_verified ? "100% VERIFIED" : "MISMATCH")}</span></h4>
+          ${!s.is_excluded && !s.is_verified ? `<button class="btn btn-primary btn-sm" onclick="jumpToMismatchFilter('${esc(s.source_file)}')">Review Mismatches in All Transactions →</button>` : ""}
+        </div>
         <p class="hint">${esc(s.verification_mode)} • ${s.txn_count} txns • Withdrawals: ${fmtINR(s.computed_withdrawals)} (Printed: ${fmtINR(s.expected_withdrawals)}) • Deposits: ${fmtINR(s.computed_deposits)} (Printed: ${fmtINR(s.expected_deposits)}) • Closing: ${fmtINR(s.closing_balance)}</p>
-        ${s.balance_errors && s.balance_errors.length ? `<div class="suggestions-banner" style="background:var(--red-bg);border-color:var(--red-border);color:var(--red);margin:8px 0"><strong>Balance Mismatch Details:</strong><ul style="margin:4px 0 0;padding-left:18px">${s.balance_errors.slice(0, 10).map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
+        ${s.balance_errors && s.balance_errors.length ? `<div class="suggestions-banner" style="background:var(--red-bg);border-color:var(--red-border);color:var(--red);margin:8px 0"><strong>Balance Mismatch Details (${s.balance_errors.length}):</strong><ul style="margin:4px 0 0;padding-left:18px">${s.balance_errors.slice(0, 10).map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
         ${s.page_checks.length ? `<table class="data-table"><thead><tr><th>Page</th><th class="num">Computed W</th><th class="num">Printed W</th><th class="num">Computed D</th><th class="num">Printed D</th><th class="num">Closing Bal</th><th>Status</th></tr></thead><tbody>` +
           s.page_checks.map((pc) => `<tr><td>Page ${pc.page_no}</td><td class="num">${fmtINR(pc.computed_w)}</td><td class="num">${fmtINR(pc.expected_w)}</td><td class="num">${fmtINR(pc.computed_d)}</td><td class="num">${fmtINR(pc.expected_d)}</td><td class="num">${fmtINR(pc.closing_balance)}</td><td><span class="tag ${pc.ok ? "status-tallied" : "status-paid"}">${pc.ok ? "OK" : "FAIL"}</span></td></tr>`).join("") +
           `</tbody></table>` : ""}
@@ -1330,24 +1659,65 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("verifyModal").classList.remove("hidden");
   });
 
+  // Live balance preview listeners inside Edit Transaction modal
+  ["editTxnType", "editTxnAmount", "editTxnOpening"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener("input", updateEditBalancePreview);
+      el.addEventListener("change", updateEditBalancePreview);
+    }
+  });
+
   document.getElementById("btnSaveTxnOverride").addEventListener("click", async () => {
     const t = state.editingTxn;
     if (!t) return;
-    await fetch("/api/transaction/override", {
+    const amtRaw = document.getElementById("editTxnAmount").value.trim();
+    if (amtRaw === "" || Number(amtRaw) < 0 || Number.isNaN(Number(amtRaw))) {
+      return showToast("Enter a valid non-negative amount");
+    }
+    const payload = {
+      txn_id: t.txn_id,
+      raw_party: t.raw_party,
+      party_name: document.getElementById("editTxnParty").value,
+      entity_group: document.getElementById("editTxnGroup").value,
+      remark: document.getElementById("editTxnRemark").value,
+      apply_to_all_raw: document.getElementById("editTxnApplyAll").checked,
+      txn_type: document.getElementById("editTxnType").value,
+      amount: amtRaw,
+      recalc_balance: true,
+      cascade_balance: document.getElementById("editTxnCascade").checked,
+    };
+    if (t.is_first_row_in_statement) {
+      payload.opening_balance = document.getElementById("editTxnOpening").value.trim();
+    }
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/transaction/override?" + qs, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        txn_id: t.txn_id,
-        raw_party: t.raw_party,
-        party_name: document.getElementById("editTxnParty").value,
-        entity_group: document.getElementById("editTxnGroup").value,
-        remark: document.getElementById("editTxnRemark").value,
-        apply_to_all_raw: document.getElementById("editTxnApplyAll").checked,
-      }),
+      body: JSON.stringify(payload),
     });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error || "Failed to save edit");
     document.getElementById("editTxnModal").classList.add("hidden");
-    showToast("Saved transaction override");
-    fetchState();
+    showToast("Saved edit — balance recalculated");
+    if (out.state) applyStatePayload(out.state);
+    else fetchState();
+  });
+
+  document.getElementById("btnResetTxnOverride").addEventListener("click", async () => {
+    const t = state.editingTxn;
+    if (!t) return;
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/transaction/override?" + qs, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ txn_id: t.txn_id, reset: true }),
+    });
+    const out = await res.json();
+    document.getElementById("editTxnModal").classList.add("hidden");
+    showToast("Restored original parsed values");
+    if (out.state) applyStatePayload(out.state);
+    else fetchState();
   });
 
   // Multi-file Drag & Drop + File Picker

@@ -134,6 +134,7 @@ class ReconciliationReport:
     balance_errors: list[str] = field(default_factory=list)
     is_verified: bool = False
     verification_mode: str = "3-Layer (Row + Page + Grand Total)"
+    brought_forward: Decimal | None = None
 
 
 @dataclass

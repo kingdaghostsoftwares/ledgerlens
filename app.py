@@ -1,17 +1,21 @@
-"""Local multi-client web dashboard server for Transaction Cleaner & Party Reconciliation."""
+"""Local multi-client web dashboard server for LedgerLens (Transaction Cleaner & Party Reconciliation)."""
 
 from __future__ import annotations
 
 import argparse
-from decimal import Decimal
+from dataclasses import replace
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
 from pathlib import Path
+import re
+from socketserver import ThreadingMixIn
 import sys
 import threading
 import urllib.parse
 import webbrowser
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from bottle import Bottle, HTTPResponse, request, response, static_file
 
@@ -43,16 +47,18 @@ from cleaner.aggregator import (
 from cleaner.classifier import CleanedTransaction, classify_transaction
 from cleaner.normalizer import (
     apply_workspace_rules,
+    auto_merge_suggestions,
+    cluster_and_apply_merges,
     find_merge_suggestions,
-    load_workspace_state,
+    reconcile_statement_transactions,
     resolve_alias,
-    save_workspace_state,
+    update_suggestions_after_merge,
 )
 from exporter.csv_export import export_csv_dataset
 from exporter.excel_export import export_full_workbook, export_party_workbook
 from exporter.pdf_export import export_full_pdf, export_party_pdf
-from parsers.models import ParsedStatement, PasswordRequiredError
-from parsers.ocr_engine import file_sha256, release_ocr_engine
+from parsers.models import ParsedStatement, PasswordRequiredError, ReconciliationReport
+from parsers.ocr_engine import file_sha256, release_ocr_engine, set_ocr_progress_callback
 from parsers.router import parse_any_statement, unlock_pdf_password
 from parsers.tabular import inspect_tabular_headers
 from workspace.client_manager import ClientManager
@@ -60,6 +66,17 @@ from workspace.store import WorkspaceStore
 from workspace.vault import PasswordVault
 
 STATIC_DIR = BASE_DIR / "static"
+
+
+class _ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+
+
+class _FastWSGIHandler(WSGIRequestHandler):
+    disable_nagle_algorithm = True
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
 
 
 def _mapping_hash(tmap: dict | None) -> str:
@@ -76,15 +93,40 @@ def _clamp_int(raw: object, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, val))
 
 
+def _parse_money_input(raw: object) -> Decimal | None:
+    s = re.sub(r"[\s,₹]", "", str(raw or ""))
+    if not s:
+        return None
+    try:
+        return Decimal(s).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return None
+
+
+def _empty_state_dict(home_branch: str = "SHILLONG") -> dict:
+    return {
+        "home_branch": home_branch,
+        "aliases": {},
+        "txn_overrides": {},
+        "party_remarks": {},
+        "dismissed_suggestions": [],
+        "excluded_files": [],
+        "tabular_mappings": {},
+        "statement_opening_overrides": {},
+    }
+
+
 class ActiveWorkspace:
-    """Thread-safe active client workspace backed by ClientManager, WorkspaceStore, and PasswordVault."""
+    """Thread-safe active client workspace backed by ClientManager, WorkspaceStore (SQLite), and PasswordVault."""
 
     def __init__(self, client_manager: ClientManager) -> None:
         self.cm = client_manager
         self.lock = threading.Lock()
+        self._progress_lock = threading.Lock()
+        self._import_jobs: dict[str, dict] = {}
         self.client_id: str = ""
         self.profile: dict = {}
-        self.state: dict = {}
+        self.state: dict = _empty_state_dict()
         self.state_file: Path | None = None
         self.uploads_dir: Path | None = None
         self.vault: PasswordVault | None = None
@@ -92,23 +134,60 @@ class ActiveWorkspace:
         self.statements: list[ParsedStatement] = []
         self.load_errors: list[str] = []
         self.locked_files: list[str] = []
+        self._base_cleaned_cache: list[CleanedTransaction] | None = None
         self._cleaned_cache: list[CleanedTransaction] | None = None
+        self._effective_reconciliations: dict[str, ReconciliationReport] = {}
         self._suggestions_cache: list[dict] | None = None
         self._filter_options_cache: dict | None = None
         self.load_active_client()
 
-    def invalidate_cache(self) -> None:
+    def set_import_progress(
+        self,
+        job_id: str,
+        stage: str,
+        detail: str,
+        percent: int,
+        file_name: str = "",
+        done: bool = False,
+        error: str = "",
+    ) -> None:
+        if not job_id:
+            return
+        with self._progress_lock:
+            self._import_jobs[job_id] = {
+                "job_id": job_id,
+                "file_name": file_name,
+                "stage": stage,
+                "detail": detail,
+                "percent": max(0, min(100, int(percent))),
+                "done": done,
+                "error": error,
+            }
+            if len(self._import_jobs) > 40:
+                oldest = list(self._import_jobs.keys())[:-20]
+                for k in oldest:
+                    self._import_jobs.pop(k, None)
+
+    def get_import_progress(self, job_id: str) -> dict | None:
+        with self._progress_lock:
+            item = self._import_jobs.get(job_id)
+            return dict(item) if item is not None else None
+
+    def invalidate_cache(self, full: bool = True) -> None:
+        if full:
+            self._base_cleaned_cache = None
+            self._effective_reconciliations = {}
+            self._filter_options_cache = None
         self._cleaned_cache = None
         self._suggestions_cache = None
-        self._filter_options_cache = None
 
     def load_active_client(self) -> None:
         cid = self.cm.get_active_client_id()
         self.client_id = cid
-        self.invalidate_cache()
+        self.invalidate_cache(full=True)
         if not cid:
             self.profile = {}
-            self.state = {"home_branch": "SHILLONG", "aliases": {}, "txn_overrides": {}, "party_remarks": {}, "dismissed_suggestions": []}
+            self.state = _empty_state_dict()
             self.state_file = None
             self.uploads_dir = None
             self.vault = None
@@ -122,17 +201,17 @@ class ActiveWorkspace:
         self.profile = self.cm.get_profile(cid)
         self.uploads_dir = uploads_dir
         self.state_file = state_path
-        self.state = load_workspace_state(state_path)
-        if not self.state.get("home_branch") and self.profile.get("default_home_branch"):
-            self.state["home_branch"] = self.profile["default_home_branch"]
         self.vault = PasswordVault(vault_path)
         self.store = WorkspaceStore(self.cm.get_client_db_path(cid))
+        self.store.migrate_from_json_if_needed(state_path)
+        default_hb = self.profile.get("default_home_branch") or "SHILLONG"
+        self.state = self.store.load_workspace_state(default_home_branch=default_hb)
         self.reload_statements()
 
     def reload_statements(self) -> None:
         if not self.client_id or self.uploads_dir is None:
             self.statements = []
-            self.invalidate_cache()
+            self.invalidate_cache(full=True)
             return
 
         statements: list[ParsedStatement] = []
@@ -204,9 +283,10 @@ class ActiveWorkspace:
         self.statements = statements
         self.load_errors = errors
         self.locked_files = locked
-        self.invalidate_cache()
+        self.invalidate_cache(full=True)
+        self.run_auto_merge_90()
 
-    def upsert_loaded_statement(self, parsed: ParsedStatement, file_sha: str, mapping_hash: str) -> None:
+    def upsert_loaded_statement(self, parsed: ParsedStatement, file_sha: str, mapping_hash: str) -> int:
         src = parsed.metadata.source_file
         if self.store is not None:
             p = Path(parsed.metadata.file_path)
@@ -216,27 +296,50 @@ class ActiveWorkspace:
         self.statements = [s for s in self.statements if s.metadata.source_file != src] + [parsed]
         self.locked_files = [fn for fn in self.locked_files if fn != src]
         self.load_errors = [err for err in self.load_errors if not err.startswith(f"{src}: ")]
-        self.invalidate_cache()
+        self.invalidate_cache(full=True)
+        return self.run_auto_merge_90()
 
     def remove_loaded_statement(self, source_file: str) -> None:
         if self.store is not None:
             self.store.delete_statement(source_file)
+        (self.state.get("tabular_mappings") or {}).pop(source_file, None)
+        (self.state.get("statement_opening_overrides") or {}).pop(source_file, None)
+        self.state["excluded_files"] = [x for x in (self.state.get("excluded_files") or []) if x != source_file]
         self.statements = [s for s in self.statements if s.metadata.source_file != source_file]
         self.locked_files = [fn for fn in self.locked_files if fn != source_file]
         self.load_errors = [err for err in self.load_errors if not err.startswith(f"{source_file}: ")]
-        self.invalidate_cache()
+        # Remove orphaned overrides from in-memory state as well
+        kept_ids = {t.txn_id for st in self.statements for t in st.transactions}
+        ovs = self.state.get("txn_overrides") or {}
+        for tid in list(ovs.keys()):
+            if tid not in kept_ids:
+                ovs.pop(tid, None)
+        self.invalidate_cache(full=True)
 
     def get_included_statements(self) -> list[ParsedStatement]:
         excluded = set(self.state.get("excluded_files") or [])
         return [st for st in self.statements if st.metadata.source_file not in excluded]
 
-    def get_cleaned_transactions(self) -> list[CleanedTransaction]:
-        if self._cleaned_cache is not None:
-            return self._cleaned_cache
+    def get_effective_statements(self) -> list[ParsedStatement]:
+        """Return included ParsedStatements with dynamic post-edit ReconciliationReports attached."""
+        self._ensure_base_cleaned()
+        out: list[ParsedStatement] = []
+        for st in self.get_included_statements():
+            eff_rep = self._effective_reconciliations.get(st.metadata.source_file, st.reconciliation)
+            out.append(ParsedStatement(metadata=st.metadata, transactions=st.transactions, reconciliation=eff_rep))
+        return out
+
+    def _ensure_base_cleaned(self) -> list[CleanedTransaction]:
+        if self._base_cleaned_cache is not None:
+            return self._base_cleaned_cache
+
+        all_stmts = self.statements
         included_stmts = self.get_included_statements()
-        if not included_stmts:
-            self._cleaned_cache = []
-            return self._cleaned_cache
+        if not all_stmts:
+            self._base_cleaned_cache = []
+            self._effective_reconciliations = {}
+            return self._base_cleaned_cache
+
         default_home = (self.state.get("home_branch") or self.profile.get("default_home_branch") or "SHILLONG").upper()
         acct_homes = self.profile.get("account_home_branches") or {}
         holder_aliases = list(self.profile.get("holder_aliases") or [])
@@ -244,12 +347,16 @@ class ActiveWorkspace:
             if st.metadata.account_holder and st.metadata.account_holder.upper() not in holder_aliases:
                 holder_aliases.append(st.metadata.account_holder.upper())
         known_accounts = {st.metadata.account_no for st in included_stmts if st.metadata.account_no}
+        included_names = {st.metadata.source_file for st in included_stmts}
 
-        cleaned: list[CleanedTransaction] = []
-        for st in included_stmts:
+        eff_recs: dict[str, ReconciliationReport] = {}
+        cleaned_included: list[CleanedTransaction] = []
+
+        for st in all_stmts:
             st_home = acct_homes.get(st.metadata.account_no) or st.metadata.home_branch or default_home
+            stmt_rows: list[CleanedTransaction] = []
             for raw in st.transactions:
-                cleaned.append(
+                stmt_rows.append(
                     classify_transaction(
                         raw,
                         home_branch=st_home,
@@ -257,28 +364,89 @@ class ActiveWorkspace:
                         known_accounts=known_accounts,
                     )
                 )
+            eff_rep = reconcile_statement_transactions(st, stmt_rows, self.state)
+            eff_recs[st.metadata.source_file] = eff_rep
+            if st.metadata.source_file in included_names:
+                cleaned_included.extend(stmt_rows)
 
-        annotate_cts_pairs(cleaned)
-        detect_contra_pairs(cleaned)
-        apply_workspace_rules(cleaned, self.state, account_home_branches=acct_homes)
-        cleaned.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
-        self._cleaned_cache = cleaned
-        return cleaned
+        annotate_cts_pairs(cleaned_included)
+        detect_contra_pairs(cleaned_included)
+        cleaned_included.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
+        self._effective_reconciliations = eff_recs
+        self._base_cleaned_cache = cleaned_included
+        return cleaned_included
+
+    def get_cleaned_transactions(self) -> list[CleanedTransaction]:
+        if self._cleaned_cache is not None:
+            return self._cleaned_cache
+        base = self._ensure_base_cleaned()
+        if not base:
+            self._cleaned_cache = []
+            return self._cleaned_cache
+
+        acct_homes = self.profile.get("account_home_branches") or {}
+        cloned = [replace(t) for t in base]
+        apply_workspace_rules(cloned, self.state, account_home_branches=acct_homes)
+        self._cleaned_cache = cloned
+        return cloned
+
+    def apply_alias_only_update(self, sources: list[str], canonical: str) -> None:
+        """Fast O(N) in-place update on _cleaned_cache + incremental O(N) suggestion refresh."""
+        if self._cleaned_cache is None:
+            self.get_cleaned_transactions()
+        aliases = self.state.get("aliases") or {}
+        overrides = self.state.get("txn_overrides") or {}
+        for t in self._cleaned_cache or ():
+            ov = overrides.get(t.txn_id)
+            if ov and ov.get("party_name"):
+                t.party_name = resolve_alias(str(ov["party_name"]).strip().upper(), aliases)
+            else:
+                t.party_name = resolve_alias(t.raw_party, aliases)
+
+        if self._suggestions_cache is not None:
+            self._suggestions_cache = update_suggestions_after_merge(
+                self._suggestions_cache,
+                self._cleaned_cache or [],
+                self.state,
+                sources=sources,
+                canonical=canonical,
+                max_suggestions=100,
+                min_score=84,
+                max_score=89,
+            )
+
+    def run_auto_merge_90(self) -> int:
+        """Always-on automatic merge for >= 90% counterparty suggestions."""
+        txns = self.get_cleaned_transactions()
+        if not txns:
+            return 0
+        prev_aliases = dict(self.state.get("aliases") or {})
+        changed = auto_merge_suggestions(txns, self.state, min_score=90)
+        if not changed:
+            return 0
+        new_aliases = self.state.get("aliases") or {}
+        deleted_keys = [k for k in prev_aliases if k not in new_aliases]
+        if self.store is not None:
+            self.store.upsert_aliases(changed, delete_keys=deleted_keys)
+        self.invalidate_cache(full=False)
+        return len(changed)
 
     def get_merge_suggestions(self) -> list[dict]:
+        """Return ONLY < 90% (84%..89%) suggestions for manual review & Merge / Merge All."""
         if self._suggestions_cache is None:
-            self._suggestions_cache = find_merge_suggestions(self.get_cleaned_transactions(), self.state)
+            self._suggestions_cache = find_merge_suggestions(
+                self.get_cleaned_transactions(),
+                self.state,
+                max_suggestions=100,
+                min_score=84,
+                max_score=89,
+            )
         return self._suggestions_cache
 
     def get_filter_options_cached(self) -> dict:
         if self._filter_options_cache is None:
             self._filter_options_cache = get_filter_options(self.get_cleaned_transactions())
         return self._filter_options_cache
-
-    def save_state(self) -> None:
-        if self.state_file is not None:
-            save_workspace_state(self.state_file, self.state)
-        self.invalidate_cache()
 
 
 def _extract_filter_params(q) -> dict:
@@ -301,9 +469,10 @@ def _serialize_statement(
     st: ParsedStatement,
     acct_homes: dict[str, str] | None = None,
     excluded_files: set[str] | None = None,
+    eff_rec: ReconciliationReport | None = None,
 ) -> dict:
     m = st.metadata
-    r = st.reconciliation
+    r = eff_rec if eff_rec is not None else st.reconciliation
     eff_home = (acct_homes or {}).get(m.account_no) or m.home_branch
     return {
         "source_file": m.source_file,
@@ -329,6 +498,7 @@ def _serialize_statement(
         "expected_deposits": float(r.expected_deposits) if r.expected_deposits is not None else None,
         "closing_balance": float(r.closing_balance) if r.closing_balance is not None else None,
         "expected_closing_balance": float(r.expected_closing_balance) if r.expected_closing_balance is not None else None,
+        "brought_forward": float(r.brought_forward) if r.brought_forward is not None else None,
         "is_verified": r.is_verified,
         "verification_mode": r.verification_mode,
         "balance_errors": r.balance_errors,
@@ -352,6 +522,79 @@ def _safe_upload_name(upload) -> str:
     raw = str(getattr(upload, "raw_filename", None) or upload.filename or "statement").replace("\\", "/")
     name = Path(raw).name.strip()
     return "".join(c if c not in '<>:"/\\|?*' else "_" for c in name) or "statement"
+
+
+def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
+    all_txns = ws.get_cleaned_transactions()
+    filtered_txns = filter_transactions(all_txns, **params)
+    filter_desc = describe_filter(**params)
+    home_branch = (ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG").upper()
+    party_remarks = ws.state.get("party_remarks") or {}
+    acct_homes = ws.profile.get("account_home_branches") or {}
+
+    party_tallies = build_party_tallies(
+        filtered_txns, party_remarks, include_transactions=False, include_period_breakdowns=False
+    )
+    cash_summary = build_cash_summary(filtered_txns, home_branch, include_transactions=False)
+    monthly_summary = build_monthly_summary(filtered_txns)
+    yearly_comparison = build_yearly_comparison(all_txns, party_remarks, home_branch)
+    self_other = build_self_and_other(filtered_txns, include_transactions=False)
+    kpis = build_kpis(filtered_txns, party_tallies, cash_summary)
+    suggestions = ws.get_merge_suggestions()
+    excluded_set = set(ws.state.get("excluded_files") or [])
+    stmts_json = [
+        _serialize_statement(
+            s,
+            acct_homes,
+            excluded_set,
+            eff_rec=ws._effective_reconciliations.get(s.metadata.source_file),
+        )
+        for s in ws.statements
+    ]
+    included_stmts = [s for s in stmts_json if not s["is_excluded"]]
+    all_tallies = (
+        party_tallies
+        if len(filtered_txns) == len(all_txns)
+        else build_party_tallies(all_txns, party_remarks, include_transactions=False, include_period_breakdowns=False)
+    )
+    audit_alerts = build_audit_alerts(all_txns, all_tallies, stmts_json, ws.locked_files)
+    clients_list = ws.cm.list_clients()
+    mismatch_total = sum(1 for t in filtered_txns if t.has_balance_mismatch)
+    edited_total = sum(1 for t in filtered_txns if t.is_manually_edited)
+
+    return {
+        "clients": clients_list,
+        "active_client_id": ws.client_id,
+        "client_profile": ws.profile,
+        "needs_onboarding": len(clients_list) == 0,
+        "statements": stmts_json,
+        "included_statement_count": len(included_stmts),
+        "excluded_statement_count": len(stmts_json) - len(included_stmts),
+        "all_verified": all(s["is_verified"] for s in included_stmts) if included_stmts else False,
+        "load_errors": ws.load_errors,
+        "locked_files": ws.locked_files,
+        "vault_entries": ws.vault.list_entries() if ws.vault else [],
+        "audit_alerts": audit_alerts,
+        "filter_options": ws.get_filter_options_cached(),
+        "active_filter": params,
+        "filter_description": filter_desc,
+        "kpis": kpis,
+        "party_tallies": party_tallies,
+        "cash_summary": cash_summary,
+        "monthly_summary": monthly_summary,
+        "yearly_comparison": yearly_comparison,
+        "self_and_other": self_other,
+        "transactions": [],
+        "transaction_total": len(filtered_txns),
+        "mismatch_total": mismatch_total,
+        "edited_total": edited_total,
+        "merge_suggestions": suggestions,
+        "rules": ws.state,
+    }
+
+
+def _wants_state() -> bool:
+    return str(request.query.get("include_state") or "").strip().lower() in ("1", "true", "yes")
 
 
 def create_app(ws: ActiveWorkspace) -> Bottle:
@@ -447,62 +690,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             ws.load_active_client()
             return {"ok": True, "active_client_id": ws.client_id}
 
-    # --- State ---
+    # --- State & Transactions ---
     @app.get("/api/state")
     def api_state():
         with ws.lock:
             params = _extract_filter_params(request.query)
-            all_txns = ws.get_cleaned_transactions()
-            filtered_txns = filter_transactions(all_txns, **params)
-            filter_desc = describe_filter(**params)
-            home_branch = (ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG").upper()
-            party_remarks = ws.state.get("party_remarks") or {}
-            acct_homes = ws.profile.get("account_home_branches") or {}
-
-            party_tallies = build_party_tallies(
-                filtered_txns, party_remarks, include_transactions=False, include_period_breakdowns=False
-            )
-            cash_summary = build_cash_summary(filtered_txns, home_branch, include_transactions=False)
-            monthly_summary = build_monthly_summary(filtered_txns)
-            yearly_comparison = build_yearly_comparison(all_txns, party_remarks, home_branch)
-            self_other = build_self_and_other(filtered_txns, include_transactions=False)
-            kpis = build_kpis(filtered_txns, party_tallies, cash_summary)
-            suggestions = ws.get_merge_suggestions()
-            excluded_set = set(ws.state.get("excluded_files") or [])
-            stmts_json = [_serialize_statement(s, acct_homes, excluded_set) for s in ws.statements]
-            included_stmts = [s for s in stmts_json if not s["is_excluded"]]
-            all_tallies = party_tallies if len(filtered_txns) == len(all_txns) else build_party_tallies(
-                all_txns, party_remarks, include_transactions=False, include_period_breakdowns=False
-            )
-            audit_alerts = build_audit_alerts(all_txns, all_tallies, stmts_json, ws.locked_files)
-
-            payload = {
-                "clients": ws.cm.list_clients(),
-                "active_client_id": ws.client_id,
-                "client_profile": ws.profile,
-                "needs_onboarding": len(ws.cm.list_clients()) == 0,
-                "statements": stmts_json,
-                "included_statement_count": len(included_stmts),
-                "excluded_statement_count": len(stmts_json) - len(included_stmts),
-                "all_verified": all(s["is_verified"] for s in included_stmts) if included_stmts else False,
-                "load_errors": ws.load_errors,
-                "locked_files": ws.locked_files,
-                "vault_entries": ws.vault.list_entries() if ws.vault else [],
-                "audit_alerts": audit_alerts,
-                "filter_options": ws.get_filter_options_cached(),
-                "active_filter": params,
-                "filter_description": filter_desc,
-                "kpis": kpis,
-                "party_tallies": party_tallies,
-                "cash_summary": cash_summary,
-                "monthly_summary": monthly_summary,
-                "yearly_comparison": yearly_comparison,
-                "self_and_other": self_other,
-                "transactions": [],
-                "transaction_total": len(filtered_txns),
-                "merge_suggestions": suggestions,
-                "rules": ws.state,
-            }
+            payload = _build_state_payload(ws, params)
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(payload, ensure_ascii=False)
 
@@ -526,6 +719,17 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             elif cash_scope == "CHARGES":
                 rows = [t for t in rows if t.is_cash_handling_charge]
 
+            scope_total = len(rows)
+            mismatch_count = sum(1 for t in rows if t.has_balance_mismatch)
+            edited_count = sum(1 for t in rows if t.is_manually_edited)
+
+            mismatch_only = str(request.query.get("mismatch_only") or "").strip().lower() in ("1", "true", "yes")
+            edited_only = str(request.query.get("edited_only") or "").strip().lower() in ("1", "true", "yes")
+            if mismatch_only:
+                rows = [t for t in rows if t.has_balance_mismatch]
+            elif edited_only:
+                rows = [t for t in rows if t.is_manually_edited]
+
             page_size = _clamp_int(request.query.get("page_size"), 100, 10, 500)
             total = len(rows)
             total_pages = max(1, math.ceil(total / page_size))
@@ -537,6 +741,9 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             return json.dumps(
                 {
                     "total": total,
+                    "scope_total": scope_total,
+                    "mismatch_count": mismatch_count,
+                    "edited_count": edited_count,
                     "page": page,
                     "page_size": page_size,
                     "total_pages": total_pages,
@@ -589,7 +796,15 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(summary, ensure_ascii=False)
 
-    # --- Upload, Password Prompt & Vault ---
+    # --- Upload, Progress, Password Prompt & Vault ---
+    @app.get("/api/upload/progress/<job_id>")
+    def api_upload_progress(job_id):
+        prog = ws.get_import_progress(job_id)
+        response.content_type = "application/json; charset=utf-8"
+        if prog is None:
+            return json.dumps({"job_id": job_id, "stage": "starting", "detail": "Preparing upload...", "percent": 5, "done": False})
+        return json.dumps(prog, ensure_ascii=False)
+
     @app.post("/api/upload/inspect")
     def api_upload_inspect():
         if not ws.client_id or ws.uploads_dir is None:
@@ -621,13 +836,16 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         if ext not in (".pdf", ".csv", ".xlsx", ".xlsm"):
             return HTTPResponse(status=400, body=json.dumps({"error": "Unsupported file type. Upload PDF, CSV, or XLSX."}))
 
+        job_id = str(request.forms.get("job_id") or "").strip()
         password = str(request.forms.get("password") or "")
         save_pw = str(request.forms.get("save_password") or "").lower() in ("true", "1", "yes")
         force_dup = str(request.forms.get("force") or "").lower() in ("true", "1", "yes")
+
+        ws.set_import_progress(job_id, "uploading", f"Receiving {safe_name}...", 10, file_name=safe_name)
         tmp_dest = ws.uploads_dir / f"_tmp_{safe_name}"
         upload.save(str(tmp_dest), overwrite=True)
 
-        # Duplicate content check (SHA-256) against existing client statements
+        ws.set_import_progress(job_id, "dedup", f"Checking for duplicate statement ({safe_name})...", 18, file_name=safe_name)
         new_sha = file_sha256(tmp_dest)
         if not force_dup:
             dup_file = None
@@ -641,6 +859,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                         break
             if dup_file:
                 tmp_dest.unlink(missing_ok=True)
+                ws.set_import_progress(job_id, "duplicate", f"Duplicate of {dup_file}", 100, file_name=safe_name, done=True)
                 response.content_type = "application/json; charset=utf-8"
                 return HTTPResponse(
                     status=409,
@@ -656,15 +875,31 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
         mapping_raw = request.forms.get("mapping")
         if mapping_raw and ext in (".csv", ".xlsx", ".xlsm"):
+            parsed_map = json.loads(mapping_raw)
             with ws.lock:
-                ws.state.setdefault("tabular_mappings", {})[safe_name] = json.loads(mapping_raw)
-                ws.save_state()
+                ws.state.setdefault("tabular_mappings", {})[safe_name] = parsed_map
+                if ws.store is not None:
+                    ws.store.set_tabular_mapping(safe_name, parsed_map)
 
         with ws.lock:
             vault_pws = ws.vault.get_passwords() if ws.vault else []
             tmap = (ws.state.get("tabular_mappings") or {}).get(safe_name)
             mhash = _mapping_hash(tmap)
             default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
+
+            ws.set_import_progress(job_id, "parsing", f"Detecting bank layout & parsing {safe_name}...", 32, file_name=safe_name)
+
+            def _ocr_cb(done_pg: int, total_pg: int) -> None:
+                pct = 35 + int(45 * done_pg / max(1, total_pg))
+                ws.set_import_progress(
+                    job_id,
+                    "ocr",
+                    f"Running offline OCR on {safe_name}: page {done_pg} of {total_pg}...",
+                    pct,
+                    file_name=safe_name,
+                )
+
+            set_ocr_progress_callback(_ocr_cb if job_id else None)
             try:
                 parsed, used_pw = parse_any_statement(
                     dest,
@@ -676,24 +911,51 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     is_readonly=False,
                 )
             except PasswordRequiredError as exc:
+                ws.set_import_progress(job_id, "locked", f"{safe_name} requires a password", 100, file_name=safe_name, done=True)
                 response.content_type = "application/json; charset=utf-8"
                 return HTTPResponse(
                     status=423,
                     body=json.dumps({"password_required": True, "file_name": safe_name, "message": str(exc)}),
                 )
             except Exception as exc:
+                ws.set_import_progress(job_id, "error", str(exc), 100, file_name=safe_name, done=True, error=str(exc))
                 return HTTPResponse(status=400, body=json.dumps({"error": f"Failed to parse {safe_name}: {exc}"}))
+            finally:
+                set_ocr_progress_callback(None)
 
             if save_pw and used_pw and ws.vault is not None:
                 lbl = f"{parsed.metadata.account_label or safe_name}"
                 ws.vault.save_password(lbl, used_pw)
 
-            ws.upsert_loaded_statement(parsed, new_sha, mhash)
+            ws.set_import_progress(
+                job_id,
+                "verifying",
+                f"Saving {parsed.reconciliation.txn_count} transactions to SQLite & running 3-layer math audit...",
+                86,
+                file_name=safe_name,
+            )
+            auto_merged = ws.upsert_loaded_statement(parsed, new_sha, mhash)
             if parsed.metadata.is_ocr:
                 release_ocr_engine()
+            ws.set_import_progress(
+                job_id,
+                "done",
+                f"Imported {safe_name} ({parsed.reconciliation.txn_count} transactions)",
+                100,
+                file_name=safe_name,
+                done=True,
+            )
             acct_homes = ws.profile.get("account_home_branches") or {}
+            eff_rec = ws._effective_reconciliations.get(parsed.metadata.source_file, parsed.reconciliation)
             response.content_type = "application/json; charset=utf-8"
-            return json.dumps({"ok": True, "statement": _serialize_statement(parsed, acct_homes)}, ensure_ascii=False)
+            return json.dumps(
+                {
+                    "ok": True,
+                    "auto_merged_count": auto_merged,
+                    "statement": _serialize_statement(parsed, acct_homes, eff_rec=eff_rec),
+                },
+                ensure_ascii=False,
+            )
 
     @app.post("/api/files/unlock")
     def api_unlock_existing():
@@ -734,7 +996,11 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             elif not excluded:
                 ex_list = [x for x in ex_list if x != fn]
             ws.state["excluded_files"] = ex_list
-            ws.save_state()
+            if ws.store is not None:
+                ws.store.set_file_excluded(fn, excluded)
+            ws.invalidate_cache(full=True)
+            if not excluded:
+                ws.run_auto_merge_90()
         return {"ok": True, "excluded_files": ex_list}
 
     @app.delete("/api/files/<filename>")
@@ -747,9 +1013,6 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             return HTTPResponse(status=400, body=json.dumps({"error": "Only uploaded files in this client workspace can be removed."}))
         target.unlink()
         with ws.lock:
-            (ws.state.get("tabular_mappings") or {}).pop(safe_name, None)
-            ws.state["excluded_files"] = [x for x in (ws.state.get("excluded_files") or []) if x != safe_name]
-            ws.save_state()
             ws.remove_loaded_statement(safe_name)
         return {"ok": True}
 
@@ -766,7 +1029,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 ws.reload_statements()
             return {"ok": True}
 
-    # --- Rules, Remarks, Settings ---
+    # --- Rules, Remarks, Overrides & Settings ---
     @app.post("/api/rules/merge")
     def api_merge():
         data = request.json or {}
@@ -774,42 +1037,118 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         canonical = str(data.get("canonical") or "").strip().upper()
         if not sources or not canonical:
             return HTTPResponse(status=400, body=json.dumps({"error": "sources and canonical are required"}))
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
             aliases = ws.state.setdefault("aliases", {})
+            prev_keys = set(aliases.keys())
+            updates: dict[str, str] = {}
             for src in sources:
                 if src != canonical:
                     aliases[src] = canonical
+                    updates[src] = canonical
             for k, v in list(aliases.items()):
                 if v in sources and v != canonical:
                     aliases[k] = canonical
+                    updates[k] = canonical
             aliases.pop(canonical, None)
             for k in list(aliases.keys()):
                 if resolve_alias(k, aliases) == k:
                     aliases.pop(k, None)
-            ws.save_state()
-        return {"ok": True, "canonical": canonical}
+            deleted = [k for k in prev_keys if k not in aliases]
+            if ws.store is not None:
+                ws.store.upsert_aliases(updates, delete_keys=deleted)
+            ws.apply_alias_only_update(sources, canonical)
+            res: dict = {"ok": True, "canonical": canonical}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.post("/api/rules/merge-all")
+    def api_merge_all():
+        data = request.json or {}
+        min_score = _clamp_int(data.get("min_score"), 84, 50, 100)
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            txns = ws.get_cleaned_transactions()
+            sugs = find_merge_suggestions(txns, ws.state, max_suggestions=0, min_score=min_score, max_score=100)
+            merged_count = 0
+            if sugs:
+                aliases = ws.state.setdefault("aliases", {})
+                prev_keys = set(aliases.keys())
+                all_changed: dict[str, str] = {}
+                for group in ("THIRD_PARTY", "SELF_OWN"):
+                    grp_sugs = [s for s in sugs if s["entity_group"] == group]
+                    if not grp_sugs:
+                        continue
+                    counts: dict[str, int] = {}
+                    for t in txns:
+                        if t.entity_group == group and t.party_name:
+                            counts[t.party_name] = counts.get(t.party_name, 0) + 1
+                    changed = cluster_and_apply_merges([(s["a"], s["b"]) for s in grp_sugs], counts, aliases)
+                    all_changed.update(changed)
+                deleted = [k for k in prev_keys if k not in aliases]
+                if ws.store is not None and (all_changed or deleted):
+                    ws.store.upsert_aliases(all_changed, delete_keys=deleted)
+                merged_count = len(all_changed)
+                ws.invalidate_cache(full=False)
+                # Ensure all >= 90 and < 90 suggestions are refreshed cleanly
+                ws.get_cleaned_transactions()
+
+            res: dict = {"ok": True, "merged_count": merged_count}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
 
     @app.delete("/api/rules/alias")
     def api_delete_alias():
         raw_name = (request.query.get("raw") or "").strip().upper()
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
-            (ws.state.get("aliases") or {}).pop(raw_name, None)
-            ws.save_state()
-        return {"ok": True}
+            aliases = ws.state.get("aliases") or {}
+            old_canonical = str(aliases.pop(raw_name, "") or "").strip().upper()
+            if raw_name and old_canonical and raw_name != old_canonical:
+                pair = sorted([raw_name, old_canonical])
+                dismissed = ws.state.setdefault("dismissed_suggestions", [])
+                if pair not in dismissed:
+                    dismissed.append(pair)
+            if ws.store is not None and raw_name:
+                ws.store.delete_alias_and_dismiss(raw_name, old_canonical)
+            ws.invalidate_cache(full=False)
+            res: dict = {"ok": True}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
 
     @app.post("/api/rules/dismiss-suggestion")
     def api_dismiss_suggestion():
         data = request.json or {}
         a = str(data.get("a") or "").strip().upper()
         b = str(data.get("b") or "").strip().upper()
-        if a and b:
-            with ws.lock:
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            if a and b:
                 pair = sorted([a, b])
                 dismissed = ws.state.setdefault("dismissed_suggestions", [])
                 if pair not in dismissed:
                     dismissed.append(pair)
-                ws.save_state()
-        return {"ok": True}
+                if ws.store is not None:
+                    ws.store.add_dismissed_suggestion(a, b)
+                if ws._suggestions_cache is not None:
+                    ws._suggestions_cache = [
+                        s for s in ws._suggestions_cache if sorted([s["a"], s["b"]]) != pair
+                    ]
+            res: dict = {"ok": True}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
 
     @app.post("/api/party/remark")
     def api_party_remark():
@@ -824,29 +1163,102 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 remarks[party] = remark
             else:
                 remarks.pop(party, None)
-            ws.save_state()
+            if ws.store is not None:
+                ws.store.set_party_remark(party, remark)
         return {"ok": True}
 
     @app.post("/api/transaction/override")
     def api_txn_override():
         data = request.json or {}
         txn_id = str(data.get("txn_id") or "").strip()
-        party_name = str(data.get("party_name") or "").strip().upper()
-        entity_group = str(data.get("entity_group") or "").strip()
-        remark = str(data.get("remark") or "").strip()
-        apply_all_raw = bool(data.get("apply_to_all_raw", False))
-        raw_party = str(data.get("raw_party") or "").strip().upper()
+        if not txn_id:
+            return HTTPResponse(status=400, body=json.dumps({"error": "txn_id is required"}))
+
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        is_reset = bool(data.get("reset", False))
+
         with ws.lock:
+            all_txns = ws.get_cleaned_transactions()
+            target_txn = next((t for t in all_txns if t.txn_id == txn_id), None)
+
+            if is_reset:
+                (ws.state.get("txn_overrides") or {}).pop(txn_id, None)
+                if ws.store is not None:
+                    ws.store.set_txn_override(txn_id, None)
+                if target_txn and target_txn.is_first_row_in_statement and bool(data.get("reset_opening", True)):
+                    (ws.state.get("statement_opening_overrides") or {}).pop(target_txn.source_file, None)
+                    if ws.store is not None:
+                        ws.store.set_statement_opening_override(target_txn.source_file, None)
+                ws.invalidate_cache(full=True)
+                res: dict = {"ok": True, "reset": True}
+                if include_state:
+                    res["state"] = _build_state_payload(ws, params)
+                response.content_type = "application/json; charset=utf-8"
+                return json.dumps(res, ensure_ascii=False)
+
+            party_name = str(data.get("party_name") or "").strip().upper()
+            entity_group = str(data.get("entity_group") or "").strip()
+            remark = str(data.get("remark") or "").strip()
+            apply_all_raw = bool(data.get("apply_to_all_raw", False))
+            raw_party = str(data.get("raw_party") or (target_txn.raw_party if target_txn else "")).strip().upper()
+
+            txn_type = str(data.get("txn_type") or "").strip().upper()
+            amount_raw = data.get("amount")
+            recalc_balance = bool(data.get("recalc_balance", False))
+            cascade_balance = bool(data.get("cascade_balance", False))
+
+            ov_entry: dict = {
+                "party_name": party_name,
+                "entity_group": entity_group,
+                "remark": remark,
+            }
+
+            if txn_type or (amount_raw is not None and str(amount_raw).strip() != ""):
+                if txn_type not in ("WITHDRAWAL", "DEPOSIT"):
+                    return HTTPResponse(status=400, body=json.dumps({"error": "txn_type must be WITHDRAWAL or DEPOSIT"}))
+                amt_dec = _parse_money_input(amount_raw)
+                if amt_dec is None or amt_dec < Decimal("0.00"):
+                    return HTTPResponse(status=400, body=json.dumps({"error": "Invalid amount"}))
+                ov_entry["txn_type"] = txn_type
+                ov_entry["amount"] = str(amt_dec)
+                ov_entry["recalc_balance"] = True
+                if cascade_balance:
+                    ov_entry["cascade_balance"] = True
+            elif recalc_balance or cascade_balance:
+                ov_entry["recalc_balance"] = recalc_balance
+                if cascade_balance:
+                    ov_entry["cascade_balance"] = True
+
+            if "opening_balance" in data and target_txn and target_txn.is_first_row_in_statement:
+                ob_raw = str(data.get("opening_balance") or "").strip()
+                if ob_raw == "":
+                    (ws.state.get("statement_opening_overrides") or {}).pop(target_txn.source_file, None)
+                    if ws.store is not None:
+                        ws.store.set_statement_opening_override(target_txn.source_file, None)
+                else:
+                    ob_dec = _parse_money_input(ob_raw)
+                    if ob_dec is None:
+                        return HTTPResponse(status=400, body=json.dumps({"error": "Invalid opening_balance"}))
+                    ws.state.setdefault("statement_opening_overrides", {})[target_txn.source_file] = str(ob_dec)
+                    if ws.store is not None:
+                        ws.store.set_statement_opening_override(target_txn.source_file, str(ob_dec))
+
             if apply_all_raw and raw_party and party_name and raw_party != party_name:
                 ws.state.setdefault("aliases", {})[raw_party] = party_name
-            if txn_id:
-                ws.state.setdefault("txn_overrides", {})[txn_id] = {
-                    "party_name": party_name,
-                    "entity_group": entity_group,
-                    "remark": remark,
-                }
-            ws.save_state()
-        return {"ok": True}
+                if ws.store is not None:
+                    ws.store.upsert_aliases({raw_party: party_name})
+
+            ws.state.setdefault("txn_overrides", {})[txn_id] = ov_entry
+            if ws.store is not None:
+                ws.store.set_txn_override(txn_id, ov_entry)
+            ws.invalidate_cache(full=True)
+
+            res = {"ok": True}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
 
     @app.post("/api/settings/home-branch")
     def api_home_branch():
@@ -860,12 +1272,14 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 acct_map = dict(ws.profile.get("account_home_branches") or {})
                 acct_map[acct_no] = branch
                 ws.profile = ws.cm.update_client(ws.client_id, {"account_home_branches": acct_map})
-                ws.invalidate_cache()
+                ws.invalidate_cache(full=False)
             else:
                 ws.state["home_branch"] = branch
-                ws.save_state()
+                if ws.store is not None:
+                    ws.store.set_setting("home_branch", branch)
                 if ws.client_id:
                     ws.profile = ws.cm.update_client(ws.client_id, {"default_home_branch": branch})
+                ws.invalidate_cache(full=False)
         return {"ok": True, "home_branch": branch}
 
     # --- Exports (Excel, PDF, CSV) ---
@@ -879,7 +1293,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             xlsx_bytes = export_full_workbook(
                 filtered_txns=filtered,
                 all_txns=all_txns,
-                statements=ws.get_included_statements(),
+                statements=ws.get_effective_statements(),
                 state=ws.state,
                 filter_desc=filter_desc,
             )
@@ -898,7 +1312,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             pdf_bytes = export_full_pdf(
                 filtered_txns=filtered,
                 all_txns=all_txns,
-                statements=ws.get_included_statements(),
+                statements=ws.get_effective_statements(),
                 state=ws.state,
                 client_profile=ws.profile,
                 filter_desc=filter_desc,
@@ -982,7 +1396,7 @@ def create_workspace(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run local Multi-Client Transaction Cleaner Web App")
+    parser = argparse.ArgumentParser(description="Run local LedgerLens Multi-Client Web App")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", default=None)
@@ -996,12 +1410,22 @@ def main() -> None:
         seed_root_dir=None if args.clean_start else args.seed_dir,
         clean_start=args.clean_start,
     )
-    app = create_app(ws)
+    bottle_app = create_app(ws)
+    srv = make_server(
+        args.host,
+        args.port,
+        bottle_app,
+        server_class=_ThreadedWSGIServer,
+        handler_class=_FastWSGIHandler,
+    )
     url = f"http://{args.host}:{args.port}"
-    print(f"Active client: {ws.profile.get('name', '(Onboarding)')} | Statements: {len(ws.statements)} | {url}")
+    print(f"LedgerLens | Active client: {ws.profile.get('name', '(Onboarding)')} | Statements: {len(ws.statements)} | {url}")
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-    app.run(host=args.host, port=args.port, quiet=False)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        srv.shutdown()
 
 
 if __name__ == "__main__":

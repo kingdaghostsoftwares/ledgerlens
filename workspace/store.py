@@ -1,4 +1,4 @@
-"""Per-client SQLite store for parsed statements and raw transactions."""
+"""Per-client SQLite store for parsed statements, immutable raw transactions, and user workspace state."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import sqlite3
+from typing import Iterable
 
 from parsers.models import (
     PageCheck,
@@ -17,7 +18,7 @@ from parsers.models import (
     StatementMetadata,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _dec_to_str(val: Decimal | None) -> str | None:
@@ -26,6 +27,10 @@ def _dec_to_str(val: Decimal | None) -> str | None:
 
 def _str_to_dec(val: str | None) -> Decimal | None:
     return None if val is None else Decimal(val)
+
+
+def _now_str() -> str:
+    return datetime.now().isoformat(timespec="seconds")
 
 
 class WorkspaceStore:
@@ -45,6 +50,7 @@ class WorkspaceStore:
         return conn
 
     def _create_tables(self, conn: sqlite3.Connection) -> None:
+        """Create all core statement tables and per-client user state tables additively."""
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta (
@@ -82,34 +88,83 @@ class WorkspaceStore:
                 account_label TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_raw_txns_source ON raw_transactions(source_file);
+            CREATE INDEX IF NOT EXISTS idx_raw_txns_id ON raw_transactions(txn_id);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS aliases (
+                raw_name TEXT PRIMARY KEY,
+                canonical_name TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS txn_overrides (
+                txn_id TEXT PRIMARY KEY,
+                party_name TEXT NOT NULL DEFAULT '',
+                entity_group TEXT NOT NULL DEFAULT '',
+                remark TEXT NOT NULL DEFAULT '',
+                txn_type TEXT NOT NULL DEFAULT '',
+                amount TEXT NOT NULL DEFAULT '',
+                recalc_balance INTEGER NOT NULL DEFAULT 0,
+                cascade_balance INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS party_remarks (
+                party_name TEXT PRIMARY KEY,
+                remark TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dismissed_suggestions (
+                party_a TEXT NOT NULL,
+                party_b TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (party_a, party_b)
+            );
+            CREATE TABLE IF NOT EXISTS excluded_files (
+                source_file TEXT PRIMARY KEY,
+                excluded_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tabular_mappings (
+                source_file TEXT PRIMARY KEY,
+                mapping_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS statement_opening_overrides (
+                source_file TEXT PRIMARY KEY,
+                opening_balance TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-            (str(SCHEMA_VERSION),),
         )
 
     def _init_schema(self) -> None:
+        """Apply additive-only migrations without ever dropping existing tables."""
         conn = self._connect()
         try:
             with conn:
-                has_meta = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
-                ).fetchone()
-                if has_meta:
-                    row = conn.execute(
-                        "SELECT value FROM meta WHERE key='schema_version'"
-                    ).fetchone()
-                    if row is not None and int(row["value"]) == SCHEMA_VERSION:
-                        return
-                conn.executescript(
-                    """
-                    DROP TABLE IF EXISTS raw_transactions;
-                    DROP TABLE IF EXISTS statements;
-                    DROP TABLE IF EXISTS meta;
-                    """
-                )
                 self._create_tables(conn)
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key='schema_version'"
+                ).fetchone()
+                cur_ver = int(row["value"]) if row is not None else 0
+                if cur_ver < 2:
+                    existing_cols = {
+                        r["name"]
+                        for r in conn.execute("PRAGMA table_info(txn_overrides)").fetchall()
+                    }
+                    for col_name, col_def in (
+                        ("txn_type", "TEXT NOT NULL DEFAULT ''"),
+                        ("amount", "TEXT NOT NULL DEFAULT ''"),
+                        ("recalc_balance", "INTEGER NOT NULL DEFAULT 0"),
+                        ("cascade_balance", "INTEGER NOT NULL DEFAULT 0"),
+                    ):
+                        if col_name not in existing_cols:
+                            conn.execute(f"ALTER TABLE txn_overrides ADD COLUMN {col_name} {col_def}")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
         finally:
             conn.close()
 
@@ -172,6 +227,7 @@ class WorkspaceStore:
                 balance_errors=list(rec_dict.get("balance_errors", [])),
                 is_verified=bool(rec_dict["is_verified"]),
                 verification_mode=rec_dict.get("verification_mode", "3-Layer (Row + Page + Grand Total)"),
+                brought_forward=_str_to_dec(rec_dict.get("brought_forward")),
             )
 
             txn_rows = conn.execute(
@@ -230,6 +286,7 @@ class WorkspaceStore:
             "expected_deposits": _dec_to_str(r.expected_deposits),
             "closing_balance": _dec_to_str(r.closing_balance),
             "expected_closing_balance": _dec_to_str(r.expected_closing_balance),
+            "brought_forward": _dec_to_str(r.brought_forward),
             "page_checks": [
                 {
                     "page_no": pc.page_no,
@@ -249,7 +306,7 @@ class WorkspaceStore:
             "verification_mode": r.verification_mode,
         }
         rec_json = json.dumps(rec_payload, ensure_ascii=False)
-        now_str = datetime.now().isoformat(timespec="seconds")
+        now_str = _now_str()
 
         conn = self._connect()
         try:
@@ -311,6 +368,16 @@ class WorkspaceStore:
         conn = self._connect()
         try:
             with conn:
+                conn.execute(
+                    """
+                    DELETE FROM txn_overrides
+                    WHERE txn_id IN (SELECT txn_id FROM raw_transactions WHERE source_file = ?)
+                    """,
+                    (source_file,),
+                )
+                conn.execute("DELETE FROM statement_opening_overrides WHERE source_file = ?", (source_file,))
+                conn.execute("DELETE FROM excluded_files WHERE source_file = ?", (source_file,))
+                conn.execute("DELETE FROM tabular_mappings WHERE source_file = ?", (source_file,))
                 conn.execute("DELETE FROM statements WHERE source_file = ?", (source_file,))
         finally:
             conn.close()
@@ -338,5 +405,353 @@ class WorkspaceStore:
                 (sha, exclude_source_file),
             ).fetchone()
             return row["source_file"] if row is not None else None
+        finally:
+            conn.close()
+
+    # --- Per-client Workspace State in SQLite ---
+
+    def migrate_from_json_if_needed(self, json_path: Path | None) -> bool:
+        """One-time atomic import of legacy workspace_state.json into SQLite tables."""
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'json_state_migrated'").fetchone()
+            if row is not None and row["value"] == "1":
+                return False
+
+            if json_path is None or not json_path.exists():
+                with conn:
+                    conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('json_state_migrated', '1')")
+                return False
+
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            now_str = _now_str()
+            with conn:
+                hb = str(data.get("home_branch") or "").strip().upper()
+                if hb:
+                    conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('home_branch', ?)", (hb,))
+
+                aliases = data.get("aliases") or {}
+                if isinstance(aliases, dict) and aliases:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO aliases(raw_name, canonical_name, updated_at) VALUES (?, ?, ?)",
+                        [
+                            (str(k).strip().upper(), str(v).strip().upper(), now_str)
+                            for k, v in aliases.items()
+                            if str(k).strip() and str(v).strip()
+                        ],
+                    )
+
+                overrides = data.get("txn_overrides") or {}
+                if isinstance(overrides, dict) and overrides:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO txn_overrides(
+                            txn_id, party_name, entity_group, remark, txn_type, amount,
+                            recalc_balance, cascade_balance, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                str(tid).strip(),
+                                str(ov.get("party_name") or "").strip().upper(),
+                                str(ov.get("entity_group") or "").strip(),
+                                str(ov.get("remark") or ""),
+                                str(ov.get("txn_type") or "").strip().upper(),
+                                str(ov.get("amount") or "").strip(),
+                                1 if ov.get("recalc_balance") else 0,
+                                1 if ov.get("cascade_balance") else 0,
+                                now_str,
+                            )
+                            for tid, ov in overrides.items()
+                            if str(tid).strip() and isinstance(ov, dict)
+                        ],
+                    )
+
+                remarks = data.get("party_remarks") or {}
+                if isinstance(remarks, dict) and remarks:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO party_remarks(party_name, remark, updated_at) VALUES (?, ?, ?)",
+                        [
+                            (str(p).strip().upper(), str(rem or ""), now_str)
+                            for p, rem in remarks.items()
+                            if str(p).strip() and str(rem or "").strip()
+                        ],
+                    )
+
+                dismissed = data.get("dismissed_suggestions") or []
+                if isinstance(dismissed, list) and dismissed:
+                    pairs = []
+                    for item in dismissed:
+                        if isinstance(item, (list, tuple)) and len(item) >= 2:
+                            a = str(item[0]).strip().upper()
+                            b = str(item[1]).strip().upper()
+                            if a and b:
+                                pa, pb = (a, b) if a <= b else (b, a)
+                                pairs.append((pa, pb, now_str))
+                    if pairs:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO dismissed_suggestions(party_a, party_b, created_at) VALUES (?, ?, ?)",
+                            pairs,
+                        )
+
+                excluded = data.get("excluded_files") or []
+                if isinstance(excluded, list) and excluded:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO excluded_files(source_file, excluded_at) VALUES (?, ?)",
+                        [(str(fn), now_str) for fn in excluded if str(fn).strip()],
+                    )
+
+                tmaps = data.get("tabular_mappings") or {}
+                if isinstance(tmaps, dict) and tmaps:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO tabular_mappings(source_file, mapping_json, updated_at) VALUES (?, ?, ?)",
+                        [
+                            (str(fn), json.dumps(mp, ensure_ascii=False), now_str)
+                            for fn, mp in tmaps.items()
+                            if str(fn).strip() and isinstance(mp, dict)
+                        ],
+                    )
+
+                opening_ovs = data.get("statement_opening_overrides") or {}
+                if isinstance(opening_ovs, dict) and opening_ovs:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO statement_opening_overrides(source_file, opening_balance, updated_at) VALUES (?, ?, ?)",
+                        [
+                            (str(fn), str(val).strip(), now_str)
+                            for fn, val in opening_ovs.items()
+                            if str(fn).strip() and str(val).strip()
+                        ],
+                    )
+
+                conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('json_state_migrated', '1')")
+
+            bak_path = json_path.with_name(json_path.name + ".migrated.bak")
+            try:
+                json_path.replace(bak_path)
+            except OSError:
+                pass
+            return True
+        except Exception:
+            return False
+        finally:
+            conn.close()
+
+    def load_workspace_state(self, default_home_branch: str = "SHILLONG") -> dict:
+        """Load full per-client rules, overrides, remarks, and settings from SQLite."""
+        conn = self._connect()
+        try:
+            settings_rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            settings_map = {r["key"]: r["value"] for r in settings_rows}
+
+            aliases = {
+                r["raw_name"]: r["canonical_name"]
+                for r in conn.execute("SELECT raw_name, canonical_name FROM aliases ORDER BY raw_name").fetchall()
+            }
+
+            txn_overrides: dict[str, dict] = {}
+            for r in conn.execute(
+                """
+                SELECT txn_id, party_name, entity_group, remark, txn_type, amount, recalc_balance, cascade_balance
+                FROM txn_overrides
+                """
+            ).fetchall():
+                ov: dict = {
+                    "party_name": r["party_name"],
+                    "entity_group": r["entity_group"],
+                    "remark": r["remark"],
+                }
+                if r["txn_type"]:
+                    ov["txn_type"] = r["txn_type"]
+                if r["amount"]:
+                    ov["amount"] = r["amount"]
+                if r["recalc_balance"]:
+                    ov["recalc_balance"] = True
+                if r["cascade_balance"]:
+                    ov["cascade_balance"] = True
+                txn_overrides[r["txn_id"]] = ov
+
+            party_remarks = {
+                r["party_name"]: r["remark"]
+                for r in conn.execute("SELECT party_name, remark FROM party_remarks").fetchall()
+            }
+
+            dismissed_suggestions = [
+                [r["party_a"], r["party_b"]]
+                for r in conn.execute("SELECT party_a, party_b FROM dismissed_suggestions ORDER BY party_a, party_b").fetchall()
+            ]
+
+            excluded_files = [
+                r["source_file"]
+                for r in conn.execute("SELECT source_file FROM excluded_files ORDER BY source_file").fetchall()
+            ]
+
+            tabular_mappings: dict[str, dict] = {}
+            for r in conn.execute("SELECT source_file, mapping_json FROM tabular_mappings").fetchall():
+                try:
+                    tabular_mappings[r["source_file"]] = json.loads(r["mapping_json"])
+                except Exception:
+                    pass
+
+            statement_opening_overrides = {
+                r["source_file"]: r["opening_balance"]
+                for r in conn.execute("SELECT source_file, opening_balance FROM statement_opening_overrides").fetchall()
+            }
+
+            return {
+                "home_branch": (settings_map.get("home_branch") or default_home_branch or "SHILLONG").strip().upper(),
+                "aliases": aliases,
+                "txn_overrides": txn_overrides,
+                "party_remarks": party_remarks,
+                "dismissed_suggestions": dismissed_suggestions,
+                "excluded_files": excluded_files,
+                "tabular_mappings": tabular_mappings,
+                "statement_opening_overrides": statement_opening_overrides,
+            }
+        finally:
+            conn.close()
+
+    def set_setting(self, key: str, value: str) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", (key, value))
+        finally:
+            conn.close()
+
+    def upsert_aliases(self, updates: dict[str, str], delete_keys: Iterable[str] = ()) -> None:
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                del_list = [(k,) for k in delete_keys if k]
+                if del_list:
+                    conn.executemany("DELETE FROM aliases WHERE raw_name = ?", del_list)
+                up_list = [(k, v, now_str) for k, v in updates.items() if k and v and k != v]
+                if up_list:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO aliases(raw_name, canonical_name, updated_at) VALUES (?, ?, ?)",
+                        up_list,
+                    )
+        finally:
+            conn.close()
+
+    def delete_alias_and_dismiss(self, raw_name: str, old_canonical: str = "") -> None:
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute("DELETE FROM aliases WHERE raw_name = ?", (raw_name,))
+                if raw_name and old_canonical and raw_name != old_canonical:
+                    pa, pb = (raw_name, old_canonical) if raw_name <= old_canonical else (old_canonical, raw_name)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO dismissed_suggestions(party_a, party_b, created_at) VALUES (?, ?, ?)",
+                        (pa, pb, now_str),
+                    )
+        finally:
+            conn.close()
+
+    def add_dismissed_suggestion(self, a: str, b: str) -> None:
+        a_u, b_u = a.strip().upper(), b.strip().upper()
+        if not a_u or not b_u:
+            return
+        pa, pb = (a_u, b_u) if a_u <= b_u else (b_u, a_u)
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO dismissed_suggestions(party_a, party_b, created_at) VALUES (?, ?, ?)",
+                    (pa, pb, now_str),
+                )
+        finally:
+            conn.close()
+
+    def set_party_remark(self, party: str, remark: str) -> None:
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                if remark:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO party_remarks(party_name, remark, updated_at) VALUES (?, ?, ?)",
+                        (party, remark, now_str),
+                    )
+                else:
+                    conn.execute("DELETE FROM party_remarks WHERE party_name = ?", (party,))
+        finally:
+            conn.close()
+
+    def set_txn_override(self, txn_id: str, override: dict | None) -> None:
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                if override is None:
+                    conn.execute("DELETE FROM txn_overrides WHERE txn_id = ?", (txn_id,))
+                else:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO txn_overrides(
+                            txn_id, party_name, entity_group, remark, txn_type, amount,
+                            recalc_balance, cascade_balance, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            txn_id,
+                            str(override.get("party_name") or "").strip().upper(),
+                            str(override.get("entity_group") or "").strip(),
+                            str(override.get("remark") or ""),
+                            str(override.get("txn_type") or "").strip().upper(),
+                            str(override.get("amount") or "").strip(),
+                            1 if override.get("recalc_balance") else 0,
+                            1 if override.get("cascade_balance") else 0,
+                            now_str,
+                        ),
+                    )
+        finally:
+            conn.close()
+
+    def set_statement_opening_override(self, source_file: str, opening_balance: str | None) -> None:
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                if opening_balance is None or not str(opening_balance).strip():
+                    conn.execute("DELETE FROM statement_opening_overrides WHERE source_file = ?", (source_file,))
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO statement_opening_overrides(source_file, opening_balance, updated_at) VALUES (?, ?, ?)",
+                        (source_file, str(opening_balance).strip(), now_str),
+                    )
+        finally:
+            conn.close()
+
+    def set_file_excluded(self, source_file: str, excluded: bool) -> None:
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                if excluded:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO excluded_files(source_file, excluded_at) VALUES (?, ?)",
+                        (source_file, now_str),
+                    )
+                else:
+                    conn.execute("DELETE FROM excluded_files WHERE source_file = ?", (source_file,))
+        finally:
+            conn.close()
+
+    def set_tabular_mapping(self, source_file: str, mapping: dict | None) -> None:
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                if mapping is None:
+                    conn.execute("DELETE FROM tabular_mappings WHERE source_file = ?", (source_file,))
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO tabular_mappings(source_file, mapping_json, updated_at) VALUES (?, ?, ?)",
+                        (source_file, json.dumps(mapping, ensure_ascii=False), now_str),
+                    )
         finally:
             conn.close()

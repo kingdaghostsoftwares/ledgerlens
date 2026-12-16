@@ -250,6 +250,16 @@ def serialize_txn(t: CleanedTransaction) -> dict:
         "account_label": t.account_label,
         "is_contra": t.is_contra,
         "contra_match_id": t.contra_match_id,
+        "has_balance_mismatch": t.has_balance_mismatch,
+        "expected_balance": _d2f(t.expected_balance),
+        "prev_balance": _d2f(t.prev_balance),
+        "mismatch_note": t.mismatch_note,
+        "is_manually_edited": t.is_manually_edited,
+        "original_withdrawal": _d2f(t.original_withdrawal),
+        "original_deposit": _d2f(t.original_deposit),
+        "original_balance": _d2f(t.original_balance),
+        "is_first_row_in_statement": t.is_first_row_in_statement,
+        "txn_type": "DEPOSIT" if (t.deposit > 0 and t.withdrawal == 0) else "WITHDRAWAL",
     }
 
 

@@ -3,7 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Transaction Cleaner &amp; Party Reconciliation</title>
+  <title>LedgerLens — Transaction Cleaner &amp; Party Reconciliation</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -11,7 +14,7 @@
     <div class="brand">
       <div class="brand-icon">₹</div>
       <div>
-        <h1>Transaction Cleaner &amp; Reconciliation</h1>
+        <h1>LedgerLens <span class="brand-sub">Transaction Cleaner &amp; Reconciliation</span></h1>
         <p id="activeScopeBanner" class="subtitle">Loading workspace...</p>
       </div>
     </div>
@@ -132,17 +135,28 @@
 
       <div class="table-wrap">
         <table class="data-table">
+          <colgroup>
+            <col style="width:3%" />
+            <col style="width:22%" />
+            <col style="width:11%" />
+            <col style="width:11%" />
+            <col style="width:11%" />
+            <col style="width:9%" />
+            <col style="width:12%" />
+            <col style="width:5%" />
+            <col style="width:16%" />
+          </colgroup>
           <thead>
             <tr>
-              <th style="width:34px"><input type="checkbox" id="chkAllParties" title="Select all" /></th>
+              <th><input type="checkbox" id="chkAllParties" title="Select all" /></th>
               <th class="sortable" data-sort="party_name">Party Name</th>
-              <th class="num sortable" data-sort="total_deposits">Deposits From Party (In)</th>
-              <th class="num sortable" data-sort="total_withdrawals">Withdrawals To Party (Out)</th>
+              <th class="num sortable" data-sort="total_deposits">Deposits (In)</th>
+              <th class="num sortable" data-sort="total_withdrawals">Withdrawals (Out)</th>
               <th class="num sortable" data-sort="net_difference">Net Difference</th>
               <th>Status</th>
               <th>Channels</th>
               <th class="num sortable" data-sort="txn_count">Txns</th>
-              <th>Reason / Remarks (Auto-saves)</th>
+              <th>Reason / Remarks</th>
             </tr>
           </thead>
           <tbody id="partyTallyBody"></tbody>
@@ -175,6 +189,17 @@
       </div>
       <div class="table-wrap">
         <table class="data-table">
+          <colgroup>
+            <col style="width:11%" />
+            <col style="width:10%" />
+            <col style="width:6%" />
+            <col style="width:12%" />
+            <col style="width:12%" />
+            <col style="width:12%" />
+            <col style="width:12%" />
+            <col style="width:12%" />
+            <col style="width:13%" />
+          </colgroup>
           <thead>
             <tr>
               <th>Month</th>
@@ -212,6 +237,13 @@
           <h3>Branch-Wise Cash Deposit Summary</h3>
           <div class="table-wrap">
             <table class="data-table">
+              <colgroup>
+                <col style="width:22%" />
+                <col style="width:32%" />
+                <col style="width:12%" />
+                <col style="width:22%" />
+                <col style="width:12%" />
+              </colgroup>
               <thead>
                 <tr><th>Scope</th><th>Branch</th><th class="num">Count</th><th class="num">Total Cash</th><th class="num">Share</th></tr>
               </thead>
@@ -223,6 +255,12 @@
           <h3>Linked Cash Handling Charges</h3>
           <div class="table-wrap">
             <table class="data-table">
+              <colgroup>
+                <col style="width:15%" />
+                <col style="width:25%" />
+                <col style="width:42%" />
+                <col style="width:18%" />
+              </colgroup>
               <thead>
                 <tr><th>Date</th><th>Account</th><th>Particulars</th><th class="num">Charge</th></tr>
               </thead>
@@ -238,6 +276,12 @@
           <h3>Home Branch Cash Deposits</h3>
           <div class="table-wrap">
             <table class="data-table">
+              <colgroup>
+                <col style="width:16%" />
+                <col style="width:22%" />
+                <col style="width:20%" />
+                <col style="width:42%" />
+              </colgroup>
               <thead>
                 <tr><th>Date</th><th>Branch</th><th class="num">Deposit</th><th>Particulars</th></tr>
               </thead>
@@ -250,6 +294,12 @@
           <h3>Other Branch Cash Deposits</h3>
           <div class="table-wrap">
             <table class="data-table">
+              <colgroup>
+                <col style="width:16%" />
+                <col style="width:22%" />
+                <col style="width:20%" />
+                <col style="width:42%" />
+              </colgroup>
               <thead>
                 <tr><th>Date</th><th>Branch</th><th class="num">Deposit</th><th>Particulars</th></tr>
               </thead>
@@ -263,21 +313,35 @@
 
     <!-- TAB 5: ALL TRANSACTIONS -->
     <section id="tab-all-txns" class="tab-panel">
+      <div class="panel-toolbar">
+        <div class="filter-pills">
+          <button class="pill active" data-txnfilter="ALL">All Transactions</button>
+          <button class="pill" data-txnfilter="MISMATCH" id="pillTxnMismatch">Mismatches Only (0)</button>
+          <button class="pill" data-txnfilter="EDITED" id="pillTxnEdited">Manually Edited (0)</button>
+        </div>
+        <span class="hint">Click <strong>Edit</strong> on any row to fix amount, type, party, category, or remarks — balance recalculates automatically.</span>
+      </div>
       <div class="table-wrap">
         <table class="data-table">
+          <colgroup>
+            <col style="width:9%" />
+            <col style="width:14%" />
+            <col style="width:21%" />
+            <col style="width:23%" />
+            <col style="width:9%" />
+            <col style="width:9%" />
+            <col style="width:10%" />
+            <col style="width:5%" />
+          </colgroup>
           <thead>
             <tr>
-              <th>Date</th>
-              <th>FY</th>
-              <th>Account</th>
-              <th>Channel</th>
-              <th>Category</th>
-              <th>Clean Party Name</th>
-              <th>Ref / Chq</th>
+              <th>Date / FY</th>
+              <th>Account &amp; Mode</th>
+              <th>Clean Party &amp; Remarks</th>
+              <th>Raw Particulars &amp; Ref</th>
               <th class="num">Withdrawal</th>
               <th class="num">Deposit</th>
               <th class="num">Balance</th>
-              <th>Raw Particulars</th>
               <th>Action</th>
             </tr>
           </thead>
@@ -294,8 +358,17 @@
         <h3>Detailed Non-Third-Party Transactions (Self / Contra, Bank Charges, Interest, Bills, ATM/POS, CTS)</h3>
         <div class="table-wrap">
           <table class="data-table">
+            <colgroup>
+              <col style="width:10%" />
+              <col style="width:14%" />
+              <col style="width:16%" />
+              <col style="width:20%" />
+              <col style="width:22%" />
+              <col style="width:9%" />
+              <col style="width:9%" />
+            </colgroup>
             <thead>
-              <tr><th>Date</th><th>Account</th><th>Category</th><th>Channel</th><th>Label / Party</th><th>Ref / Chq</th><th class="num">Withdrawal</th><th class="num">Deposit</th><th>Raw Particulars</th></tr>
+              <tr><th>Date</th><th>Account</th><th>Category / Channel</th><th>Label / Party</th><th>Raw Particulars &amp; Ref</th><th class="num">Withdrawal</th><th class="num">Deposit</th></tr>
             </thead>
             <tbody id="selfOtherBody"></tbody>
           </table>
@@ -309,9 +382,18 @@
       <div class="two-col">
         <div class="card">
           <h3>Loaded Statements for Active Client</h3>
-          <p class="hint" style="margin-top:-4px;margin-bottom:10px">Uncheck any statement to exclude it from tallies &amp; exports without deleting the file, or click Remove to delete uploaded files.</p>
+          <p class="hint" style="margin-top:-4px;margin-bottom:10px">Uncheck any statement to exclude it from tallies &amp; exports without deleting the file, or click Remove to delete the uploaded file and all its imported transactions.</p>
           <div id="lockedFilesBanner" class="suggestions-banner hidden"></div>
-          <div id="uploadProgress" class="upload-progress hidden"></div>
+          <div id="uploadProgress" class="upload-progress hidden">
+            <div class="progress-header">
+              <span class="progress-title-wrap"><span class="spinner" aria-hidden="true"></span><span id="uploadProgressTitle">Preparing import...</span></span>
+              <span id="uploadProgressPct" class="progress-pct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="uploadProgressBar" class="progress-fill" style="width:0%"></div>
+            </div>
+            <div id="uploadProgressDetail" class="progress-detail">Waiting...</div>
+          </div>
           <div id="loadedFilesList"></div>
           <div class="upload-box" id="dropZone">
             <p><strong>Drag &amp; Drop Statements Here (Multi-File Supported)</strong></p>
@@ -324,6 +406,11 @@
           <p class="hint">Protected via Windows DPAPI + Fernet encryption. Plaintext passwords never leave your PC or appear here.</p>
           <div class="table-wrap">
             <table class="data-table">
+              <colgroup>
+                <col style="width:45%" />
+                <col style="width:30%" />
+                <col style="width:25%" />
+              </colgroup>
               <thead><tr><th>Label</th><th>Saved On</th><th>Action</th></tr></thead>
               <tbody id="vaultBody"></tbody>
             </table>
@@ -331,8 +418,14 @@
         </div>
         <div class="card">
           <h3>Saved Alias Merges (Client-Specific Rules)</h3>
+          <p class="hint" style="margin-top:-4px;margin-bottom:10px">Pairs with ≥ 90% similarity are merged automatically. Click <strong>Undo</strong> to split an alias and prevent future auto-merging.</p>
           <div class="table-wrap">
             <table class="data-table">
+              <colgroup>
+                <col style="width:42%" />
+                <col style="width:42%" />
+                <col style="width:16%" />
+              </colgroup>
               <thead><tr><th>Raw / Variant Name</th><th>Mapped Canonical Party</th><th>Action</th></tr></thead>
               <tbody id="aliasesBody"></tbody>
             </table>
@@ -342,47 +435,48 @@
     </section>
   </main>
 
-  <!-- PARTY DRILL-DOWN DRAWER + BACKDROP -->
-  <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
-  <aside id="partyDrawer" class="drawer hidden">
-    <div class="drawer-header">
-      <div>
-        <h2 id="drawerPartyName">PARTY NAME</h2>
-        <span id="drawerCategory" class="tag">Third Party</span>
+  <!-- CENTERED PARTY DRILL-DOWN MODAL -->
+  <div id="partyModal" class="modal hidden">
+    <div class="modal-card party-modal-card">
+      <div class="party-modal-header">
+        <div>
+          <h2 id="drawerPartyName">PARTY NAME</h2>
+          <span id="drawerCategory" class="tag">Third Party</span>
+        </div>
+        <button id="btnCloseDrawer" class="btn btn-icon-light" title="Close (Esc)">✕</button>
       </div>
-      <button id="btnCloseDrawer" class="btn btn-icon-light" title="Close (Esc)">✕</button>
-    </div>
-    <div class="drawer-kpis">
-      <div><small>Deposits (In)</small><strong id="drawerIn" class="text-green">₹0.00</strong></div>
-      <div><small>Withdrawals (Out)</small><strong id="drawerOut" class="text-red">₹0.00</strong></div>
-      <div><small>Net Difference</small><strong id="drawerNet">₹0.00</strong></div>
-    </div>
-    <div class="drawer-remark">
-      <label for="drawerRemarkInput"><strong>Reason / Explanation for Difference:</strong></label>
-      <div style="display:flex;gap:8px;margin-top:4px">
-        <input type="text" id="drawerRemarkInput" class="control" style="flex:1" placeholder="Enter reason or note..." />
-        <button id="btnSaveDrawerRemark" class="btn btn-primary">Save</button>
+      <div class="drawer-kpis">
+        <div><small>Deposits (In)</small><strong id="drawerIn" class="text-green">₹0.00</strong></div>
+        <div><small>Withdrawals (Out)</small><strong id="drawerOut" class="text-red">₹0.00</strong></div>
+        <div><small>Net Difference</small><strong id="drawerNet">₹0.00</strong></div>
       </div>
-    </div>
-    <div class="drawer-section">
-      <h4>Channel Breakdown</h4>
-      <div id="drawerChannels" class="channel-chips"></div>
-    </div>
-    <div class="drawer-controls">
-      <div class="filter-pills">
-        <button class="pill active" data-dmode="txns">All Transactions</button>
-        <button class="pill" data-dmode="month">Month-Wise</button>
-        <button class="pill" data-dmode="year">Year-Wise</button>
+      <div class="drawer-remark">
+        <label for="drawerRemarkInput"><strong>Reason / Explanation for Difference:</strong></label>
+        <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap">
+          <input type="text" id="drawerRemarkInput" class="control" style="flex:1;min-width:200px" placeholder="Enter reason or note..." />
+          <button id="btnSaveDrawerRemark" class="btn btn-primary">Save</button>
+        </div>
       </div>
-      <div class="drawer-export-btns">
-        <button id="btnExportPartyPdf" class="btn btn-sm btn-primary">Export (.pdf)</button>
-        <button id="btnExportPartyXlsx" class="btn btn-sm btn-secondary">Export (.xlsx)</button>
-        <button id="btnExportPartyCsv" class="btn btn-sm btn-ghost">(.csv)</button>
+      <div class="drawer-section">
+        <h4>Channel Breakdown</h4>
+        <div id="drawerChannels" class="channel-chips"></div>
       </div>
+      <div class="drawer-controls">
+        <div class="filter-pills">
+          <button class="pill active" data-dmode="txns">All Transactions</button>
+          <button class="pill" data-dmode="month">Month-Wise</button>
+          <button class="pill" data-dmode="year">Year-Wise</button>
+        </div>
+        <div class="drawer-export-btns">
+          <button id="btnExportPartyPdf" class="btn btn-sm btn-primary">Export (.pdf)</button>
+          <button id="btnExportPartyXlsx" class="btn btn-sm btn-secondary">Export (.xlsx)</button>
+          <button id="btnExportPartyCsv" class="btn btn-sm btn-ghost">(.csv)</button>
+        </div>
+      </div>
+      <div class="party-modal-body" id="drawerTableWrap"></div>
+      <div id="drawerPager" class="pager" style="padding:10px 18px;border-top:1px solid var(--border);margin-top:0"></div>
     </div>
-    <div class="drawer-body" id="drawerTableWrap"></div>
-    <div id="drawerPager" class="pager" style="padding:8px 18px;border-top:1px solid var(--border);margin-top:0"></div>
-  </aside>
+  </div>
 
   <!-- CLIENT CREATE / EDIT MODAL -->
   <div id="clientModal" class="modal hidden">
@@ -508,16 +602,44 @@
 
   <!-- EDIT TRANSACTION MODAL -->
   <div id="editTxnModal" class="modal hidden">
-    <div class="modal-card">
+    <div class="modal-card modal-md">
       <div class="modal-head">
-        <h3>Edit Transaction Classification</h3>
+        <h3>Edit Transaction &amp; Balance</h3>
         <button class="btn btn-sm btn-ghost modal-close">✕</button>
       </div>
       <div class="modal-body">
-        <p id="editTxnDesc" class="hint"></p>
-        <label><strong>Clean Party Name:</strong></label>
+        <p id="editTxnDesc" class="hint" style="margin-top:0"></p>
+
+        <div class="edit-grid-2">
+          <div>
+            <label for="editTxnType"><strong>Type (Debit / Credit):</strong></label>
+            <select id="editTxnType" class="control" style="width:100%;margin-top:4px">
+              <option value="WITHDRAWAL">Withdrawal (Subtract −)</option>
+              <option value="DEPOSIT">Deposit (Add +)</option>
+            </select>
+          </div>
+          <div>
+            <label for="editTxnAmount"><strong>Amount (₹):</strong></label>
+            <input type="number" id="editTxnAmount" step="0.01" min="0" class="control" style="width:100%;margin-top:4px" />
+          </div>
+        </div>
+
+        <div id="editTxnOpeningWrap" class="hidden" style="margin-top:10px">
+          <label for="editTxnOpening"><strong>Opening / Brought Forward Balance (Row 1 only):</strong></label>
+          <input type="number" id="editTxnOpening" step="0.01" class="control" style="width:100%;margin-top:4px" placeholder="Leave blank to use statement Brought Forward" />
+        </div>
+
+        <div id="editTxnBalPreview" class="bal-calc-preview"></div>
+
+        <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px">
+          <input type="checkbox" id="editTxnCascade" />
+          <span>Also recalculate balances for all following rows in this statement</span>
+        </label>
+
+        <label for="editTxnParty"><strong>Clean Party Name:</strong></label>
         <input type="text" id="editTxnParty" class="control" style="width:100%;margin:4px 0 10px" />
-        <label><strong>Category:</strong></label>
+
+        <label for="editTxnGroup"><strong>Category:</strong></label>
         <select id="editTxnGroup" class="control" style="width:100%;margin:4px 0 10px">
           <option value="THIRD_PARTY">Third Party</option>
           <option value="SELF_OWN">Self / Own Account</option>
@@ -529,15 +651,21 @@
           <option value="EXPORT_BILLS">Export / Bill Realization</option>
           <option value="CTS_REVERSAL">CTS Cheque / Reversal</option>
         </select>
-        <label><strong>Remark:</strong></label>
-        <input type="text" id="editTxnRemark" class="control" style="width:100%;margin:4px 0 10px" />
-        <label style="display:flex;align-items:center;gap:8px;margin-top:6px">
+
+        <label for="editTxnRemark"><strong>Remarks:</strong></label>
+        <input type="text" id="editTxnRemark" class="control" style="width:100%;margin:4px 0 10px" placeholder="Reason for edit or audit note..." />
+
+        <label style="display:flex;align-items:center;gap:8px;margin-top:4px">
           <input type="checkbox" id="editTxnApplyAll" />
           <span>Also map all transactions with the same Raw Party to this name</span>
         </label>
-        <div class="modal-actions">
-          <button class="btn btn-secondary modal-close">Cancel</button>
-          <button id="btnSaveTxnOverride" class="btn btn-primary">Save Override</button>
+
+        <div class="modal-actions" style="justify-content:space-between">
+          <button id="btnResetTxnOverride" class="btn btn-danger hidden">Reset to Original</button>
+          <div style="display:flex;gap:8px;margin-left:auto">
+            <button class="btn btn-secondary modal-close">Cancel</button>
+            <button id="btnSaveTxnOverride" class="btn btn-primary">Save Changes</button>
+          </div>
         </div>
       </div>
     </div>

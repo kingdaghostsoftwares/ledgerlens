@@ -584,6 +584,7 @@ def parse_sbi_pdf(
 
     ver_mode = "SBI 3-Layer (Brought Forward + Running Bal + Summary)" + (" [OCR]" if is_ocr else "")
     bf = summary.get("brought_forward")
+    eff_bf: Decimal | None = bf
     if bf is not None and all_rows and all_rows[0].balance is not None:
         exp0 = bf + all_rows[0].deposit - all_rows[0].withdrawal
         if exp0 != all_rows[0].balance:
@@ -594,6 +595,7 @@ def parse_sbi_pdf(
                 and len(balance_errors) == 0
             ):
                 ver_mode += " (Opening Bal inferred from Row 1)"
+                eff_bf = None
             else:
                 balance_errors.insert(
                     0,
@@ -635,5 +637,6 @@ def parse_sbi_pdf(
         balance_errors=balance_errors,
         is_verified=is_verified,
         verification_mode=ver_mode,
+        brought_forward=eff_bf,
     )
     return ParsedStatement(metadata=metadata, transactions=all_rows, reconciliation=rep)

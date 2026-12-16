@@ -7,11 +7,18 @@ import gc
 import hashlib
 import json
 from pathlib import Path
+import threading
 import numpy as np
 import pypdfium2 as pdfium
 from rapidocr_onnxruntime import RapidOCR
 
 _OCR_SINGLETON: RapidOCR | None = None
+_OCR_PROGRESS_LOCAL = threading.local()
+
+
+def set_ocr_progress_callback(cb) -> None:
+    """Register an optional per-thread callback(page_done, total_pages) during OCR."""
+    _OCR_PROGRESS_LOCAL.cb = cb
 
 
 def get_ocr_engine() -> RapidOCR:
@@ -110,6 +117,12 @@ def ocr_pdf_pages(
                             }
                         )
             pages_out.append({"page_no": idx + 1, "width": w_pt, "height": h_pt, "boxes": boxes})
+            cb = getattr(_OCR_PROGRESS_LOCAL, "cb", None)
+            if cb is not None and max_pages is None:
+                try:
+                    cb(idx + 1, total)
+                except Exception:
+                    pass
             if hasattr(bitmap, "close"):
                 bitmap.close()
             if hasattr(page, "close"):
