@@ -176,6 +176,37 @@ class Scrubber:
         return s
 
 
+_OCR_DIGIT_TRANS = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "S": "5", "B": "8", "Z": "2"})
+
+
+def _normalize_ocr_text_for_scrub(text: str) -> str:
+    """Fix common RapidOCR formatting glitches on amounts and dates before scrubbing."""
+    if not text:
+        return text
+    s = text
+    # Separate merged DD/MM/YYHH:MM, HH:MMDD/MM/YY, and DD/MM/YY<Word>
+    s = re.sub(r"(\d{2}[/-]\d{2}[/-]\d{2})(?=\d{2}:\d{2})", r"\1 ", s)
+    s = re.sub(r"(\d{2}:\d{2})(?=\d{2}[/-]\d{2}[/-]\d{2,4})", r"\1 ", s)
+    s = re.sub(r"(\d{2}[/-]\d{2}[/-]\d{2,4})(?=[A-Za-z])", r"\1 ", s)
+    # Fix OCR comma-as-dot inside grouped amounts (e.g. 629.730.71Cr -> 629,730.71Cr)
+    s = re.sub(r"(?<=\d)\.(?=\d{3}(?:,\d{3})*\.\d{2}(?:\s*(?:Cr|Dr))?(?:\s|[:;,.]|$))", ",", s, flags=re.IGNORECASE)
+
+    # Repair minor OCR letter-as-digit confusions inside currency-shaped tokens (e.g. l0,000.00 -> 10,000.00)
+    def _fix_amt_tok(m: re.Match) -> str:
+        int_part, dec_part, suffix = m.group(1), m.group(2), m.group(3) or ""
+        if not re.search(r"\d", int_part):
+            return m.group(0)
+        return int_part.translate(_OCR_DIGIT_TRANS) + dec_part + suffix
+
+    s = re.sub(
+        r"(?<![A-Za-z0-9.])([0-9OoIlSBZ,]{1,15})(\.\d{2})(\s*(?:Cr|Dr))?(?=\s|[:;,.]|$)",
+        _fix_amt_tok,
+        s,
+        flags=re.IGNORECASE,
+    )
+    return s
+
+
 def _int_color_to_rgb(color_int: int) -> tuple[float, float, float]:
     r = ((color_int >> 16) & 0xFF) / 255.0
     g = ((color_int >> 8) & 0xFF) / 255.0
@@ -444,7 +475,7 @@ def anonymize_pdf(
             _split_wrapped_decimal_segments(segs, scrubber)
             for s in segs:
                 if "scrubbed" not in s:
-                    s["scrubbed"] = scrubber.scrub_line(s["text"])
+                    s["scrubbed"] = scrubber.scrub_line(_normalize_ocr_text_for_scrub(s["text"]))
                 s["changed"] = s["scrubbed"] != s["text"]
                 if s["changed"]:
                     bg = _sample_bg_rgb(pix, s["x0"], s["top"], s["x1"], s["bottom"], pix_scale)
@@ -453,7 +484,7 @@ def anonymize_pdf(
 
             page.apply_redactions(
                 images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
-                graphics=pymupdf.PDF_REDACT_LINE_ART_IF_TOUCHED,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
                 text=pymupdf.PDF_REDACT_TEXT_REMOVE,
             )
             _insert_fitted_segments(page, segs, pw)

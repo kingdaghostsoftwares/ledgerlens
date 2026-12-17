@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import csv
 from decimal import Decimal
+import io
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
 import openpyxl
+from PIL import Image
+import pymupdf
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
@@ -239,6 +242,113 @@ class TestIdfcParser(unittest.TestCase):
             c.drawString(30, h - 100, "01/04/25   NEFT/IDFB0001234/IDFC VENDOR   1000.00   0.00   9000.00")
             c.save()
             self.assertFalse(is_idfc_pdf(pdf_path))
+
+    def test_scanned_idfc_image_pdf_ocr_middle_aligned_3_layer_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vec_pdf = Path(td) / "idfc_vec.pdf"
+            scan_pdf = Path(td) / "idfc_scanned.pdf"
+            c = canvas.Canvas(str(vec_pdf), pagesize=A4)
+            w, h = A4
+
+            # Page 1: printed IDFC format with middle-aligned Date/Time, summary bar, and footer only
+            c.setFont("Helvetica-Bold", 10)
+            c.drawString(36, h - 38, "Statement of Account")
+            c.setFont("Helvetica", 8.5)
+            c.drawString(36, h - 54, "CUSTOMER ID : 9999999999")
+            c.drawString(36, h - 68, "ACCOUNT NO : 99999999999")
+            c.drawString(36, h - 82, "STATEMENT FOR 01-Apr-2025 TO 31-Mar-2026")
+            c.drawString(320, h - 104, "ACCOUNT BRANCH : SHILLONG BRANCH")
+            c.drawString(320, h - 196, "IFSC Code : IDFB0080123")
+            c.drawString(320, h - 210, "ACCOUNT TYPE : Savings Regular")
+
+            # Summary bar
+            c.setFont("Helvetica-Bold", 8)
+            c.drawString(75, h - 395, "Opening Balance")
+            c.drawString(215, h - 395, "Total Debits")
+            c.drawString(345, h - 395, "Total Credits")
+            c.drawString(475, h - 395, "Closing Balance")
+            c.setFont("Helvetica", 8)
+            c.drawString(85, h - 412, "10,000.00Cr")
+            c.drawString(220, h - 412, "6,000.00")
+            c.drawString(350, h - 412, "15,500.00")
+            c.drawString(480, h - 412, "19,500.00Cr")
+
+            # Table header
+            c.setFont("Helvetica-Bold", 8)
+            c.drawString(36, h - 440, "Date and Value Date")
+            c.drawString(56, h - 450, "Time")
+            c.drawString(165, h - 444, "Transaction Details")
+            c.drawString(322, h - 444, "Cheque No")
+            c.drawString(400, h - 444, "Debit")
+            c.drawString(462, h - 444, "Credit")
+            c.drawString(526, h - 444, "Balance")
+
+            c.setFont("Helvetica", 8)
+            c.drawString(148, h - 466, "Opening Balance")
+            c.drawRightString(576, h - 466, "10,000.00Cr")
+
+            # Row 1: multi-line Particulars with middle-aligned Date/Time + HDFC BANK LTD in narration
+            c.drawString(148, h - 486, "NEFT/112233/ALPHA TRADERS")
+            c.drawString(148, h - 496, "HDFC BANK LTD")
+            c.drawString(38, h - 496, "05/05/25 11:20")
+            c.drawString(106, h - 496, "05/05/25")
+            c.drawRightString(446, h - 496, "6,000.00")
+            c.drawRightString(576, h - 496, "4,000.00Cr")
+            c.drawString(148, h - 506, "REF/998877")
+
+            # Row 2: multi-line Credit
+            c.drawString(148, h - 532, "MONTHLY SAVINGS INTEREST")
+            c.drawString(38, h - 537, "18/05/25 02:22")
+            c.drawString(106, h - 537, "18/05/25")
+            c.drawRightString(508, h - 537, "15,500.00")
+            c.drawRightString(576, h - 537, "19,500.00Cr")
+            c.drawString(148, h - 547, "CREDIT")
+
+            c.setFont("Helvetica", 7)
+            c.drawString(120, 26, "REGISTERED OFFICE : IDFC FIRST BANK LIMITED, Chennai - 600031")
+            c.drawRightString(w - 28, 26, "Page 1 of 2")
+            c.showPage()
+
+            # Page 2: Legend page (must be skipped cleanly)
+            c.setFont("Helvetica-Bold", 10)
+            c.drawString(36, h - 38, "STATEMENT OF ACCOUNT")
+            c.setFont("Helvetica", 8)
+            c.drawString(36, h - 100, "COMMONLY USED ABBREVIATIONS")
+            c.drawString(36, h - 120, "NEFT   National Electronic Funds Transfer")
+            c.drawString(120, 26, "REGISTERED OFFICE : IDFC FIRST BANK LIMITED, Chennai - 600031")
+            c.drawRightString(w - 28, 26, "Page 2 of 2")
+            c.save()
+
+            # Rasterize to an image-only PDF (zero embedded text)
+            doc = pymupdf.open(str(vec_pdf))
+            imgs = []
+            for p in doc:
+                pix = p.get_pixmap(dpi=216)
+                imgs.append(Image.frombytes("RGB", [pix.width, pix.height], pix.samples))
+            doc.close()
+            imgs[0].save(scan_pdf, "PDF", resolution=216.0, save_all=True, append_images=imgs[1:])
+
+            self.assertTrue(is_idfc_pdf(scan_pdf))
+            self.assertFalse(is_hdfc_pdf(scan_pdf))
+
+            parsed, _ = parse_any_statement(scan_pdf)
+            m = parsed.metadata
+            r = parsed.reconciliation
+            self.assertEqual(m.parser_used, "idfc_pdf_ocr")
+            self.assertTrue(m.is_ocr)
+            self.assertEqual(m.bank_name, "IDFC FIRST Bank")
+            self.assertEqual(m.account_no, "99999999999")
+            self.assertEqual(m.ifsc, "IDFB0080123")
+            self.assertEqual(m.account_type, "SAVINGS")
+            self.assertEqual(r.txn_count, 2)
+            self.assertEqual(r.brought_forward, Decimal("10000.00"))
+            self.assertEqual(r.computed_withdrawals, Decimal("6000.00"))
+            self.assertEqual(r.computed_deposits, Decimal("15500.00"))
+            self.assertEqual(r.closing_balance, Decimal("19500.00"))
+            self.assertEqual(r.balance_errors, [])
+            self.assertTrue(r.is_verified)
+            self.assertIn("HDFC BANK LTD", parsed.transactions[0].particulars)
+            self.assertIn("REF/998877", parsed.transactions[0].particulars)
 
 
 if __name__ == "__main__":

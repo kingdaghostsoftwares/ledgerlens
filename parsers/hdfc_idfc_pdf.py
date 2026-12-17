@@ -96,7 +96,11 @@ _OTHER_BANK_HEADERS_IDFC = (
 )
 
 
-def is_idfc_pdf(pdf_path: str | Path, password: str = "") -> bool:
+def is_idfc_pdf(
+    pdf_path: str | Path,
+    password: str = "",
+    ocr_cache_dir: str | Path | None = None,
+) -> bool:
     _check_pdf_unlocked(pdf_path, password)
     try:
         hdr_txt, ftr_txt, _ = extract_pdf_header_footer(pdf_path, password=password)
@@ -105,9 +109,37 @@ def is_idfc_pdf(pdf_path: str | Path, password: str = "") -> bool:
             if other in hdr_upper:
                 return False
         hf_upper = f"{hdr_txt}\n{ftr_txt}".upper()
-        return "IDFC FIRST" in hf_upper or bool(re.search(r"\bIDFB0[A-Z0-9]{6}\b", hf_upper))
+        if "IDFC FIRST" in hf_upper or bool(re.search(r"\bIDFB0[A-Z0-9]{6}\b", hf_upper)):
+            return True
+        with pdfplumber.open(str(pdf_path), password=password or None) as pdf:
+            if not pdf.pages:
+                return False
+            p0_words = pdf.pages[0].extract_words(keep_blank_chars=False) or []
+            pdf.pages[0].flush_cache()
+            if len(p0_words) >= 15:
+                return False
     except Exception:
         return False
+
+    try:
+        pages, _ = ocr_pdf_pages(pdf_path, password=password, cache_dir=ocr_cache_dir, scale=2.5, max_pages=2)
+        for pg in pages:
+            h = float(pg.get("height") or 842.0)
+            hdr_boxes = [b for b in pg["boxes"] if b["y"] <= h * 0.45]
+            ftr_boxes = [b for b in pg["boxes"] if b["y"] >= h * 0.85]
+            hdr_u = " ".join(b["text"] for b in hdr_boxes).upper()
+            for other in _OTHER_BANK_HEADERS_IDFC:
+                if other in hdr_u:
+                    return False
+            hf_u = hdr_u + "\n" + " ".join(b["text"] for b in ftr_boxes).upper()
+            if "IDFC FIRST" in hf_u or bool(re.search(r"\bIDFB0[A-Z0-9]{6}\b", hf_u)):
+                return True
+            tbl_u = " ".join(b["text"] for b in pg["boxes"] if h * 0.10 <= b["y"] <= h * 0.60).upper()
+            if "DATE AND VALUE DATE" in tbl_u and "TRANSACTION DETAILS" in tbl_u and "DEBIT" in tbl_u and "CREDIT" in tbl_u:
+                return True
+    except Exception:
+        return False
+    return False
 
 
 def _detect_acct_type(text_upper: str) -> str:
@@ -968,6 +1000,583 @@ def _extract_idfc_metadata(
     return meta, summary
 
 
+def _normalize_ocr_digits(s: str) -> str:
+    return s.replace("O", "0").replace("o", "0")
+
+
+def _parse_idfc_date_prefix(text: str):
+    """Extract a leading transaction date from an IDFC OCR cell (handles merged date+time/value-date)."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    for pat, fix_o in (
+        (r"^([0-9Oo]{2}[/-][0-9Oo]{2}[/-][0-9Oo]{2})(?=[0-9Oo]{2}:)", True),
+        (r"^([0-9Oo]{2}[/-][0-9Oo]{2}[/-][0-9Oo]{4})(?=[\s/A-Za-z]|$)", True),
+        (r"^([0-9Oo]{2}[/-][0-9Oo]{2}[/-][0-9Oo]{2})(?=[\s/A-Za-z]|$)", True),
+        (r"^([0-9Oo]{2}[-\s][A-Za-z]{3}[-\s][0-9Oo]{2,4})(?=[\s/]|$)", False),
+    ):
+        m = re.match(pat, s)
+        if m:
+            cand = _normalize_ocr_digits(m.group(1)) if fix_o else m.group(1)
+            dt = _parse_date(cand)
+            if dt is not None:
+                return dt
+    return None
+
+
+def _strip_idfc_date_prefix(text: str) -> str:
+    """Strip leading Date/Time/Value-Date prefixes when OCR merges them into Particulars."""
+    s = (text or "").strip()
+    # Handle cases where leading box started mid-time like ":30 20/07/25 LOUNGE/..." or ":46 16/07/25 ..."
+    s = re.sub(r"^\s*:\s*\d{2}\s*", "", s)
+    # Strip up to two leading date tokens plus optional HH:MM(:SS)
+    for _ in range(2):
+        m = re.match(
+            r"^\s*(?:[0-9Oo]{2}[/-][0-9Oo]{2}[/-][0-9Oo]{2,4}(?:\s*[0-9Oo]{2}:[0-9Oo]{2}(?::[0-9Oo]{2})?)?|"
+            r"[0-9Oo]{2}[-\s][A-Za-z]{3}[-\s][0-9Oo]{2,4})\s*",
+            s,
+        )
+        if m:
+            s = s[m.end() :]
+        else:
+            break
+    return s.strip()
+
+
+def _clean_ocr_amt_str(text: str) -> str:
+    raw = str(text or "").strip()
+    s = re.sub(r"[\s:;.,]+$", "", raw)
+    # Strip stray OCR noise after Cr/Dr or after a standalone amount
+    m_cr = re.match(r"^(-?[\d,.]+\.\d{2})\s*(Cr|Dr)\b", raw, re.IGNORECASE)
+    if m_cr:
+        s = f"{m_cr.group(1)}{m_cr.group(2)}"
+    else:
+        m_num = re.match(r"^(-?[\d,.]+\.\d{2})(?:\s*[:;.,]+|\s+[A-Za-z_]\S*)?$", raw)
+        if m_num:
+            s = m_num.group(1)
+    s = re.sub(r"(?<=\d)\.(?=\d{3}(?:,\d{3})*\.\d{2})", ",", s)
+    return s
+
+
+def _group_ocr_lines(boxes: list[dict], y_tol: float = 5.0) -> list[list[dict]]:
+    sorted_b = sorted(boxes, key=lambda b: (round(b["y"] / 4.0), b["x"]))
+    lines: list[list[dict]] = []
+    for b in sorted_b:
+        if not lines or abs(b["y"] - lines[-1][0]["y"]) > y_tol:
+            lines.append([b])
+        else:
+            lines[-1].append(b)
+    for ln in lines:
+        ln.sort(key=lambda b: b["x"])
+    return lines
+
+
+def _extract_idfc_ocr_metadata_and_summary(
+    p1_boxes: list[dict],
+    pdf_path: Path,
+    page_count: int,
+    is_readonly: bool,
+    default_home_branch: str,
+) -> tuple[StatementMetadata, dict[str, Decimal | None]]:
+    top_boxes = [b for b in p1_boxes if b["y"] < 445.0]
+    lines = _group_ocr_lines(top_boxes, y_tol=5.0)
+    plain_lines = [" ".join(b["text"] for b in ln) for ln in lines]
+    txt_plain = "\n".join(plain_lines)
+    up = txt_plain.upper()
+
+    acct_no = ""
+    for pat in (
+        r"ACCOUNT\s*(?:NO|NUMBER)\s*[:\-]?\s*([0-9]{6,20})",
+        r"A/C\s*(?:NO|NUMBER)?\s*[:\-]?\s*([0-9]{6,20})",
+    ):
+        m = re.search(pat, up)
+        if m:
+            acct_no = m.group(1)
+            break
+
+    ifsc = ""
+    m_ifsc = re.search(r"\b(IDFB0[A-Z0-9]{6})\b", up)
+    if m_ifsc:
+        ifsc = m_ifsc.group(1)
+
+    acct_type = "UNKNOWN"
+    m_type = re.search(r"ACCOUNT\s*TYPE\s*[:\-]\s*([A-Z0-9 ]+)", up)
+    if m_type:
+        acct_type = _detect_acct_type(m_type.group(1))
+    if acct_type == "UNKNOWN":
+        acct_type = _detect_acct_type(up)
+
+    home_branch = default_home_branch.upper()
+    m_br = re.search(r"ACCOUNT\s*BRANCH\s*[:\-]\s*([^\n]+)", txt_plain, re.IGNORECASE)
+    if m_br:
+        cand_br = re.sub(r"\bBRANCH\b", "", m_br.group(1), flags=re.IGNORECASE).strip(" .,-:")
+        if cand_br:
+            home_branch = cand_br.upper()[:40]
+
+    account_holder = ""
+    m_holder = re.search(r"CUSTOMER\s*NAME\s*[:\-]\s*([^\n]+)", txt_plain, re.IGNORECASE)
+    if m_holder:
+        cand_h = re.split(r"ACCOUNT\s*BRANCH|\s{3,}", m_holder.group(1).strip(), maxsplit=1)[0].strip()
+        if cand_h and not re.fullmatch(r"[\d\s\-]+", cand_h):
+            account_holder = cand_h[:80]
+
+    period_from = ""
+    period_to = ""
+    m_per = re.search(
+        r"STATEMENT\s*(?:PERIOD|FOR)\s*[:\-]?\s*([0-9A-Za-z\-/]+)\s+TO\s+([0-9A-Za-z\-/]+)",
+        up,
+    )
+    if m_per:
+        d1 = _parse_date(m_per.group(1))
+        d2 = _parse_date(m_per.group(2))
+        period_from = d1.strftime("%d-%m-%Y") if d1 else m_per.group(1)
+        period_to = d2.strftime("%d-%m-%Y") if d2 else m_per.group(2)
+
+    summary: dict[str, Decimal | None] = {
+        "brought_forward": None,
+        "expected_withdrawals": None,
+        "expected_deposits": None,
+        "expected_closing_balance": None,
+    }
+    for ln in lines:
+        joined = " ".join(b["text"].lower() for b in ln)
+        if "opening balance" in joined and ("total debit" in joined or "total credit" in joined):
+            hdr_y2 = max(b["y2"] for b in ln)
+            role_cx: list[tuple[str, float]] = []
+            for b in ln:
+                bl = b["text"].lower()
+                cx = (b["x"] + b["x2"]) / 2.0
+                if "opening" in bl:
+                    role_cx.append(("bf", cx))
+                elif "debit" in bl:
+                    role_cx.append(("wd", cx))
+                elif "credit" in bl:
+                    role_cx.append(("dep", cx))
+                elif "balance" in bl:
+                    role_cx.append(("cb", cx))
+            val_boxes = [b for b in p1_boxes if (hdr_y2 - 2.0) <= b["y"] <= (hdr_y2 + 28.0)]
+            for vb in val_boxes:
+                cleaned = _clean_ocr_amt_str(vb["text"])
+                if not _NUM_RE.match(cleaned) or not role_cx:
+                    continue
+                vcx = (vb["x"] + vb["x2"]) / 2.0
+                nearest = min(role_cx, key=lambda rc: abs(rc[1] - vcx))[0]
+                if nearest == "bf":
+                    summary["brought_forward"], _ = _parse_bal(cleaned)
+                elif nearest == "wd":
+                    summary["expected_withdrawals"] = _to_dec(cleaned)
+                elif nearest == "dep":
+                    summary["expected_deposits"] = _to_dec(cleaned)
+                elif nearest == "cb":
+                    summary["expected_closing_balance"], _ = _parse_bal(cleaned)
+            break
+
+    acct_label = make_account_label("IDFC FIRST Bank", acct_type, acct_no, pdf_path.name)
+    meta = StatementMetadata(
+        source_file=pdf_path.name,
+        file_path=str(pdf_path),
+        bank_name="IDFC FIRST Bank",
+        account_no=acct_no,
+        account_holder=account_holder,
+        ifsc=ifsc,
+        home_branch=home_branch,
+        period_from=period_from,
+        period_to=period_to,
+        page_count=page_count,
+        is_readonly=is_readonly,
+        account_type=acct_type,
+        account_label=acct_label,
+        parser_used="idfc_pdf_ocr",
+        is_ocr=True,
+    )
+    return meta, summary
+
+
+def _detect_idfc_ocr_columns(boxes: list[dict], pw: float, ph: float) -> tuple[float, dict[str, tuple[float, float]]] | None:
+    """Detect IDFC OCR table header bottom Y and column X intervals for a single page."""
+    lines = _group_ocr_lines([b for b in boxes if b["y"] < ph * 0.65], y_tol=6.0)
+    for ln in lines:
+        joined = " ".join(b["text"].lower() for b in ln)
+        if "date" in joined and ("details" in joined or "particular" in joined) and "balance" in joined and (
+            "debit" in joined or "credit" in joined
+        ):
+            hdr_top = min(b["y"] for b in ln)
+            hdr_bot = max(b["y2"] for b in ln) + 2.0
+            # Include wrapped sub-header word like "Time" directly under "Date and Value Date"
+            for b in boxes:
+                if hdr_top < b["y"] <= hdr_bot + 14.0 and b["x"] < pw * 0.25 and b["text"].strip().lower() == "time":
+                    hdr_bot = max(hdr_bot, b["y2"] + 2.0)
+
+            date_boxes = [b for b in ln if "date" in b["text"].lower()]
+            part_boxes = [
+                b for b in ln if any(k in b["text"].lower() for k in ("transaction", "details", "particular", "narration"))
+            ]
+            chq_boxes = [b for b in ln if any(k in b["text"].lower() for k in ("cheque", "chq"))]
+            wd_boxes = [b for b in ln if any(k in b["text"].lower() for k in ("debit", "withdrawal"))]
+            dep_boxes = [b for b in ln if any(k in b["text"].lower() for k in ("credit", "deposit"))]
+            bal_boxes = [b for b in ln if "balance" in b["text"].lower()]
+
+            if not date_boxes or not part_boxes or not bal_boxes:
+                return None
+
+            date_x2 = max(b["x2"] for b in date_boxes)
+            part_x0 = min(b["x"] for b in part_boxes)
+            details_x_min = min(date_x2 + 8.0, part_x0 - 15.0) if part_x0 > date_x2 + 15.0 else (date_x2 + 4.0)
+
+            centers: list[tuple[str, float]] = [("particulars", sum(b["x"] + b["x2"] for b in part_boxes) / (2.0 * len(part_boxes)))]
+            if chq_boxes:
+                centers.append(("chq", sum(b["x"] + b["x2"] for b in chq_boxes) / (2.0 * len(chq_boxes))))
+            if wd_boxes:
+                centers.append(("wd", sum(b["x"] + b["x2"] for b in wd_boxes) / (2.0 * len(wd_boxes))))
+            if dep_boxes:
+                centers.append(("dep", sum(b["x"] + b["x2"] for b in dep_boxes) / (2.0 * len(dep_boxes))))
+            centers.append(("bal", sum(b["x"] + b["x2"] for b in bal_boxes) / (2.0 * len(bal_boxes))))
+            centers.sort(key=lambda c: c[1])
+
+            cols: dict[str, tuple[float, float]] = {"date": (0.0, details_x_min)}
+            prev_x = details_x_min
+            for idx, (role, cx) in enumerate(centers):
+                if idx + 1 < len(centers):
+                    nxt_x = (cx + centers[idx + 1][1]) / 2.0
+                else:
+                    nxt_x = pw + 20.0
+                cols[role] = (prev_x, nxt_x)
+                prev_x = nxt_x
+            return hdr_bot, cols
+    return None
+
+
+def _segment_idfc_ocr_rows(
+    tbl_words: list[dict],
+    date_anchors: list[tuple[float, object]],
+    hdr_bot: float,
+    stop_y: float,
+) -> tuple[float, list[tuple[float, float]]]:
+    """Segment table into vertical row bands around middle-aligned IDFC date anchors."""
+    if not tbl_words:
+        return hdr_bot, []
+
+    intervals = sorted((w["y"], w["y2"]) for w in tbl_words)
+    merged: list[list[float]] = []
+    for y0, y1 in intervals:
+        if not merged or y0 > merged[-1][1] + 0.5:
+            merged.append([y0, y1])
+        else:
+            merged[-1][1] = max(merged[-1][1], y1)
+
+    gaps: list[tuple[float, float]] = []
+    for i in range(len(merged) - 1):
+        g0, g1 = merged[i][1], merged[i + 1][0]
+        if g1 > g0:
+            gaps.append((g0, g1))
+
+    # Top boundary of row 0: lowest real inter-row gap (>= 4.5pt) above anchor 0
+    y0 = date_anchors[0][0]
+    above_gaps = [g for g in gaps if g[1] <= y0 + 1.0 and (g[1] - g[0]) >= 4.5]
+    top_0 = ((above_gaps[-1][0] + above_gaps[-1][1]) / 2.0) if above_gaps else hdr_bot
+
+    # Bound each anchor strictly to its own contiguous visual block (isolates any missed-date orphan rows)
+    bands: list[tuple[float, float]] = []
+    for i, (ya, _) in enumerate(date_anchors):
+        prev_y = date_anchors[i - 1][0] if i > 0 else hdr_bot
+        next_y = date_anchors[i + 1][0] if i + 1 < len(date_anchors) else stop_y
+
+        if i == 0:
+            row_top = top_0
+        else:
+            up_gaps = [g for g in gaps if g[0] >= prev_y - 2.0 and g[1] <= ya + 1.0 and (g[1] - g[0]) >= 4.5]
+            if up_gaps:
+                row_top = (up_gaps[-1][0] + up_gaps[-1][1]) / 2.0
+            else:
+                cand = [g for g in gaps if g[0] >= prev_y - 2.0 and g[1] <= ya + 2.0]
+                row_top = ((max(cand, key=lambda g: g[1] - g[0])[0] + max(cand, key=lambda g: g[1] - g[0])[1]) / 2.0) if cand else ((prev_y + ya) / 2.0)
+
+        if i + 1 == len(date_anchors):
+            dn_gaps = [g for g in gaps if g[0] >= ya - 1.0 and (g[1] - g[0]) >= 4.5]
+            row_bot = ((dn_gaps[0][0] + dn_gaps[0][1]) / 2.0) if dn_gaps else stop_y
+        else:
+            dn_gaps = [g for g in gaps if g[0] >= ya - 1.0 and g[1] <= next_y + 2.0 and (g[1] - g[0]) >= 4.5]
+            if dn_gaps:
+                row_bot = (dn_gaps[0][0] + dn_gaps[0][1]) / 2.0
+            else:
+                cand = [g for g in gaps if g[0] >= ya - 2.0 and g[1] <= next_y + 2.0]
+                best_c = max(cand, key=lambda g: g[1] - g[0]) if cand else None
+                row_bot = ((best_c[0] + best_c[1]) / 2.0) if best_c else ((ya + next_y) / 2.0)
+
+        bands.append((row_top, max(row_top + 1.0, row_bot)))
+
+    return top_0, bands
+
+
+def _parse_idfc_via_ocr(
+    path: Path,
+    password: str,
+    is_readonly: bool,
+    default_home_branch: str,
+    ocr_cache_dir: str | Path | None,
+) -> ParsedStatement:
+    """Parse scanned / image-only IDFC FIRST Bank PDF statements using offline RapidOCR."""
+    ocr_pages, _ = ocr_pdf_pages(path, password=password, cache_dir=ocr_cache_dir, scale=3.0)
+    if not ocr_pages:
+        raise ValueError("Empty IDFC OCR output")
+
+    metadata, summary = _extract_idfc_ocr_metadata_and_summary(
+        ocr_pages[0]["boxes"],
+        path,
+        page_count=len(ocr_pages),
+        is_readonly=is_readonly,
+        default_home_branch=default_home_branch,
+    )
+
+    rows: list[RawTransaction] = []
+    row_counter = 0
+
+    for page_no, pg in enumerate(ocr_pages, start=1):
+        boxes = pg.get("boxes") or []
+        if not boxes:
+            continue
+        pw = float(pg.get("width") or 595.0)
+        ph = float(pg.get("height") or 842.0)
+        col_det = _detect_idfc_ocr_columns(boxes, pw, ph)
+        if col_det is None:
+            continue
+        hdr_bot, cols = col_det
+
+        ftr_ys = [
+            b["y"]
+            for b in boxes
+            if b["y"] > ph * 0.85
+            and any(k in b["text"].lower() for k in ("idfc first", "registered office", "page "))
+        ]
+        stop_y = (min(ftr_ys) - 3.0) if ftr_ys else (ph - 45.0)
+
+        tbl_words = [b for b in boxes if hdr_bot <= ((b["y"] + b["y2"]) / 2.0) < stop_y]
+        if not tbl_words:
+            continue
+
+        # Capture "Opening Balance" brought-forward row if present before transactions
+        details_lo, details_hi = cols["particulars"]
+        bal_lo, bal_hi = cols["bal"]
+        for ln in _group_ocr_lines([w for w in tbl_words if w["y"] < hdr_bot + 45.0], y_tol=5.0):
+            ln_txt = " ".join(w["text"].lower() for w in ln)
+            if "opening balance" in ln_txt:
+                for w in ln:
+                    cx = (w["x"] + w["x2"]) / 2.0
+                    if bal_lo <= cx < bal_hi:
+                        cleaned = _clean_ocr_amt_str(w["text"])
+                        if _NUM_RE.match(cleaned) and summary["brought_forward"] is None:
+                            summary["brought_forward"], _ = _parse_bal(cleaned)
+                tbl_words = [w for w in tbl_words if w not in ln]
+                break
+
+        # Collect leftmost Transaction Date anchors in the Date column (group by line Y, then pick min X)
+        date_cands: list[tuple[float, float, object]] = []
+        for w in tbl_words:
+            if w["x"] < details_lo - 10.0:
+                dt = _parse_idfc_date_prefix(w["text"])
+                if dt is not None:
+                    date_cands.append((w["y"], w["x"], dt))
+        date_cands.sort(key=lambda item: item[0])
+
+        date_clusters: list[list[tuple[float, float, object]]] = []
+        for cand in date_cands:
+            if not date_clusters or abs(cand[0] - date_clusters[-1][0][0]) > 6.5:
+                date_clusters.append([cand])
+            else:
+                date_clusters[-1].append(cand)
+        date_anchors: list[tuple[float, object]] = []
+        for cl in date_clusters:
+            leftmost = min(cl, key=lambda item: item[1])
+            date_anchors.append((leftmost[0], leftmost[2]))
+
+        if not date_anchors:
+            continue
+
+        top_0, bands = _segment_idfc_ocr_rows(tbl_words, date_anchors, hdr_bot, stop_y)
+
+        # Stitch continuation Particulars lines at top of page > 1 onto previous page's last transaction
+        if page_no > 1 and rows and top_0 > hdr_bot + 2.0:
+            pre_words = [
+                w
+                for w in tbl_words
+                if w["y2"] <= top_0 + 1.0 and details_lo <= ((w["x"] + w["x2"]) / 2.0) < details_hi
+            ]
+            if pre_words:
+                pre_lines = [" ".join(x["text"] for x in ln) for ln in _group_ocr_lines(pre_words, y_tol=4.5)]
+                prev_row = rows[-1]
+                prev_row.particulars = _join_lines([prev_row.particulars] + pre_lines)
+                prev_row.txn_id = RawTransaction.make_id(
+                    prev_row.source_file,
+                    prev_row.page_no,
+                    prev_row.row_idx,
+                    prev_row.date,
+                    prev_row.withdrawal,
+                    prev_row.deposit,
+                    prev_row.balance,
+                    prev_row.particulars,
+                )
+
+        chq_bounds = cols.get("chq")
+        wd_bounds = cols.get("wd")
+        dep_bounds = cols.get("dep")
+
+        for idx, ((y_anchor, txn_date), (band_lo, band_hi)) in enumerate(zip(date_anchors, bands)):
+            rw = [w for w in tbl_words if band_lo <= ((w["y"] + w["y2"]) / 2.0) < band_hi]
+            if not rw:
+                continue
+
+            # If an adjacent row's date was missed by OCR so 2 balances sit in one band, keep only words near y_anchor
+            bal_cands = sorted(
+                [w for w in rw if bal_lo <= ((w["x"] + w["x2"]) / 2.0) < bal_hi and _NUM_RE.match(_clean_ocr_amt_str(w["text"]))],
+                key=lambda w: abs(w["y"] - y_anchor),
+            )
+            if len(bal_cands) >= 2 and abs(bal_cands[0]["y"] - bal_cands[1]["y"]) > 12.0:
+                chosen_bal_y = bal_cands[0]["y"]
+                other_bal_y = bal_cands[1]["y"]
+                cut_y = (chosen_bal_y + other_bal_y) / 2.0
+                if other_bal_y < chosen_bal_y:
+                    rw = [w for w in rw if ((w["y"] + w["y2"]) / 2.0) >= cut_y]
+                else:
+                    rw = [w for w in rw if ((w["y"] + w["y2"]) / 2.0) < cut_y]
+
+            part_words: list[dict] = []
+            chq_parts: list[str] = []
+            wd_vals: list[str] = []
+            dep_vals: list[str] = []
+            bal_vals: list[str] = []
+
+            for w in sorted(rw, key=lambda z: (round(z["y"] / 4.0), z["x"])):
+                cx = (w["x"] + w["x2"]) / 2.0
+                # Handle wide boxes that merged Date/Value-Date + first Particulars words
+                if w["x"] < details_lo and w["x2"] > details_lo + 8.0 and cx < details_hi:
+                    stripped = _strip_idfc_date_prefix(w["text"])
+                    if stripped:
+                        part_words.append({**w, "text": stripped})
+                elif details_lo <= cx < details_hi:
+                    part_words.append(w)
+                elif chq_bounds and chq_bounds[0] <= cx < chq_bounds[1]:
+                    tok = w["text"].strip()
+                    if tok and tok not in ("-", "--"):
+                        chq_parts.append(tok)
+                elif wd_bounds and wd_bounds[0] <= cx < wd_bounds[1]:
+                    cleaned = _clean_ocr_amt_str(w["text"])
+                    if _NUM_RE.match(cleaned):
+                        wd_vals.append(cleaned)
+                elif dep_bounds and dep_bounds[0] <= cx < dep_bounds[1]:
+                    cleaned = _clean_ocr_amt_str(w["text"])
+                    if _NUM_RE.match(cleaned):
+                        dep_vals.append(cleaned)
+                elif bal_lo <= cx < bal_hi:
+                    cleaned = _clean_ocr_amt_str(w["text"])
+                    if _NUM_RE.match(cleaned):
+                        bal_vals.append(cleaned)
+
+            part_lines = [" ".join(x["text"] for x in ln) for ln in _group_ocr_lines(part_words, y_tol=4.5)]
+            particulars = _join_lines(part_lines) or "TRANSACTION"
+            chq_no = "".join(chq_parts)
+            wd = _to_dec(wd_vals[0]) if wd_vals else Decimal("0.00")
+            dep = _to_dec(dep_vals[0]) if dep_vals else Decimal("0.00")
+            bal, btype = _parse_bal(bal_vals[0]) if bal_vals else (None, "Cr")
+
+            row_counter += 1
+            rows.append(
+                RawTransaction(
+                    txn_id=RawTransaction.make_id(path.name, page_no, row_counter, txn_date, wd, dep, bal, particulars),
+                    date=txn_date,
+                    particulars=particulars,
+                    chq_no=chq_no,
+                    withdrawal=wd,
+                    deposit=dep,
+                    balance=bal,
+                    balance_type=btype,
+                    page_no=page_no,
+                    row_idx=row_counter,
+                    source_file=path.name,
+                    bank_name=metadata.bank_name,
+                    account_no=metadata.account_no,
+                    account_type=metadata.account_type,
+                    account_label=metadata.account_label,
+                )
+            )
+
+    if not rows:
+        return ParsedStatement(
+            metadata=metadata,
+            transactions=[],
+            reconciliation=ReconciliationReport(
+                source_file=path.name,
+                txn_count=0,
+                computed_withdrawals=Decimal("0.00"),
+                expected_withdrawals=summary.get("expected_withdrawals"),
+                computed_deposits=Decimal("0.00"),
+                expected_deposits=summary.get("expected_deposits"),
+                closing_balance=None,
+                expected_closing_balance=summary.get("expected_closing_balance"),
+                page_checks=[],
+                balance_errors=["No transactions found in scanned IDFC PDF"],
+                is_verified=False,
+                verification_mode="IDFC 3-Layer [OCR]",
+                brought_forward=summary.get("brought_forward"),
+            ),
+        )
+
+    if not metadata.period_from:
+        metadata.period_from = min(t.date for t in rows).strftime("%d-%m-%Y")
+    if not metadata.period_to:
+        metadata.period_to = max(t.date for t in rows).strftime("%d-%m-%Y")
+
+    bal_errors: list[str] = []
+    bf = summary.get("brought_forward")
+    if bf is not None and rows[0].balance is not None:
+        exp0 = bf + rows[0].deposit - rows[0].withdrawal
+        if exp0 != rows[0].balance:
+            bal_errors.append(
+                f"Page {rows[0].page_no} Row {rows[0].row_idx} ({rows[0].date}): "
+                f"expected {exp0} from Opening Balance {bf}, found {rows[0].balance}"
+            )
+    for i in range(1, len(rows)):
+        prev, cur = rows[i - 1], rows[i]
+        if prev.balance is not None and cur.balance is not None:
+            exp = prev.balance + cur.deposit - cur.withdrawal
+            if exp != cur.balance:
+                bal_errors.append(f"Page {cur.page_no} Row {cur.row_idx} ({cur.date}): expected {exp}, found {cur.balance}")
+
+    tot_w = sum((t.withdrawal for t in rows), Decimal("0.00"))
+    tot_d = sum((t.deposit for t in rows), Decimal("0.00"))
+    closing = rows[-1].balance
+    exp_w = summary.get("expected_withdrawals")
+    exp_d = summary.get("expected_deposits")
+    exp_bal = summary.get("expected_closing_balance")
+    if exp_w is not None and tot_w != exp_w:
+        bal_errors.append(f"Total Debit mismatch: computed {tot_w}, expected {exp_w}")
+    if exp_d is not None and tot_d != exp_d:
+        bal_errors.append(f"Total Credit mismatch: computed {tot_d}, expected {exp_d}")
+    if exp_bal is not None and closing != exp_bal:
+        bal_errors.append(f"Closing Balance mismatch: computed {closing}, expected {exp_bal}")
+
+    has_summary = any(v is not None for v in (bf, exp_w, exp_d, exp_bal))
+    rep = ReconciliationReport(
+        source_file=path.name,
+        txn_count=len(rows),
+        computed_withdrawals=tot_w,
+        expected_withdrawals=exp_w,
+        computed_deposits=tot_d,
+        expected_deposits=exp_d,
+        closing_balance=closing,
+        expected_closing_balance=exp_bal,
+        page_checks=[],
+        balance_errors=bal_errors,
+        is_verified=len(rows) > 0 and len(bal_errors) == 0,
+        verification_mode=(
+            "IDFC 3-Layer (Opening Bal + Running Bal + Summary) [OCR]"
+            if has_summary
+            else "Running Balance Check (IDFC FIRST Bank) [OCR]"
+        ),
+        brought_forward=bf,
+    )
+    return ParsedStatement(metadata=metadata, transactions=rows, reconciliation=rep)
+
+
 def parse_idfc_pdf(
     pdf_path: str | Path,
     password: str = "",
@@ -991,6 +1600,10 @@ def parse_idfc_pdf(
     with pdfplumber.open(str(path), password=password or None) as pdf:
         if not pdf.pages:
             raise ValueError("Empty IDFC PDF")
+        p0_words = pdf.pages[0].extract_words(keep_blank_chars=False) or []
+        if len(p0_words) < 15:
+            pdf.pages[0].flush_cache()
+            return _parse_idfc_via_ocr(path, password, is_readonly, default_home_branch, ocr_cache_dir)
         metadata, summary = _extract_idfc_metadata(
             pdf.pages[0],
             path,

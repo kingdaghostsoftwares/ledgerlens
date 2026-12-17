@@ -5,12 +5,14 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from PIL import Image
 from pypdf import PdfReader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from anonymize_statement import anonymize_file, scale_amount_str
+from anonymize_statement import Scrubber, _normalize_ocr_text_for_scrub, anonymize_file, scale_amount_str
 from parsers.router import parse_any_statement
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -104,6 +106,43 @@ class TestStatementAnonymizer(unittest.TestCase):
             self.assertTrue(parsed.reconciliation.is_verified)
             self.assertEqual(parsed.reconciliation.computed_deposits, Decimal("525000.00") * 4)
             self.assertEqual(parsed.reconciliation.closing_balance, Decimal("525000.00") * 4)
+
+    def test_scanned_image_pdf_ocr_redaction_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            in_pdf = Path(td) / "scanned.pdf"
+            out_pdf = Path(td) / "scanned_anon.pdf"
+            Image.new("RGB", (600, 800), "white").save(in_pdf, "PDF", resolution=72.0)
+
+            fake_ocr = (
+                [
+                    {
+                        "boxes": [
+                            {"x": 40.0, "y": 100.0, "x2": 180.0, "y2": 114.0, "text": "RAVI SHARMA"},
+                            {"x": 420.0, "y": 100.0, "x2": 520.0, "y2": 114.0, "text": "1,000.00"},
+                        ]
+                    }
+                ],
+                None,
+            )
+            with patch("anonymize_statement.ocr_pdf_pages", return_value=fake_ocr):
+                dest, audit = anonymize_file(in_pdf, out_path=out_pdf, scale_factor=3)
+
+            self.assertTrue(dest.exists())
+            self.assertEqual(audit["mode"], "True Redaction OCR (Visual Preserving)")
+            self.assertEqual(audit["pages_exported"], 1)
+            txt = "\n".join((p.extract_text() or "") for p in PdfReader(str(dest)).pages)
+            self.assertIn("3,000.00", txt)
+            self.assertNotIn("RAVI", txt)
+            self.assertNotIn("SHARMA", txt)
+
+    def test_ocr_text_normalization_preserves_amounts_and_merged_dates(self):
+        scrubber = Scrubber(scale_factor=3, day_offset=-13)
+        self.assertEqual(scrubber.scrub_line(_normalize_ocr_text_for_scrub("l0,000.00")), "30,000.00")
+        self.assertEqual(scrubber.scrub_line(_normalize_ocr_text_for_scrub("629.730.71Cr")), "1,889,192.13Cr")
+        self.assertEqual(
+            scrubber.scrub_line(_normalize_ocr_text_for_scrub("21/03/2514:2121/04/25")),
+            "08/03/25 14:21 08/04/25",
+        )
 
 
 if __name__ == "__main__":

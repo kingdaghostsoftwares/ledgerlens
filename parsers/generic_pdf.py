@@ -21,6 +21,10 @@ from .models import (
 from .ocr_engine import ocr_pdf_pages
 
 DATE_TOKEN_RE = re.compile(r"^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{2}\s+[A-Za-z]{3}\s+\d{2,4})$")
+_DATE_PREFIX_RE = re.compile(
+    r"^(\d{2}[/-]\d{2}[/-]\d{2})(?=\d{2}:)"
+    r"|^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{2}\s+[A-Za-z]{3}\s+\d{2,4})(?=[\s/]|$)"
+)
 NUM_TOKEN_RE = re.compile(r"^-?[\d,]+\.\d{2}(?:\s*(?:Cr|Dr))?$", re.IGNORECASE)
 
 
@@ -31,6 +35,19 @@ def _parse_date(s: str):
             return datetime.strptime(s, fmt).date()
         except ValueError:
             continue
+    return None
+
+
+def _parse_leading_date(s: str):
+    t = (s or "").strip()
+    dt = _parse_date(t)
+    if dt is not None:
+        return dt
+    m = _DATE_PREFIX_RE.match(t)
+    if m:
+        cand = next((g for g in m.groups() if g), "")
+        if cand:
+            return _parse_date(cand)
     return None
 
 
@@ -57,9 +74,13 @@ def _parse_bal(s: str) -> tuple[Decimal | None, str]:
     return val, bal_type
 
 
-def _detect_bank_and_type(text_upper: str, filename: str) -> tuple[str, str]:
-    bank = "Imported PDF Bank"
-    for kw, name in [
+def _detect_bank_and_type(
+    text_upper: str,
+    filename: str,
+    header_footer_upper: str = "",
+) -> tuple[str, str]:
+    bank_rules = [
+        ("IDFC FIRST", "IDFC FIRST Bank"),
         ("ICICI", "ICICI Bank"),
         ("AXIS BANK", "Axis Bank"),
         ("KOTAK", "Kotak Mahindra Bank"),
@@ -71,13 +92,21 @@ def _detect_bank_and_type(text_upper: str, filename: str) -> tuple[str, str]:
         ("BANDHAN", "Bandhan Bank"),
         ("BANK OF BARODA", "Bank of Baroda"),
         ("UNION BANK", "Union Bank"),
-        ("HDFC", "HDFC Bank"),
+        ("HDFC BANK", "HDFC Bank"),
         ("IDFC", "IDFC FIRST Bank"),
+        ("HDFC", "HDFC Bank"),
         ("STATE BANK OF INDIA", "State Bank of India"),
         ("SOUTH INDIAN", "South Indian Bank"),
-    ]:
-        if kw in text_upper:
-            bank = name
+    ]
+    bank = "Imported PDF Bank"
+    for target in (header_footer_upper, text_upper):
+        if not target:
+            continue
+        for kw, name in bank_rules:
+            if kw in target:
+                bank = name
+                break
+        if bank != "Imported PDF Bank":
             break
 
     acct_type = "UNKNOWN"
@@ -117,11 +146,13 @@ def parse_generic_pdf(
     # Gather words from pdfplumber; if none exist, fall back to offline OCR
     pages_words: list[list[dict]] = []
     full_texts: list[str] = []
+    page_heights: list[float] = []
     with pdfplumber.open(str(path), password=password or None) as pdf:
         page_count = len(pdf.pages)
         for p in pdf.pages:
             t = p.extract_text() or ""
             full_texts.append(t)
+            page_heights.append(float(p.height or 842.0))
             words = p.extract_words(keep_blank_chars=False) or []
             pages_words.append(
                 [
@@ -136,16 +167,28 @@ def parse_generic_pdf(
         ocr_pages, _ = ocr_pdf_pages(path, password=password, cache_dir=ocr_cache_dir, scale=3.0)
         used_ocr = True
         pages_words = [pg["boxes"] for pg in ocr_pages]
+        page_heights = [float(pg.get("height") or 842.0) for pg in ocr_pages]
         full_texts = [" ".join(b["text"] for b in pg["boxes"]) for pg in ocr_pages]
 
     combined_upper = "\n".join(full_texts[:2]).upper()
-    bank_name, acct_type = _detect_bank_and_type(combined_upper, path.name)
+    hf_parts: list[str] = []
+    for p_words, ph in zip(pages_words[:2], page_heights[:2]):
+        hf_parts.append(
+            " ".join(w["text"] for w in p_words if w["y"] <= ph * 0.35 or w["y"] >= ph * 0.85)
+        )
+    header_footer_upper = "\n".join(hf_parts).upper()
+
+    bank_name, acct_type = _detect_bank_and_type(combined_upper, path.name, header_footer_upper=header_footer_upper)
     acct_no = ""
     m_ac = re.search(r"A/?C\s*(?:NO|NUMBER)?\s*[:\-]?\s*([0-9]{6,20})", combined_upper)
     if m_ac:
         acct_no = m_ac.group(1)
     ifsc = ""
-    m_ifsc = re.search(r"([A-Z]{4}0[A-Z0-9]{6})", combined_upper)
+    m_ifsc = re.search(r"IFSC\s*(?:CODE)?\s*[:\-]?\s*([A-Z]{4}0[A-Z0-9]{6})", header_footer_upper or combined_upper)
+    if not m_ifsc and header_footer_upper:
+        m_ifsc = re.search(r"([A-Z]{4}0[A-Z0-9]{6})", header_footer_upper)
+    if not m_ifsc:
+        m_ifsc = re.search(r"([A-Z]{4}0[A-Z0-9]{6})", combined_upper)
     if m_ifsc:
         ifsc = m_ifsc.group(1)
 
@@ -187,14 +230,14 @@ def parse_generic_pdf(
                         col_bal_x = cx
                 break
 
-        # Anchor transactions on date tokens at x < 130 below header_y
+        # Anchor transactions on date tokens at x < 140 below header_y
         date_lines = []
         for li, line in enumerate(lines):
             if line[0]["y"] <= header_y:
                 continue
             first = line[0]["text"].strip()
-            if line[0]["x"] < 140 and DATE_TOKEN_RE.match(first):
-                dt = _parse_date(first)
+            if line[0]["x"] < 140:
+                dt = _parse_leading_date(first)
                 if dt is not None:
                     date_lines.append((li, dt))
 

@@ -108,7 +108,7 @@ def parse_any_statement(
             ),
             used_pw,
         )
-    if is_idfc_pdf(path, password=used_pw):
+    if is_idfc_pdf(path, password=used_pw, ocr_cache_dir=ocr_cache_dir):
         return (
             parse_idfc_pdf(
                 path,
