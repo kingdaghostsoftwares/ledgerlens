@@ -110,6 +110,27 @@ function fmtINR(val) {
   return (num < 0 ? "-₹" : "₹") + formatted;
 }
 
+function fmtBalText(val, balType) {
+  if (val === null || val === undefined || val === "") return "—";
+  const num = Number(val);
+  if (Number.isNaN(num)) return "—";
+  if (Math.abs(num) < 0.005) return "₹0.00";
+  const bt = (balType ? String(balType) : (num < 0 ? "Dr" : "Cr")).toUpperCase();
+  const absTxt = Math.abs(num).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `₹${absTxt} ${bt === "DR" ? "DR" : "CR"}`;
+}
+
+function fmtBalHtml(val, balType) {
+  if (val === null || val === undefined || val === "") return "—";
+  const num = Number(val);
+  if (Number.isNaN(num)) return "—";
+  if (Math.abs(num) < 0.005) return "₹0.00";
+  const bt = (balType ? String(balType) : (num < 0 ? "Dr" : "Cr")).toUpperCase();
+  const isDr = bt === "DR";
+  const absTxt = Math.abs(num).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `₹${absTxt}<span class="bal-type ${isDr ? "bal-dr" : "bal-cr"}">${isDr ? "DR" : "CR"}</span>`;
+}
+
 function esc(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -288,6 +309,7 @@ function renderAll() {
   document.getElementById("kpiUnbalanced").textContent = `${k.third_party_unbalanced_count} with net difference`;
 
   updateTxnFilterPills(d.mismatch_total, d.edited_total, d.suppressed_duplicate_total);
+  renderAccountSplitStrip(k);
   renderAuditStrip();
   renderActiveTab();
 
@@ -296,6 +318,55 @@ function renderAll() {
     if (updated) openPartyDrawer(updated.party_name, state.drawerPage);
     else closePartyDrawer();
   }
+}
+
+function renderAccountSplitStrip(k) {
+  const strip = document.getElementById("accountSplitStrip");
+  if (!strip) return;
+  if (!k || !k.has_credit_accounts) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+  const ba = k.bank_accounts || {};
+  const ca = k.credit_accounts || {};
+  const accts = k.account_summaries || [];
+  const bankAccts = accts.filter((a) => !a.is_credit_facility);
+  const creditAccts = accts.filter((a) => a.is_credit_facility);
+
+  const renderChips = (list) => list.map((a) => `
+    <span class="tag" title="In: ${fmtINR(a.deposits)} | Out: ${fmtINR(a.withdrawals)}">${esc(a.account_label)}: ${fmtBalText(a.closing_balance, a.closing_balance_type)}</span>
+  `).join(" ");
+
+  strip.classList.remove("hidden");
+  strip.innerHTML = `
+    <div class="split-card">
+      <div class="split-card-head">
+        <span class="split-card-title">Bank Accounts (Savings / Current) — ${ba.account_count || 0} acct(s), ${ba.txn_count || 0} txns</span>
+        <span class="hint">Party Tally still includes all accounts</span>
+      </div>
+      <div class="split-card-metrics">
+        <span>In: <strong class="text-green">${fmtINR(ba.deposits || 0)}</strong></span>
+        <span>Out: <strong class="text-red">${fmtINR(ba.withdrawals || 0)}</strong></span>
+        <span>Net: <strong>${fmtINR(ba.net || 0)}</strong></span>
+        ${ba.closing_balance !== null && ba.closing_balance !== undefined ? `<span>Closing: <strong>${fmtBalHtml(ba.closing_balance, ba.closing_balance_type)}</strong></span>` : ""}
+      </div>
+      ${bankAccts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">${renderChips(bankAccts)}</div>` : ""}
+    </div>
+    <div class="split-card split-credit">
+      <div class="split-card-head">
+        <span class="split-card-title">Credit Facilities (CC / OD / Loan) — ${ca.account_count || 0} acct(s), ${ca.txn_count || 0} txns</span>
+        <span class="hint">DR = Utilized / Owed to Bank · CR = Surplus</span>
+      </div>
+      <div class="split-card-metrics">
+        <span>Credits / Repaid: <strong class="text-green">${fmtINR(ca.deposits || 0)}</strong></span>
+        <span>Debits / Drawn: <strong class="text-red">${fmtINR(ca.withdrawals || 0)}</strong></span>
+        <span>Net Flow: <strong>${fmtINR(ca.net || 0)}</strong></span>
+        ${ca.closing_balance !== null && ca.closing_balance !== undefined ? `<span>Outstanding: <strong>${fmtBalHtml(ca.closing_balance, ca.closing_balance_type)}</strong></span>` : ""}
+      </div>
+      ${creditAccts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">${renderChips(creditAccts)}</div>` : ""}
+    </div>
+  `;
 }
 
 function renderAuditStrip() {
@@ -611,7 +682,7 @@ function renderMonthlySummary() {
       <td class="num"><strong>${fmtINR(m.net_flow)}</strong></td>
       <td class="num">${fmtINR(m.cash_home_deposits)}</td>
       <td class="num">${fmtINR(m.cash_other_deposits)}</td>
-      <td class="num">${fmtINR(m.month_end_balance)}</td>
+      <td class="num">${fmtBalHtml(m.month_end_balance, m.month_end_balance_type)}</td>
     </tr>
   `).join("");
 }
@@ -788,8 +859,8 @@ async function renderAllTxns() {
         <td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td>
         <td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td>
         <td class="num">
-          <div>${fmtINR(t.balance)}</div>
-          ${t.has_balance_mismatch && t.expected_balance !== null ? `<span class="mismatch-inline">⚠ Exp ${fmtINR(t.expected_balance)}</span>` : ""}
+          <div>${fmtBalHtml(t.balance, t.balance_type)}</div>
+          ${t.has_balance_mismatch && t.expected_balance !== null ? `<span class="mismatch-inline">⚠ Exp ${fmtBalText(t.expected_balance)}</span>` : ""}
         </td>
         <td><button class="btn btn-secondary btn-xs" onclick="openEditTxn('${esc(t.txn_id)}')">Edit</button></td>
       </tr>
@@ -903,23 +974,52 @@ function renderRulesAndFiles() {
 
   document.getElementById("loadedFilesList").innerHTML = d.statements.map((s) => {
     const ovMsg = buildStatementOverlapMessage(s, dedupEnabled);
+    const acctOv = s.account_type_override || "";
+    const balMode = s.balance_mode || "auto";
+    const swapChecked = s.swap_dr_cr ? "checked" : "";
     return `
-    <div class="file-row ${s.is_excluded ? "file-excluded" : ""}">
-      <div style="min-width:0;flex:1">
-        <strong>${esc(s.source_file)}</strong> — ${esc(s.account_label || s.bank_name)} (${s.txn_count} txns)
-        <div class="hint">${esc(s.parser_used)}${s.is_ocr ? " • OCR" : ""} • ${esc(s.period_from)} to ${esc(s.period_to)}</div>
-        ${ovMsg ? `<div class="overlap-note">${esc(ovMsg)}</div>` : ""}
+    <div class="file-row ${s.is_excluded ? "file-excluded" : ""}" style="flex-direction:column;align-items:stretch">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
+        <div style="min-width:0;flex:1">
+          <strong>${esc(s.source_file)}</strong> — ${esc(s.account_label || s.bank_name)} (${s.txn_count} txns)
+          <div class="hint">${esc(s.parser_used)}${s.is_ocr ? " • OCR" : ""} • ${esc(s.period_from)} to ${esc(s.period_to)} • Closing: ${fmtBalText(s.closing_balance)}</div>
+          ${ovMsg ? `<div class="overlap-note">${esc(ovMsg)}</div>` : ""}
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <label class="file-toggle" title="Include or exclude this statement from tallies &amp; exports">
+            <input type="checkbox" ${s.is_excluded ? "" : "checked"} onchange="toggleStatementExcluded('${esc(s.source_file)}', !this.checked)" />
+            <span>${s.is_excluded ? "Excluded" : "Included"}</span>
+          </label>
+          ${ovMsg ? `<span class="tag badge-overlap" title="${esc(ovMsg)}">Overlap</span>` : ""}
+          <span class="tag ${s.is_excluded ? "status-excluded" : (s.is_verified ? "status-tallied" : "status-paid")}">
+            ${s.is_excluded ? "Excluded" : (s.is_verified ? "Verified" : "Mismatch")}
+          </span>
+          ${s.is_readonly ? '<span class="tag">Source Folder</span>' : `<button class="btn btn-danger btn-sm" onclick="confirmDeleteUploadedFile('${esc(s.source_file)}')">Remove</button>`}
+        </div>
       </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <label class="file-toggle" title="Include or exclude this statement from tallies &amp; exports">
-          <input type="checkbox" ${s.is_excluded ? "" : "checked"} onchange="toggleStatementExcluded('${esc(s.source_file)}', !this.checked)" />
-          <span>${s.is_excluded ? "Excluded" : "Included"}</span>
+      <div class="stmt-mode-bar" data-file="${esc(s.source_file)}">
+        <label>Type:
+          <select class="control control-sm stmt-acct-type">
+            <option value="" ${acctOv === "" ? "selected" : ""}>Auto (${esc(s.detected_account_type || s.account_type || "UNKNOWN")})</option>
+            <option value="SAVINGS" ${acctOv === "SAVINGS" ? "selected" : ""}>Savings</option>
+            <option value="CURRENT" ${acctOv === "CURRENT" ? "selected" : ""}>Current</option>
+            <option value="CC" ${acctOv === "CC" ? "selected" : ""}>Cash Credit (CC)</option>
+            <option value="OD" ${acctOv === "OD" ? "selected" : ""}>Overdraft (OD)</option>
+            <option value="LOAN" ${acctOv === "LOAN" ? "selected" : ""}>Loan</option>
+          </select>
         </label>
-        ${ovMsg ? `<span class="tag badge-overlap" title="${esc(ovMsg)}">Overlap</span>` : ""}
-        <span class="tag ${s.is_excluded ? "status-excluded" : (s.is_verified ? "status-tallied" : "status-paid")}">
-          ${s.is_excluded ? "Excluded" : (s.is_verified ? "Verified" : "Mismatch")}
-        </span>
-        ${s.is_readonly ? '<span class="tag">Source Folder</span>' : `<button class="btn btn-danger btn-sm" onclick="confirmDeleteUploadedFile('${esc(s.source_file)}')">Remove</button>`}
+        <label>Balance Sign:
+          <select class="control control-sm stmt-bal-mode" title="Use CC/Loan Outstanding (+) if the PDF prints positive balances without DR that shrink on Credits">
+            <option value="auto" ${balMode === "auto" ? "selected" : ""}>Auto</option>
+            <option value="standard" ${balMode === "standard" ? "selected" : ""}>Standard (Cr/Dr)</option>
+            <option value="liability_positive" ${balMode === "liability_positive" ? "selected" : ""}>CC/Loan Outstanding (+)</option>
+          </select>
+        </label>
+        <label class="file-toggle" title="Swap Debit and Credit columns for this statement if imported inverted">
+          <input type="checkbox" class="stmt-swap-drcr" ${swapChecked} />
+          <span>Swap Debit ↔ Credit</span>
+        </label>
+        <button type="button" class="btn btn-secondary btn-xs" onclick="saveStatementMode(this)">Apply</button>
       </div>
     </div>
   `;
@@ -1039,6 +1139,40 @@ window.toggleStatementExcluded = async function (fileName, excluded) {
   });
   showToast(excluded ? `Excluded ${fileName}` : `Included ${fileName}`);
   fetchState();
+};
+
+window.saveStatementMode = async function (btn) {
+  const bar = btn && btn.closest(".stmt-mode-bar");
+  if (!bar) return;
+  const sourceFile = bar.dataset.file || "";
+  const accountType = (bar.querySelector(".stmt-acct-type")?.value || "").trim();
+  const balanceMode = (bar.querySelector(".stmt-bal-mode")?.value || "auto").trim();
+  const swapDrCr = Boolean(bar.querySelector(".stmt-swap-drcr")?.checked);
+  if (!sourceFile) return;
+
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/statement/mode?" + buildFilterQuery() + "&include_state=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source_file: sourceFile,
+        account_type: accountType,
+        balance_mode: balanceMode,
+        swap_dr_cr: swapDrCr,
+      }),
+    });
+    const out = await res.json();
+    if (!res.ok) {
+      showToast(out.error || "Failed to update statement mode");
+      return;
+    }
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+    showToast(`Updated account/sign mode for ${sourceFile}`);
+  } finally {
+    btn.disabled = false;
+  }
 };
 
 window.confirmDeleteUploadedFile = async function (fn) {
@@ -1193,9 +1327,9 @@ function updateEditBalancePreview() {
 
   previewEl.classList.toggle("is-mismatch", !!t.has_balance_mismatch);
   previewEl.innerHTML = `
-    <div><strong>Previous Row Balance:</strong> ${fmtINR(prevBal)}</div>
-    <div><strong>Auto-Calculated Balance:</strong> ${fmtINR(prevBal)} ${opSym} ${fmtINR(amtNum)} = <strong class="text-navy">${fmtINR(newBal)}</strong> <span class="hint">(${newBal < 0 ? "Dr" : "Cr"})</span></div>
-    <div class="hint">Original Parsed Balance: ${fmtINR(origBal)}</div>
+    <div><strong>Previous Row Balance:</strong> ${fmtBalText(prevBal)}</div>
+    <div><strong>Auto-Calculated Balance:</strong> ${fmtBalText(prevBal)} ${opSym} ${fmtINR(amtNum)} = <strong class="text-navy">${fmtBalText(newBal)}</strong></div>
+    <div class="hint">Original Parsed Balance: ${fmtBalText(origBal, t.balance_type)}</div>
     ${mismatchHtml}
   `;
 }
@@ -1289,19 +1423,19 @@ function updateAddTxnBalancePreview() {
   const prevBal = prevRow && prevRow.balance !== null && prevRow.balance !== undefined ? Number(prevRow.balance) : 0;
   if (!autoBal) {
     const manBal = Number(document.getElementById("addTxnBalance").value);
-    const balTxt = Number.isNaN(manBal) ? "—" : fmtINR(manBal);
-    previewEl.innerHTML = `<div><strong>Previous Row Balance:</strong> ${prevRow ? fmtINR(prevBal) : "₹0.00 (Beginning)"}</div><div><strong>Printed Balance:</strong> <strong class="text-navy">${balTxt}</strong></div>`;
+    const balTxt = Number.isNaN(manBal) ? "—" : fmtBalText(manBal);
+    previewEl.innerHTML = `<div><strong>Previous Row Balance:</strong> ${prevRow ? fmtBalText(prevBal) : "₹0.00 (Beginning)"}</div><div><strong>Printed Balance:</strong> <strong class="text-navy">${balTxt}</strong></div>`;
     return;
   }
   if (Number.isNaN(amtNum) || document.getElementById("addTxnAmount").value.trim() === "") {
-    previewEl.innerHTML = `<div><strong>Previous Row Balance:</strong> ${prevRow ? `${fmtINR(prevBal)} (${esc(prevRow.date_display)})` : "₹0.00 (Start of Statement)"}</div><div class="hint">Enter an amount to preview the auto-calculated running balance.</div>`;
+    previewEl.innerHTML = `<div><strong>Previous Row Balance:</strong> ${prevRow ? `${fmtBalText(prevBal)} (${esc(prevRow.date_display)})` : "₹0.00 (Start of Statement)"}</div><div class="hint">Enter an amount to preview the auto-calculated running balance.</div>`;
     return;
   }
   const newBal = typeVal === "DEPOSIT" ? (prevBal + amtNum) : (prevBal - amtNum);
   const opSym = typeVal === "DEPOSIT" ? "+" : "−";
   previewEl.innerHTML = `
-    <div><strong>Previous Row Balance:</strong> ${prevRow ? `${fmtINR(prevBal)} (${esc(prevRow.date_display)} · Row #${prevRow.stmt_seq})` : "₹0.00 (Start of Statement)"}</div>
-    <div><strong>Auto-Calculated Balance:</strong> ${fmtINR(prevBal)} ${opSym} ${fmtINR(amtNum)} = <strong class="text-navy">${fmtINR(newBal)}</strong> <span class="hint">(${newBal < 0 ? "Dr" : "Cr"})</span></div>
+    <div><strong>Previous Row Balance:</strong> ${prevRow ? `${fmtBalText(prevBal)} (${esc(prevRow.date_display)} · Row #${prevRow.stmt_seq})` : "₹0.00 (Start of Statement)"}</div>
+    <div><strong>Auto-Calculated Balance:</strong> ${fmtBalText(prevBal)} ${opSym} ${fmtINR(amtNum)} = <strong class="text-navy">${fmtBalText(newBal)}</strong></div>
   `;
 }
 
@@ -2196,10 +2330,10 @@ document.addEventListener("DOMContentLoaded", () => {
           </summary>
           <div class="verify-card-body">
             ${ovMsg ? `<div class="overlap-note" style="margin:0 0 8px">${esc(ovMsg)}</div>` : ""}
-            <p class="hint" style="margin-top:0">${esc(s.verification_mode)} • Withdrawals: ${fmtINR(s.computed_withdrawals)} (Printed: ${fmtINR(s.expected_withdrawals)}) • Deposits: ${fmtINR(s.computed_deposits)} (Printed: ${fmtINR(s.expected_deposits)}) • Closing: ${fmtINR(s.closing_balance)}</p>
+            <p class="hint" style="margin-top:0">${esc(s.verification_mode)} • Withdrawals: ${fmtINR(s.computed_withdrawals)} (Printed: ${fmtINR(s.expected_withdrawals)}) • Deposits: ${fmtINR(s.computed_deposits)} (Printed: ${fmtINR(s.expected_deposits)}) • Closing: ${fmtBalText(s.closing_balance)}</p>
             ${errCount ? `<div class="suggestions-banner" style="background:var(--red-bg);border-color:var(--red-border);color:var(--red);margin:8px 0"><strong>Balance Mismatch Details (${errCount}):</strong><ul style="margin:4px 0 0;padding-left:18px">${s.balance_errors.slice(0, 10).map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
             ${sortedPages.length ? `<table class="data-table"><colgroup><col style="width:12%"/><col style="width:15%"/><col style="width:15%"/><col style="width:15%"/><col style="width:15%"/><col style="width:18%"/><col style="width:10%"/></colgroup><thead><tr><th>Page</th><th class="num">Computed W</th><th class="num">Printed W</th><th class="num">Computed D</th><th class="num">Printed D</th><th class="num">Closing Bal</th><th>Status</th></tr></thead><tbody>` +
-              sortedPages.map((pc) => `<tr class="${pc.ok ? "" : "row-mismatch"}"><td>Page ${pc.page_no}</td><td class="num">${fmtINR(pc.computed_w)}</td><td class="num">${fmtINR(pc.expected_w)}</td><td class="num">${fmtINR(pc.computed_d)}</td><td class="num">${fmtINR(pc.expected_d)}</td><td class="num">${fmtINR(pc.closing_balance)}</td><td><span class="tag ${pc.ok ? "status-tallied" : "badge-mismatch"}">${pc.ok ? "OK" : "FAIL"}</span></td></tr>`).join("") +
+              sortedPages.map((pc) => `<tr class="${pc.ok ? "" : "row-mismatch"}"><td>Page ${pc.page_no}</td><td class="num">${fmtINR(pc.computed_w)}</td><td class="num">${fmtINR(pc.expected_w)}</td><td class="num">${fmtINR(pc.computed_d)}</td><td class="num">${fmtINR(pc.expected_d)}</td><td class="num">${fmtBalHtml(pc.closing_balance)}</td><td><span class="tag ${pc.ok ? "status-tallied" : "badge-mismatch"}">${pc.ok ? "OK" : "FAIL"}</span></td></tr>`).join("") +
               `</tbody></table>` : ""}
           </div>
         </details>

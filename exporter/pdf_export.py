@@ -84,6 +84,17 @@ def _fmt_inr(val: float | None) -> str:
     return f"{prefix}{whole_fmt}.{dec}"
 
 
+def _fmt_bal_inr(val: float | None, bal_type: str | None = None) -> str:
+    if val is None:
+        return "—"
+    num = float(val)
+    if abs(num) < 0.005:
+        return _fmt_inr(0.0)
+    bt = (bal_type or ("Dr" if num < 0 else "Cr")).strip().upper()
+    tag = "DR" if bt == "DR" else "CR"
+    return f"{_fmt_inr(abs(num))} {tag}"
+
+
 def _styles():
     _init_fonts()
     base = getSampleStyleSheet()
@@ -198,7 +209,7 @@ def export_full_pdf(
             r.txn_count,
             _fmt_inr(float(r.computed_withdrawals)),
             _fmt_inr(float(r.computed_deposits)),
-            _fmt_inr(float(r.closing_balance)) if r.closing_balance is not None else "—",
+            _fmt_bal_inr(float(r.closing_balance)) if r.closing_balance is not None else "—",
             "VERIFIED" if r.is_verified else "CHECK",
         ])
     story.append(
@@ -211,6 +222,41 @@ def export_full_pdf(
         )
     )
     story.append(Spacer(1, 6))
+
+    if kpis.get("has_credit_accounts"):
+        ba = kpis["bank_accounts"]
+        ca = kpis["credit_accounts"]
+        split_rows = [
+            [
+                "Bank Accounts (Savings / Current)",
+                ba["account_count"],
+                ba["txn_count"],
+                _fmt_inr(ba["deposits"]),
+                _fmt_inr(ba["withdrawals"]),
+                _fmt_inr(ba["net"]),
+                _fmt_bal_inr(ba["closing_balance"], ba["closing_balance_type"]),
+            ],
+            [
+                "Credit Facilities (CC / OD / Loan)",
+                ca["account_count"],
+                ca["txn_count"],
+                _fmt_inr(ca["deposits"]),
+                _fmt_inr(ca["withdrawals"]),
+                _fmt_inr(ca["net"]),
+                _fmt_bal_inr(ca["closing_balance"], ca["closing_balance_type"]),
+            ],
+        ]
+        story.append(Paragraph("1b. Account-Type Separation (Bank Accounts vs. Credit Facilities)", st["sec"]))
+        story.append(
+            _make_table(
+                ["Facility Group", "Accounts", "Txns", "Credits / In", "Debits / Out", "Net Flow", "Closing Bal"],
+                split_rows,
+                [avail_w * w for w in (0.26, 0.08, 0.07, 0.15, 0.15, 0.14, 0.15)],
+                {1, 2, 3, 4, 5, 6},
+                st=st,
+            )
+        )
+        story.append(Spacer(1, 6))
 
     # 2. Category Breakdown
     story.append(Paragraph(f"2. Executive Category Breakdown ({filter_desc})", st["sec"]))
@@ -314,7 +360,7 @@ def export_full_pdf(
                 _fmt_inr(m["net_flow"]),
                 _fmt_inr(m["cash_home_deposits"]),
                 _fmt_inr(m["cash_other_deposits"]),
-                _fmt_inr(m["month_end_balance"]),
+                _fmt_bal_inr(m["month_end_balance"], m.get("month_end_balance_type")),
             ]
             for m in monthly_rows
         ]

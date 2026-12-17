@@ -631,12 +631,71 @@ def build_self_and_other(txns: list[CleanedTransaction], include_transactions: b
     return {"summary": summary, "buckets": buckets}
 
 
+CREDIT_ACCOUNT_TYPES = {"CC", "OD", "LOAN"}
+
+
 def build_kpis(txns: list[CleanedTransaction], party_tallies: list[dict], cash_summary: dict) -> dict:
-    """Build top-level KPIs and entity-group / channel reconciliation totals."""
+    """Build top-level KPIs, Bank vs CC/OD/Loan split, and entity-group / channel reconciliation totals."""
     tot_d = sum((t.deposit for t in txns), Decimal("0.00"))
     tot_w = sum((t.withdrawal for t in txns), Decimal("0.00"))
     third_parties = [p for p in party_tallies if p["entity_group"] == "THIRD_PARTY"]
     unbalanced = [p for p in third_parties if p["status"] != "Tallied"]
+
+    acct_buckets: dict[str, list[CleanedTransaction]] = defaultdict(list)
+    for t in txns:
+        akey = t.account_no or t.account_label or t.source_file
+        acct_buckets[akey].append(t)
+
+    account_summaries: list[dict] = []
+    for akey, rows in acct_buckets.items():
+        rows_sorted = sorted(rows, key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
+        ad = sum((r.deposit for r in rows_sorted), Decimal("0.00"))
+        aw = sum((r.withdrawal for r in rows_sorted), Decimal("0.00"))
+        atype = next((r.account_type for r in rows_sorted if r.account_type and r.account_type != "UNKNOWN"), "UNKNOWN")
+        alabel = next((r.account_label for r in rows_sorted if r.account_label), "") or akey
+        is_credit = atype.upper() in CREDIT_ACCOUNT_TYPES
+        last_with_bal = next((r for r in reversed(rows_sorted) if r.balance is not None), None)
+        cbal = last_with_bal.balance if last_with_bal is not None else None
+        cbtype = (
+            ("Dr" if cbal < Decimal("0.00") else "Cr")
+            if cbal is not None
+            else (last_with_bal.balance_type if last_with_bal is not None else "Cr")
+        )
+        account_summaries.append(
+            {
+                "account_no": next((r.account_no for r in rows_sorted if r.account_no), ""),
+                "account_label": alabel,
+                "account_type": atype,
+                "is_credit_facility": is_credit,
+                "count": len(rows_sorted),
+                "deposits": _d2f(ad),
+                "withdrawals": _d2f(aw),
+                "net": _d2f(ad - aw),
+                "closing_balance": _d2f(cbal),
+                "closing_balance_type": cbtype,
+            }
+        )
+    account_summaries.sort(key=lambda a: (1 if a["is_credit_facility"] else 0, a["account_label"]))
+
+    def _summarize_group(is_credit: bool) -> dict:
+        grp_accts = [a for a in account_summaries if a["is_credit_facility"] is is_credit]
+        grp_txns = [t for t in txns if (t.account_type.upper() in CREDIT_ACCOUNT_TYPES) is is_credit]
+        gd = sum((r.deposit for r in grp_txns), Decimal("0.00"))
+        gw = sum((r.withdrawal for r in grp_txns), Decimal("0.00"))
+        bals = [Decimal(str(a["closing_balance"])) for a in grp_accts if a["closing_balance"] is not None]
+        gbal = sum(bals, Decimal("0.00")) if bals else None
+        return {
+            "account_count": len(grp_accts),
+            "txn_count": len(grp_txns),
+            "deposits": _d2f(gd),
+            "withdrawals": _d2f(gw),
+            "net": _d2f(gd - gw),
+            "closing_balance": _d2f(gbal),
+            "closing_balance_type": ("Dr" if gbal < Decimal("0.00") else "Cr") if gbal is not None else "Cr",
+        }
+
+    bank_accounts = _summarize_group(False)
+    credit_accounts = _summarize_group(True)
 
     entity_breakdown = []
     for code, label in ENTITY_GROUP_LABELS.items():
@@ -680,6 +739,11 @@ def build_kpis(txns: list[CleanedTransaction], party_tallies: list[dict], cash_s
         "total_deposits": _d2f(tot_d),
         "total_withdrawals": _d2f(tot_w),
         "net_flow": _d2f(tot_d - tot_w),
+        "has_bank_accounts": bank_accounts["txn_count"] > 0,
+        "has_credit_accounts": credit_accounts["txn_count"] > 0,
+        "bank_accounts": bank_accounts,
+        "credit_accounts": credit_accounts,
+        "account_summaries": account_summaries,
         "cash_home_total": cash_summary["home_total"],
         "cash_other_total": cash_summary["other_total"],
         "cash_grand_total": cash_summary["grand_total"],

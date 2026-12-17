@@ -24,6 +24,7 @@ from cleaner.classifier import CleanedTransaction
 from parsers.models import ParsedStatement
 
 INR_FMT = '[>=10000000]₹ ##\\,##\\,##\\,##0.00;[>=100000]₹ ##\\,##\\,##0.00;₹ #,##0.00'
+INR_BAL_FMT = '₹ #,##0.00" Cr";[Red]₹ #,##0.00" Dr";₹ 0.00'
 HEADER_FILL = PatternFill("solid", fgColor="1B365D")
 SUBHEADER_FILL = PatternFill("solid", fgColor="2B4C7E")
 ZEBRA_FILL = PatternFill("solid", fgColor="F5F8FC")
@@ -194,7 +195,38 @@ def export_full_workbook(
             zebra=(r % 2 == 1),
         )
         _style_status_cell(ws1.cell(row=r, column=10), status)
+        if rep.closing_balance is not None:
+            ws1.cell(row=r, column=9).number_format = INR_BAL_FMT
         r += 1
+
+    if kpis.get("has_credit_accounts"):
+        r += 1
+        ws1.cell(row=r, column=1, value="1b. Account-Type Separation (Bank Accounts vs. CC / OD / Loan Credit Facilities)").font = FONT_SECTION
+        r += 1
+        _style_header_row(ws1, r, ["Facility Group", "Accounts", "Txns", "Credits / In", "Debits / Out", "Net Flow", "Closing Balance"])
+        r += 1
+        for grp_lbl, grp in [
+            ("Bank Accounts (Savings / Current)", kpis["bank_accounts"]),
+            ("Credit Facilities (CC / OD / Loan)", kpis["credit_accounts"]),
+        ]:
+            _style_data_row(
+                ws1,
+                r,
+                [
+                    grp_lbl,
+                    grp["account_count"],
+                    grp["txn_count"],
+                    grp["deposits"],
+                    grp["withdrawals"],
+                    grp["net"],
+                    grp["closing_balance"] if grp["closing_balance"] is not None else "N/A",
+                ],
+                {4, 5, 6, 7},
+                zebra=(r % 2 == 1),
+            )
+            if grp["closing_balance"] is not None:
+                ws1.cell(row=r, column=7).number_format = INR_BAL_FMT
+            r += 1
 
     # Section B: Active Scope KPIs & Entity Group Breakdown
     r += 1
@@ -448,6 +480,8 @@ def export_full_workbook(
             {4, 5, 6, 7, 8, 9, 10},
             zebra=(idx % 2 == 1),
         )
+        if m["month_end_balance"] is not None:
+            ws4.cell(row=r, column=10).number_format = INR_BAL_FMT
         r += 1
     if monthly_rows:
         _style_total_row(
@@ -683,6 +717,8 @@ def export_full_workbook(
             {11, 12, 13},
             zebra=(idx % 2 == 1),
         )
+        if st["balance"] is not None:
+            ws7.cell(row=r, column=13).number_format = INR_BAL_FMT
         r += 1
     if filtered_txns:
         _style_total_row(

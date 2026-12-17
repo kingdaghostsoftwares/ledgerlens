@@ -32,6 +32,7 @@ def make_account_label(bank_name: str, account_type: str, account_no: str, fallb
         "CURRENT": "Current",
         "CC": "CC",
         "OD": "OD",
+        "LOAN": "Loan",
     }.get((account_type or "").upper(), "")
     tail = f"(..{account_no[-4:]})" if account_no and len(account_no) >= 4 else (f"({account_no})" if account_no else "")
     parts = [p for p in (bank_short, type_lbl, tail) if p]

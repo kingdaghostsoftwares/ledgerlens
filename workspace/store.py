@@ -680,6 +680,13 @@ class WorkspaceStore:
                 for r in conn.execute("SELECT source_file, opening_balance FROM statement_opening_overrides").fetchall()
             }
 
+            try:
+                statement_modes = json.loads(settings_map.get("statement_modes") or "{}")
+                if not isinstance(statement_modes, dict):
+                    statement_modes = {}
+            except Exception:
+                statement_modes = {}
+
             return {
                 "home_branch": (settings_map.get("home_branch") or default_home_branch or "SHILLONG").strip().upper(),
                 "aliases": aliases,
@@ -689,6 +696,7 @@ class WorkspaceStore:
                 "excluded_files": excluded_files,
                 "tabular_mappings": tabular_mappings,
                 "statement_opening_overrides": statement_opening_overrides,
+                "statement_modes": statement_modes,
                 "deduplicate_overlaps": settings_map.get("deduplicate_overlaps", "1") != "0",
                 "manual_transactions": manual_transactions,
             }

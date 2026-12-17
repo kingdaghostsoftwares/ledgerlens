@@ -21,6 +21,7 @@ DEFAULT_STATE = {
     "excluded_files": [],
     "tabular_mappings": {},
     "statement_opening_overrides": {},
+    "statement_modes": {},
     "deduplicate_overlaps": True,
 }
 
@@ -40,6 +41,7 @@ def load_workspace_state(state_path: str | Path) -> dict:
             "excluded_files": [],
             "tabular_mappings": {},
             "statement_opening_overrides": {},
+            "statement_modes": {},
             "deduplicate_overlaps": True,
         }
     try:
@@ -52,6 +54,7 @@ def load_workspace_state(state_path: str | Path) -> dict:
         merged["excluded_files"] = list(merged.get("excluded_files") or [])
         merged["tabular_mappings"] = dict(merged.get("tabular_mappings") or {})
         merged["statement_opening_overrides"] = dict(merged.get("statement_opening_overrides") or {})
+        merged["statement_modes"] = dict(merged.get("statement_modes") or {})
         merged["deduplicate_overlaps"] = bool(merged.get("deduplicate_overlaps", True))
         return merged
     except Exception:
@@ -109,6 +112,45 @@ def _resolve_opening_balance(statement: ParsedStatement, state: dict) -> Decimal
     return None
 
 
+def _should_use_liability_sign(
+    statement: ParsedStatement,
+    stmt_cleaned: list[CleanedTransaction],
+    balance_mode: str,
+) -> bool:
+    """Detect whether positive balances represent Loan/CC liability (Credits decrease, Debits increase)."""
+    bm = (balance_mode or "auto").strip().lower()
+    if bm == "liability_positive":
+        return True
+    if bm == "standard":
+        return False
+
+    # Auto mode: only apply for CC / OD / LOAN accounts when all parsed balances are non-negative (no Dr tag)
+    # and the loan-liability formula (prev - dep + wd == bal) fits strictly better than standard (prev + dep - wd == bal).
+    acct_type = (stmt_cleaned[0].account_type if stmt_cleaned else statement.metadata.account_type or "").upper()
+    if acct_type not in ("CC", "OD", "LOAN"):
+        return False
+    non_manual = [t for t in stmt_cleaned if not t.is_manual_row and t.balance is not None]
+    if len(non_manual) < 2:
+        return False
+    if any(t.balance < Decimal("0.00") or t.balance_type == "Dr" for t in non_manual if t.balance is not None):
+        return False
+
+    std_hits = 0
+    liab_hits = 0
+    pairs = 0
+    for i in range(1, len(non_manual)):
+        prev_b = non_manual[i - 1].balance
+        cur = non_manual[i]
+        if prev_b is None or cur.balance is None:
+            continue
+        pairs += 1
+        if (prev_b + cur.deposit - cur.withdrawal).quantize(Decimal("0.01")) == cur.balance:
+            std_hits += 1
+        if (prev_b - cur.deposit + cur.withdrawal).quantize(Decimal("0.01")) == cur.balance:
+            liab_hits += 1
+    return pairs > 0 and liab_hits > std_hits and liab_hits * 5 >= pairs * 4
+
+
 def reconcile_statement_transactions(
     statement: ParsedStatement,
     stmt_cleaned: list[CleanedTransaction],
@@ -120,7 +162,12 @@ def reconcile_statement_transactions(
         stmt_cleaned.sort(key=lambda t: (t.page_no, t.row_idx))
     overrides = state.get("txn_overrides") or {}
     opening_ovs = state.get("statement_opening_overrides") or {}
+    stmt_modes = state.get("statement_modes") or {}
     src_file = statement.metadata.source_file
+    mode_cfg = stmt_modes.get(src_file) or {}
+    balance_mode = str(mode_cfg.get("balance_mode") or "auto").strip().lower()
+    swap_dr_cr = bool(mode_cfg.get("swap_dr_cr", False))
+
     manual_by_id = {
         m["txn_id"]: m
         for m in (state.get("manual_transactions") or [])
@@ -128,6 +175,15 @@ def reconcile_statement_transactions(
     }
     opening_bal = _resolve_opening_balance(statement, state)
     has_opening_ov = src_file in opening_ovs and _parse_dec_safe(opening_ovs.get(src_file)) is not None
+
+    use_liability_sign = _should_use_liability_sign(statement, stmt_cleaned, balance_mode)
+    if use_liability_sign:
+        for t in stmt_cleaned:
+            if not t.is_manual_row and t.balance is not None and t.balance > Decimal("0.00"):
+                t.balance = (-abs(t.balance)).quantize(Decimal("0.01"))
+                t.balance_type = "Dr"
+        if not has_opening_ov and opening_bal is not None and opening_bal > Decimal("0.00"):
+            opening_bal = (-abs(opening_bal)).quantize(Decimal("0.01"))
 
     balance_errors: list[str] = []
     cascading = False
@@ -224,6 +280,13 @@ def reconcile_statement_transactions(
     for t in stmt_cleaned:
         by_page[t.page_no].append(t)
 
+    def _adj_bal(val: Decimal | None) -> Decimal | None:
+        if val is None:
+            return None
+        if use_liability_sign and val > Decimal("0.00"):
+            return (-abs(val)).quantize(Decimal("0.01"))
+        return val
+
     new_page_checks: list[PageCheck] = []
     for pc in orig_rep.page_checks:
         if pc.note == "Statement Page Total":
@@ -235,34 +298,45 @@ def reconcile_statement_transactions(
             cw = sum((r.withdrawal for r in p_rows), Decimal("0.00"))
             cd = sum((r.deposit for r in p_rows), Decimal("0.00"))
             cb = p_rows[-1].balance if p_rows else None
+        exp_pw = pc.expected_d if swap_dr_cr else pc.expected_w
+        exp_pd = pc.expected_w if swap_dr_cr else pc.expected_d
+        exp_pcb = _adj_bal(pc.expected_closing_balance)
         ok = (
-            (pc.expected_w is None or cw == pc.expected_w)
-            and (pc.expected_d is None or cd == pc.expected_d)
-            and (pc.expected_closing_balance is None or cb == pc.expected_closing_balance)
+            (exp_pw is None or cw == exp_pw)
+            and (exp_pd is None or cd == exp_pd)
+            and (exp_pcb is None or cb == exp_pcb)
         )
         new_page_checks.append(
             PageCheck(
                 page_no=pc.page_no,
                 computed_w=cw,
-                expected_w=pc.expected_w,
+                expected_w=exp_pw,
                 computed_d=cd,
-                expected_d=pc.expected_d,
+                expected_d=exp_pd,
                 closing_balance=cb,
-                expected_closing_balance=pc.expected_closing_balance,
+                expected_closing_balance=exp_pcb,
                 ok=ok,
                 note=pc.note,
             )
         )
 
+    exp_tot_w = orig_rep.expected_deposits if swap_dr_cr else orig_rep.expected_withdrawals
+    exp_tot_d = orig_rep.expected_withdrawals if swap_dr_cr else orig_rep.expected_deposits
+    exp_closing = _adj_bal(orig_rep.expected_closing_balance)
+
     is_verified = (
         len(stmt_cleaned) > 0
         and len(balance_errors) == 0
         and all(pc.ok for pc in new_page_checks)
-        and (orig_rep.expected_withdrawals is None or tot_w == orig_rep.expected_withdrawals)
-        and (orig_rep.expected_deposits is None or tot_d == orig_rep.expected_deposits)
-        and (orig_rep.expected_closing_balance is None or closing == orig_rep.expected_closing_balance)
+        and (exp_tot_w is None or tot_w == exp_tot_w)
+        and (exp_tot_d is None or tot_d == exp_tot_d)
+        and (exp_closing is None or closing == exp_closing)
     )
     ver_mode = orig_rep.verification_mode
+    if use_liability_sign and "CC/Loan Liability Sign" not in ver_mode:
+        ver_mode = f"{ver_mode} [CC/Loan Liability Sign]"
+    if swap_dr_cr and "Dr/Cr Swapped" not in ver_mode:
+        ver_mode = f"{ver_mode} [Dr/Cr Swapped]"
     if any_edited and "Human-Edited" not in ver_mode:
         ver_mode = f"{ver_mode} (Human-Edited)"
 
@@ -270,11 +344,11 @@ def reconcile_statement_transactions(
         source_file=orig_rep.source_file,
         txn_count=len(stmt_cleaned),
         computed_withdrawals=tot_w,
-        expected_withdrawals=orig_rep.expected_withdrawals,
+        expected_withdrawals=exp_tot_w,
         computed_deposits=tot_d,
-        expected_deposits=orig_rep.expected_deposits,
+        expected_deposits=exp_tot_d,
         closing_balance=closing,
-        expected_closing_balance=orig_rep.expected_closing_balance,
+        expected_closing_balance=exp_closing,
         page_checks=new_page_checks,
         balance_errors=balance_errors,
         is_verified=is_verified,

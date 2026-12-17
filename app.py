@@ -58,7 +58,7 @@ from cleaner.normalizer import (
     update_suggestions_after_merge,
 )
 from exporter.csv_export import export_csv_dataset
-from parsers.models import ParsedStatement, PasswordRequiredError, RawTransaction, ReconciliationReport
+from parsers.models import ParsedStatement, PasswordRequiredError, RawTransaction, ReconciliationReport, make_account_label
 from parsers.ocr_engine import file_sha256, release_ocr_engine, set_ocr_progress_callback
 from version import get_version
 from workspace.client_manager import ClientManager
@@ -155,6 +155,7 @@ def _empty_state_dict(home_branch: str = "SHILLONG") -> dict:
         "excluded_files": [],
         "tabular_mappings": {},
         "statement_opening_overrides": {},
+        "statement_modes": {},
         "deduplicate_overlaps": True,
         "manual_transactions": [],
     }
@@ -382,11 +383,27 @@ class ActiveWorkspace:
         self.invalidate_cache(full=True)
         return self.run_auto_merge_90()
 
+    def _effective_metadata(self, st: ParsedStatement):
+        modes = self.state.get("statement_modes") or {}
+        cfg = modes.get(st.metadata.source_file) or {}
+        acct_ov = str(cfg.get("account_type") or "").strip().upper()
+        if acct_ov and acct_ov != st.metadata.account_type:
+            lbl = make_account_label(
+                st.metadata.bank_name, acct_ov, st.metadata.account_no, st.metadata.source_file
+            )
+            return replace(st.metadata, account_type=acct_ov, account_label=lbl)
+        return st.metadata
+
     def remove_loaded_statement(self, source_file: str) -> None:
         if self.store is not None:
             self.store.delete_statement(source_file)
         (self.state.get("tabular_mappings") or {}).pop(source_file, None)
         (self.state.get("statement_opening_overrides") or {}).pop(source_file, None)
+        stmt_modes = self.state.get("statement_modes") or {}
+        if source_file in stmt_modes:
+            stmt_modes.pop(source_file, None)
+            if self.store is not None:
+                self.store.set_setting("statement_modes", json.dumps(stmt_modes, ensure_ascii=False))
         self.state["excluded_files"] = [x for x in (self.state.get("excluded_files") or []) if x != source_file]
         self.state["manual_transactions"] = [
             m for m in (self.state.get("manual_transactions") or []) if m.get("source_file") != source_file
@@ -413,7 +430,8 @@ class ActiveWorkspace:
         out: list[ParsedStatement] = []
         for st in self.get_included_statements():
             eff_rep = self._effective_reconciliations.get(st.metadata.source_file, st.reconciliation)
-            out.append(ParsedStatement(metadata=st.metadata, transactions=st.transactions, reconciliation=eff_rep))
+            eff_meta = self._effective_metadata(st)
+            out.append(ParsedStatement(metadata=eff_meta, transactions=st.transactions, reconciliation=eff_rep))
         return out
 
     def _ensure_base_cleaned(self) -> list[CleanedTransaction]:
@@ -441,6 +459,7 @@ class ActiveWorkspace:
         rows_by_file: dict[str, list[CleanedTransaction]] = {}
         cleaned_included: list[CleanedTransaction] = []
         txn_overrides = self.state.get("txn_overrides") or {}
+        stmt_modes = self.state.get("statement_modes") or {}
         manual_by_file: dict[str, list[dict]] = {}
         for m_entry in (self.state.get("manual_transactions") or []):
             sf = str(m_entry.get("source_file") or "")
@@ -448,14 +467,26 @@ class ActiveWorkspace:
                 manual_by_file.setdefault(sf, []).append(m_entry)
 
         for st in all_stmts:
-            st_home = acct_homes.get(st.metadata.account_no) or st.metadata.home_branch or default_home
+            eff_meta = self._effective_metadata(st)
+            mode_cfg = stmt_modes.get(st.metadata.source_file) or {}
+            swap_dr_cr = bool(mode_cfg.get("swap_dr_cr", False))
+            st_home = acct_homes.get(eff_meta.account_no) or eff_meta.home_branch or default_home
             stmt_rows: list[CleanedTransaction] = []
             for raw in sorted(st.transactions, key=lambda r: (r.page_no, r.row_idx)):
                 ov = txn_overrides.get(raw.txn_id)
                 eff_part = str(ov.get("particulars") or "").strip() if ov else ""
+                raw_in = raw
+                if swap_dr_cr or eff_meta.account_type != raw.account_type:
+                    raw_in = replace(
+                        raw,
+                        withdrawal=raw.deposit if swap_dr_cr else raw.withdrawal,
+                        deposit=raw.withdrawal if swap_dr_cr else raw.deposit,
+                        account_type=eff_meta.account_type,
+                        account_label=eff_meta.account_label,
+                    )
                 if eff_part and eff_part != raw.particulars:
                     cleaned = classify_transaction(
-                        replace(raw, particulars=eff_part),
+                        replace(raw_in, particulars=eff_part),
                         home_branch=st_home,
                         account_holder=holder_aliases,
                         known_accounts=known_accounts,
@@ -464,7 +495,7 @@ class ActiveWorkspace:
                     cleaned.is_manually_edited = True
                 else:
                     cleaned = classify_transaction(
-                        raw,
+                        raw_in,
                         home_branch=st_home,
                         account_holder=holder_aliases,
                         known_accounts=known_accounts,
@@ -661,17 +692,24 @@ def _serialize_statement(
     excluded_files: set[str] | None = None,
     eff_rec: ReconciliationReport | None = None,
     overlap_info: dict | None = None,
+    mode_cfg: dict | None = None,
+    eff_meta=None,
 ) -> dict:
-    m = st.metadata
+    m = eff_meta if eff_meta is not None else st.metadata
     r = eff_rec if eff_rec is not None else st.reconciliation
     eff_home = (acct_homes or {}).get(m.account_no) or m.home_branch
     is_excluded = m.source_file in (excluded_files or set())
     ov = (overlap_info or {}) if not is_excluded else {}
+    mc = mode_cfg or {}
     return {
         "source_file": m.source_file,
         "bank_name": m.bank_name,
         "account_no": m.account_no,
         "account_type": m.account_type,
+        "detected_account_type": st.metadata.account_type,
+        "account_type_override": str(mc.get("account_type") or ""),
+        "balance_mode": str(mc.get("balance_mode") or "auto"),
+        "swap_dr_cr": bool(mc.get("swap_dr_cr", False)),
         "account_label": m.account_label,
         "account_holder": m.account_holder,
         "ifsc": m.ifsc,
@@ -743,6 +781,7 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
     kpis = build_kpis(filtered_txns, party_tallies, cash_summary)
     suggestions = ws.get_merge_suggestions()
     excluded_set = set(ws.state.get("excluded_files") or [])
+    stmt_modes = ws.state.get("statement_modes") or {}
     ov_per_file = (ws._overlap_report or {}).get("per_file") or {}
     ov_pairs = (ws._overlap_report or {}).get("pairs") or []
     stmts_json = [
@@ -752,6 +791,8 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
             excluded_set,
             eff_rec=ws._effective_reconciliations.get(s.metadata.source_file),
             overlap_info=ov_per_file.get(s.metadata.source_file),
+            mode_cfg=stmt_modes.get(s.metadata.source_file),
+            eff_meta=ws._effective_metadata(s),
         )
         for s in ws.statements
     ]
@@ -1718,6 +1759,49 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             ws.invalidate_cache(full=True)
             ws.run_auto_merge_90()
             res: dict = {"ok": True, "deduplicate_overlaps": enabled}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.post("/api/statement/mode")
+    def api_statement_mode():
+        data = request.json or {}
+        source_file = Path(str(data.get("source_file") or "")).name
+        if not source_file:
+            return HTTPResponse(status=400, body=json.dumps({"error": "source_file is required"}))
+
+        bal_mode = str(data.get("balance_mode") or "auto").strip().lower()
+        if bal_mode not in ("auto", "standard", "liability_positive"):
+            return HTTPResponse(status=400, body=json.dumps({"error": "Invalid balance_mode"}))
+
+        acct_type = str(data.get("account_type") or "").strip().upper()
+        if acct_type not in ("", "SAVINGS", "CURRENT", "CC", "OD", "LOAN"):
+            return HTTPResponse(status=400, body=json.dumps({"error": "Invalid account_type"}))
+
+        swap_dr_cr = bool(data.get("swap_dr_cr", False))
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+
+        with ws.lock:
+            if not any(s.metadata.source_file == source_file for s in ws.statements):
+                return HTTPResponse(status=404, body=json.dumps({"error": f"Statement '{source_file}' not found"}))
+
+            modes = dict(ws.state.get("statement_modes") or {})
+            if bal_mode == "auto" and not swap_dr_cr and not acct_type:
+                modes.pop(source_file, None)
+            else:
+                modes[source_file] = {
+                    "balance_mode": bal_mode,
+                    "swap_dr_cr": swap_dr_cr,
+                    "account_type": acct_type,
+                }
+            ws.state["statement_modes"] = modes
+            if ws.store is not None:
+                ws.store.set_setting("statement_modes", json.dumps(modes, ensure_ascii=False))
+            ws.invalidate_cache(full=True)
+
+            res: dict = {"ok": True, "source_file": source_file, "mode": modes.get(source_file) or {"balance_mode": "auto", "swap_dr_cr": False, "account_type": ""}}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
             response.content_type = "application/json; charset=utf-8"

@@ -729,6 +729,77 @@ textarea.control { height: auto; padding: 7px 10px; line-height: 1.35; resize: v
   background: var(--surface);
 }
 
+.bal-type {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  margin-left: 3px;
+  vertical-align: middle;
+  letter-spacing: 0.02em;
+}
+.bal-dr {
+  background: var(--red-bg);
+  color: var(--red);
+  border: 1px solid var(--red-border);
+}
+.bal-cr {
+  background: var(--green-bg);
+  color: var(--green);
+  border: 1px solid var(--green-border);
+}
+
+.account-split-strip {
+  margin: 0 20px 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 10px;
+}
+.split-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--primary);
+  border-radius: 8px;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.split-card.split-credit {
+  border-left-color: var(--amber);
+}
+.split-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.split-card-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--navy-900);
+}
+.split-card-metrics {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.stmt-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+}
+
 .toast {
   position: fixed; bottom: 20px; right: 20px; z-index: 120;
   background: var(--navy-900); color: #fff; padding: 10px 16px;
@@ -745,6 +816,7 @@ textarea.control { height: auto; padding: 7px 10px; line-height: 1.35; resize: v
 @media (max-width: 1200px) {
   .main-content { padding: 12px 12px 36px; }
   .filter-bar, .kpi-strip, .tabs { padding-left: 12px; padding-right: 12px; }
+  .account-split-strip { margin-left: 12px; margin-right: 12px; }
   .data-table th, .data-table td { padding: 7px 6px; font-size: 11.5px; }
   .num { font-size: 11px !important; }
 }
