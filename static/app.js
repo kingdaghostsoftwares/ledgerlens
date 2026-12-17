@@ -257,8 +257,9 @@ function syncFilterControls() {
   selClient.value = state.data.active_client_id || "";
   selClient.disabled = state.isSwitchingClient || !clients.length;
 
-  document.getElementById("btnEditClient").disabled = !clients.length;
-  document.getElementById("btnDeleteClient").disabled = !clients.length;
+  const hasActiveClient = Boolean(clients.length && state.data.active_client_id);
+  document.getElementById("btnEditClient").disabled = !hasActiveClient;
+  document.getElementById("btnDeleteClient").disabled = !hasActiveClient;
 
   selFy.innerHTML = opts.fys.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
   if (state.filter.fy) selFy.value = state.filter.fy;
@@ -318,7 +319,14 @@ function renderAll() {
     document.title = `LedgerLens v${d.app_version} — Transaction Cleaner & Party Reconciliation`;
   }
   if (d.needs_onboarding) {
+    const pm = document.getElementById("pickClientModal");
+    if (pm) pm.classList.add("hidden");
     openClientModal("onboarding");
+  } else if (d.pick_client_required) {
+    openPickClientModal(d);
+  } else {
+    const pm = document.getElementById("pickClientModal");
+    if (pm) pm.classList.add("hidden");
   }
 
   const clientName = (d.client_profile && d.client_profile.name) || "No Client Selected";
@@ -1157,6 +1165,91 @@ function renderDrawerBody(p) {
       label: "txns",
       onPage: (pg) => openPartyDrawer(state.drawerParty, pg),
     });
+  }
+}
+
+function openPickClientModal(d) {
+  const modal = document.getElementById("pickClientModal");
+  const listEl = document.getElementById("pickClientList");
+  if (!modal || !listEl) return;
+  const clients = (d && d.clients) || [];
+  const suggested = (d && d.suggested_client_id) || "";
+  listEl.innerHTML = clients.map((c) => {
+    const subParts = [];
+    if (c.pan) subParts.push(`PAN: ${c.pan}`);
+    if (c.gstin) subParts.push(`GSTIN: ${c.gstin}`);
+    const isLast = c.id === suggested;
+    return `
+      <button type="button" class="pick-client-card" data-cid="${esc(c.id)}">
+        <div>
+          <div><strong>${esc(c.name)}</strong></div>
+          ${subParts.length ? `<div class="pick-client-meta">${esc(subParts.join(" · "))}</div>` : ""}
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          ${isLast ? `<span class="tag">Last Used</span>` : ""}
+          <span class="btn btn-primary btn-sm">Open →</span>
+        </div>
+      </button>
+    `;
+  }).join("");
+  modal.classList.remove("hidden");
+}
+
+async function selectClientById(cid, { onCancelRevertEl = null } = {}) {
+  const selClient = document.getElementById("selClient");
+  const prevCid = (state.data && state.data.active_client_id) || "";
+  if (!cid || state.isSwitchingClient) {
+    if (onCancelRevertEl) onCancelRevertEl.value = prevCid;
+    return false;
+  }
+
+  state.isSwitchingClient = true;
+  if (selClient) selClient.disabled = true;
+  state.clientSwitchSeq += 1;
+  const seq = state.clientSwitchSeq;
+  abortInFlightFetches();
+
+  try {
+    const res = await fetch("/api/clients/select?scope=all&include_state=1", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: cid }),
+    });
+    let out = null;
+    try {
+      out = await res.json();
+    } catch (_) {
+      out = null;
+    }
+    if (!res.ok || !out || !out.ok) {
+      throw new Error((out && out.error) || `Failed to switch client (HTTP ${res.status})`);
+    }
+    if (seq !== state.clientSwitchSeq) return false;
+
+    state.selectedParties.clear();
+    state.txnById.clear();
+    state.txnFilter = "ALL";
+    resetPages();
+    closePartyDrawer();
+    state.filter = { scope: "all", fy: "", file: "", month: "", date_from: "", date_to: "", bank: "", account_type: "", account_no: "", channel: "", search: "" };
+    const inpSearch = document.getElementById("inpSearch");
+    if (inpSearch) inpSearch.value = "";
+
+    const pm = document.getElementById("pickClientModal");
+    if (pm) pm.classList.add("hidden");
+
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+    return true;
+  } catch (err) {
+    if (onCancelRevertEl) onCancelRevertEl.value = prevCid;
+    showToast((err && err.message) || "Failed to switch client");
+    return false;
+  } finally {
+    state.isSwitchingClient = false;
+    const hasClients = Boolean(state.data && state.data.clients && state.data.clients.length);
+    if (selClient) selClient.disabled = !hasClients;
   }
 }
 
@@ -2276,60 +2369,36 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Client Switcher, Create, Edit & Delete
-  document.getElementById("selClient").addEventListener("change", async (e) => {
-    const selClient = e.target;
-    const cid = selClient.value;
-    const prevCid = (state.data && state.data.active_client_id) || "";
-    if (!cid || state.isSwitchingClient) {
-      selClient.value = prevCid;
-      return;
-    }
-
-    state.isSwitchingClient = true;
-    selClient.disabled = true;
-    state.clientSwitchSeq += 1;
-    const seq = state.clientSwitchSeq;
-    abortInFlightFetches();
-
-    try {
-      const res = await fetch("/api/clients/select?scope=all&include_state=1", {
-        method: "POST",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ client_id: cid }),
-      });
-      let out = null;
-      try {
-        out = await res.json();
-      } catch (_) {
-        out = null;
-      }
-      if (!res.ok || !out || !out.ok) {
-        throw new Error((out && out.error) || `Failed to switch client (HTTP ${res.status})`);
-      }
-      if (seq !== state.clientSwitchSeq) return;
-
-      state.selectedParties.clear();
-      state.txnById.clear();
-      state.txnFilter = "ALL";
-      resetPages();
-      closePartyDrawer();
-      state.filter = { scope: "all", fy: "", file: "", month: "", date_from: "", date_to: "", bank: "", account_type: "", account_no: "", channel: "", search: "" };
-      const inpSearch = document.getElementById("inpSearch");
-      if (inpSearch) inpSearch.value = "";
-
-      if (out.state) applyStatePayload(out.state);
-      else await fetchState();
-    } catch (err) {
-      selClient.value = prevCid;
-      showToast((err && err.message) || "Failed to switch client");
-    } finally {
-      state.isSwitchingClient = false;
-      const hasClients = Boolean(state.data && state.data.clients && state.data.clients.length);
-      selClient.disabled = !hasClients;
-    }
+  // Client Switcher, Startup Picker, Create, Edit & Delete
+  document.getElementById("selClient").addEventListener("change", (e) => {
+    selectClientById(e.target.value, { onCancelRevertEl: e.target });
   });
+
+  const pickList = document.getElementById("pickClientList");
+  if (pickList) {
+    pickList.addEventListener("click", async (e) => {
+      const card = e.target.closest(".pick-client-card");
+      if (!card || !card.dataset.cid || state.isSwitchingClient) return;
+      const allCards = Array.from(pickList.querySelectorAll(".pick-client-card"));
+      allCards.forEach((b) => { b.disabled = true; });
+      const badge = card.querySelector(".btn");
+      const prevTxt = badge ? badge.textContent : "";
+      if (badge) badge.textContent = "Opening...";
+      const ok = await selectClientById(card.dataset.cid);
+      if (!ok) {
+        allCards.forEach((b) => { b.disabled = false; });
+        if (badge) badge.textContent = prevTxt;
+      }
+    });
+  }
+  const btnPickNew = document.getElementById("btnPickNewClient");
+  if (btnPickNew) {
+    btnPickNew.addEventListener("click", () => {
+      const pm = document.getElementById("pickClientModal");
+      if (pm) pm.classList.add("hidden");
+      openClientModal("create");
+    });
+  }
 
   document.getElementById("btnNewClient").addEventListener("click", () => openClientModal("create"));
   document.getElementById("btnEditClient").addEventListener("click", () => openClientModal("edit"));
@@ -2565,7 +2634,13 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".modal").forEach((m) => {
     m.addEventListener("click", (e) => {
       if (e.target !== m) return;
+      if (m.id === "pickClientModal" && state.data && state.data.pick_client_required) return;
       if (m.id === "clientModal" && state.data && state.data.needs_onboarding) return;
+      if (m.id === "clientModal" && state.data && state.data.pick_client_required) {
+        m.classList.add("hidden");
+        openPickClientModal(state.data);
+        return;
+      }
       if (m.id === "partyModal") {
         closePartyDrawer();
         return;
@@ -2965,6 +3040,11 @@ document.addEventListener("DOMContentLoaded", () => {
         cancelPasswordPrompt();
         return;
       }
+      if (m && m.id === "clientModal" && state.data && state.data.pick_client_required) {
+        m.classList.add("hidden");
+        openPickClientModal(state.data);
+        return;
+      }
       if (m) m.classList.add("hidden");
     });
   });
@@ -2973,7 +3053,13 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       document.querySelectorAll(".modal:not(.hidden)").forEach((m) => {
+        if (m.id === "pickClientModal" && state.data && state.data.pick_client_required) return;
         if (m.id === "clientModal" && state.data && state.data.needs_onboarding) return;
+        if (m.id === "clientModal" && state.data && state.data.pick_client_required) {
+          m.classList.add("hidden");
+          openPickClientModal(state.data);
+          return;
+        }
         if (m.id === "passwordModal") {
           cancelPasswordPrompt();
           return;

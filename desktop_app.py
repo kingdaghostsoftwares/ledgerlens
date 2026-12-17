@@ -122,6 +122,8 @@ def main() -> None:
         seed_root_dir=None if (args.clean_start or is_frozen) else SEED_DIR,
         clean_start=args.clean_start or is_frozen,
         defer_load=not args.self_test,
+        max_cached_clients=2,
+        require_client_pick=not args.self_test,
     )
     bottle_app = create_app(ws)
     port = _find_free_port(8765)
@@ -145,7 +147,7 @@ def main() -> None:
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
 
-    if not args.self_test:
+    if not args.self_test and not ws._pending_client_pick:
         def _warmup_workspace() -> None:
             try:
                 ws.ensure_loaded()

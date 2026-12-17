@@ -680,6 +680,29 @@ textarea.control { height: auto; padding: 7px 10px; line-height: 1.35; resize: v
 .modal-head h3 { margin: 0; font-size: 15px; color: var(--navy-800); }
 .modal-body { padding: 16px; }
 .modal-actions { margin-top: 14px; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.pick-client-list { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 4px; max-height: 52vh; overflow-y: auto; }
+.pick-client-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+.pick-client-card:hover:not(:disabled) {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.pick-client-card:disabled { opacity: 0.6; cursor: wait; }
+.pick-client-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
 .merge-list { background: var(--surface-alt); padding: 10px 26px; border-radius: 6px; border: 1px solid var(--border); }
 .toolbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .merge-chips {

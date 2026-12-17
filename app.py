@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -168,14 +169,92 @@ def _empty_state_dict(home_branch: str = "SHILLONG") -> dict:
     }
 
 
+_STATEMENT_EXTS = (".pdf", ".csv", ".xlsx", ".xlsm")
+
+
+@dataclass
+class _ClientSnapshot:
+    """In-memory snapshot of a loaded client workspace for fast LRU switching."""
+
+    client_id: str
+    profile: dict
+    state: dict
+    state_file: Path | None
+    uploads_dir: Path | None
+    vault: PasswordVault | None
+    store: WorkspaceStore | None
+    statements: list[ParsedStatement]
+    load_errors: list[str]
+    locked_files: list[str]
+    base_cleaned_cache: list[CleanedTransaction] | None
+    cleaned_cache: list[CleanedTransaction] | None
+    cleaned_all_cache: list[CleanedTransaction] | None
+    effective_reconciliations: dict[str, ReconciliationReport]
+    overlap_report: dict
+    suggestions_cache: list[dict] | None
+    filter_options_cache: dict | None
+    folder_sig: tuple[tuple[str, int, int], ...]
+    vault_sig: tuple[int, int]
+
+
+def _compute_folder_sig(profile: dict, uploads_dir: Path | None) -> tuple[tuple[str, int, int], ...]:
+    """Return sorted (filename, size, mtime_ns) tuples across linked folders and uploads."""
+    entries: list[tuple[str, int, int]] = []
+    seen_paths: set[Path] = set()
+    folders: list[Path] = [Path(f) for f in (profile.get("linked_folders") or []) if f]
+    if uploads_dir is not None:
+        folders.append(uploads_dir)
+    for folder in folders:
+        if not folder.exists():
+            continue
+        try:
+            for p in sorted(folder.iterdir()):
+                if not p.is_file():
+                    continue
+                if p.suffix.lower() not in _STATEMENT_EXTS:
+                    continue
+                if p.name.startswith("~$") or p.name.startswith("_inspect_") or p.name.startswith("_tmp_"):
+                    continue
+                rp = p.resolve()
+                if rp in seen_paths:
+                    continue
+                seen_paths.add(rp)
+                st = p.stat()
+                entries.append((p.name, st.st_size, st.st_mtime_ns))
+        except OSError:
+            continue
+    return tuple(sorted(entries))
+
+
+def _compute_vault_sig(vault: PasswordVault | None) -> tuple[int, int]:
+    """Return lightweight (size, mtime_ns) fingerprint for a client's encrypted vault file."""
+    if vault is None or not vault.vault_path.exists():
+        return (0, 0)
+    try:
+        st = vault.vault_path.stat()
+        return (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (0, 0)
+
+
 class ActiveWorkspace:
     """Thread-safe active client workspace backed by ClientManager, WorkspaceStore (SQLite), and PasswordVault."""
 
-    def __init__(self, client_manager: ClientManager, defer_load: bool = False) -> None:
+    def __init__(
+        self,
+        client_manager: ClientManager,
+        defer_load: bool = False,
+        max_cached_clients: int = 2,
+        require_client_pick: bool = False,
+    ) -> None:
         self.cm = client_manager
         self.lock = threading.Lock()
         self._progress_lock = threading.Lock()
         self._import_jobs: dict[str, dict] = {}
+        self.max_cached_clients = max(1, int(max_cached_clients))
+        self._client_lru: OrderedDict[str, _ClientSnapshot] = OrderedDict()
+        self.require_client_pick = bool(require_client_pick)
+        self._pending_client_pick: bool = bool(require_client_pick and len(self.cm.list_clients()) >= 2)
         self.client_id: str = ""
         self.profile: dict = {}
         self.state: dict = _empty_state_dict()
@@ -194,7 +273,9 @@ class ActiveWorkspace:
         self._suggestions_cache: list[dict] | None = None
         self._filter_options_cache: dict | None = None
         self._loaded: bool = False
-        if not defer_load:
+        if self._pending_client_pick:
+            self._loaded = True
+        elif not defer_load:
             self.load_active_client()
             self._loaded = True
 
@@ -203,6 +284,10 @@ class ActiveWorkspace:
             return
         with self.lock:
             if not self._loaded:
+                if self.require_client_pick and len(self.cm.list_clients()) >= 2:
+                    self._pending_client_pick = True
+                    self._loaded = True
+                    return
                 self.load_active_client()
                 self._loaded = True
 
@@ -248,14 +333,81 @@ class ActiveWorkspace:
         self._cleaned_all_cache = None
         self._suggestions_cache = None
 
-    def load_active_client(self) -> None:
+    def _save_current_snapshot(self) -> None:
+        """Persist the active client's in-memory caches in the 2-client LRU."""
+        if not self.client_id or self._pending_client_pick:
+            return
+        snap = _ClientSnapshot(
+            client_id=self.client_id,
+            profile=dict(self.profile),
+            state=self.state,
+            state_file=self.state_file,
+            uploads_dir=self.uploads_dir,
+            vault=self.vault,
+            store=self.store,
+            statements=self.statements,
+            load_errors=list(self.load_errors),
+            locked_files=list(self.locked_files),
+            base_cleaned_cache=self._base_cleaned_cache,
+            cleaned_cache=self._cleaned_cache,
+            cleaned_all_cache=self._cleaned_all_cache,
+            effective_reconciliations=self._effective_reconciliations,
+            overlap_report=self._overlap_report,
+            suggestions_cache=self._suggestions_cache,
+            filter_options_cache=self._filter_options_cache,
+            folder_sig=_compute_folder_sig(self.profile, self.uploads_dir),
+            vault_sig=_compute_vault_sig(self.vault),
+        )
+        self._client_lru[self.client_id] = snap
+        self._client_lru.move_to_end(self.client_id)
+        while len(self._client_lru) > self.max_cached_clients:
+            self._client_lru.popitem(last=False)
+
+    def evict_client_cache(self, client_id: str | None = None) -> None:
+        if client_id is None:
+            self._client_lru.clear()
+        else:
+            self._client_lru.pop(client_id, None)
+
+    def _clear_skipped_parse_entries(self, source_file: str | None = None, kinds: tuple[str, ...] = ()) -> None:
+        if self.store is None:
+            return
+        raw = self.store.get_setting("skipped_parse_cache", "")
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {}
+        if not isinstance(data, dict) or not data:
+            return
+        changed = False
+        if source_file is not None:
+            if source_file in data:
+                data.pop(source_file, None)
+                changed = True
+        elif kinds:
+            for k in [fn for fn, entry in data.items() if isinstance(entry, dict) and entry.get("kind") in kinds]:
+                data.pop(k, None)
+                changed = True
+        else:
+            data = {}
+            changed = True
+        if changed:
+            self.store.set_setting("skipped_parse_cache", json.dumps(data, ensure_ascii=False))
+
+    def load_active_client(self, force_reload: bool = False) -> None:
+        self._save_current_snapshot()
         cid = self.cm.get_active_client_id()
-        self.client_id = cid
-        self.invalidate_cache(full=True)
-        self.load_errors = []
-        self.locked_files = []
+        if force_reload and cid:
+            self._client_lru.pop(cid, None)
+        self._pending_client_pick = False
         self._loaded = True
         if not cid:
+            self.client_id = ""
+            self.invalidate_cache(full=True)
+            self.load_errors = []
+            self.locked_files = []
             self.profile = {}
             self.state = _empty_state_dict()
             self.state_file = None
@@ -265,6 +417,41 @@ class ActiveWorkspace:
             self.statements = []
             return
 
+        if not force_reload and cid in self._client_lru:
+            snap = self._client_lru[cid]
+            cur_profile = self.cm.get_profile(cid)
+            cur_folder_sig = _compute_folder_sig(cur_profile, snap.uploads_dir)
+            cur_vault_sig = _compute_vault_sig(snap.vault)
+            if (
+                cur_profile == snap.profile
+                and cur_folder_sig == snap.folder_sig
+                and cur_vault_sig == snap.vault_sig
+            ):
+                self.client_id = snap.client_id
+                self.profile = snap.profile
+                self.state = snap.state
+                self.state_file = snap.state_file
+                self.uploads_dir = snap.uploads_dir
+                self.vault = snap.vault
+                self.store = snap.store
+                self.statements = snap.statements
+                self.load_errors = list(snap.load_errors)
+                self.locked_files = list(snap.locked_files)
+                self._base_cleaned_cache = snap.base_cleaned_cache
+                self._cleaned_cache = snap.cleaned_cache
+                self._cleaned_all_cache = snap.cleaned_all_cache
+                self._effective_reconciliations = snap.effective_reconciliations
+                self._overlap_report = snap.overlap_report
+                self._suggestions_cache = snap.suggestions_cache
+                self._filter_options_cache = snap.filter_options_cache
+                self._client_lru.move_to_end(cid)
+                return
+            self._client_lru.pop(cid, None)
+
+        self.client_id = cid
+        self.invalidate_cache(full=True)
+        self.load_errors = []
+        self.locked_files = []
         _, uploads_dir, state_path, vault_path = self.cm.get_client_paths(cid)
         self.profile = self.cm.get_profile(cid)
         self.uploads_dir = uploads_dir
@@ -275,6 +462,7 @@ class ActiveWorkspace:
         default_hb = self.profile.get("default_home_branch") or "SHILLONG"
         self.state = self.store.load_workspace_state(default_home_branch=default_hb)
         self.reload_statements()
+        self._save_current_snapshot()
 
     def reload_statements(self) -> None:
         if not self.client_id or self.uploads_dir is None:
@@ -288,10 +476,24 @@ class ActiveWorkspace:
         seen_paths: set[Path] = set()
         seen_names: set[str] = set()
         vault_passwords = self.vault.get_passwords() if self.vault else []
+        vault_sig_str = f"{_compute_vault_sig(self.vault)}"
+        parser_ver = get_version()
         default_home = self.state.get("home_branch") or self.profile.get("default_home_branch") or "SHILLONG"
         used_ocr = False
         parsed_any_fresh = False
         file_fingerprints: list[tuple[str, int, int, str]] = []
+
+        skipped_cache: dict[str, dict] = {}
+        if self.store is not None:
+            raw_skip = self.store.get_setting("skipped_parse_cache", "")
+            if raw_skip:
+                try:
+                    loaded_skip = json.loads(raw_skip)
+                    if isinstance(loaded_skip, dict):
+                        skipped_cache = loaded_skip
+                except Exception:
+                    skipped_cache = {}
+        orig_skipped_snapshot = json.dumps(skipped_cache, sort_keys=True, ensure_ascii=False)
 
         def _ingest_folder(folder: Path, readonly: bool) -> None:
             nonlocal used_ocr, parsed_any_fresh
@@ -300,7 +502,7 @@ class ActiveWorkspace:
             for p in sorted(folder.iterdir()):
                 if not p.is_file():
                     continue
-                if p.suffix.lower() not in (".pdf", ".csv", ".xlsx", ".xlsm"):
+                if p.suffix.lower() not in _STATEMENT_EXTS:
                     continue
                 if p.name.startswith("~$") or p.name.startswith("_inspect_") or p.name.startswith("_tmp_"):
                     continue
@@ -313,6 +515,24 @@ class ActiveWorkspace:
                     tmap = (self.state.get("tabular_mappings") or {}).get(p.name)
                     mhash = _mapping_hash(tmap)
                     st = p.stat()
+                    skip_entry = skipped_cache.get(p.name) if isinstance(skipped_cache.get(p.name), dict) else None
+                    base_match = (
+                        skip_entry is not None
+                        and skip_entry.get("size") == st.st_size
+                        and skip_entry.get("mtime_ns") == st.st_mtime_ns
+                        and skip_entry.get("mapping_hash") == mhash
+                        and bool(skip_entry.get("readonly")) == bool(readonly)
+                    )
+                    if base_match:
+                        kind = skip_entry.get("kind")
+                        if kind == "locked" and skip_entry.get("vault_sig") == vault_sig_str:
+                            locked.append(p.name)
+                            errors.append(str(skip_entry.get("error") or f"{p.name}: Password protected — unlock in Rules & Import"))
+                            continue
+                        if kind == "error" and skip_entry.get("parser_ver") == parser_ver:
+                            errors.append(str(skip_entry.get("error") or f"{p.name}: Parse failed"))
+                            continue
+
                     if self.store is not None:
                         cached = self.store.get_statement_if_fresh(
                             p.name, st.st_size, st.st_mtime_ns, mhash, readonly
@@ -322,10 +542,24 @@ class ActiveWorkspace:
                             and cached.metadata.parser_used in ("generic_pdf", "generic_pdf_ocr")
                             and "icici" in (cached.metadata.bank_name or "").lower()
                         )
-                        if cached is not None and cached.reconciliation.txn_count > 0 and not is_stale_generic_icici:
+                        already_checked_generic_icici = (
+                            base_match
+                            and skip_entry.get("kind") == "generic_icici"
+                            and skip_entry.get("parser_ver") == parser_ver
+                        )
+                        already_empty = (
+                            base_match
+                            and skip_entry.get("kind") == "empty"
+                            and skip_entry.get("parser_ver") == parser_ver
+                        )
+                        if cached is not None and (
+                            (cached.reconciliation.txn_count > 0 and (not is_stale_generic_icici or already_checked_generic_icici))
+                            or (cached.reconciliation.txn_count == 0 and already_empty)
+                        ):
                             statements.append(cached)
                             file_fingerprints.append((p.name, st.st_size, st.st_mtime_ns, mhash))
                             continue
+
                     parsed, _ = parse_any_statement(
                         p,
                         vault_passwords=vault_passwords,
@@ -341,19 +575,82 @@ class ActiveWorkspace:
                         self.store.upsert_statement(
                             parsed, file_sha256(p), st.st_size, st.st_mtime_ns, mhash
                         )
+                    if parsed.reconciliation.txn_count == 0:
+                        skipped_cache[p.name] = {
+                            "size": st.st_size,
+                            "mtime_ns": st.st_mtime_ns,
+                            "mapping_hash": mhash,
+                            "readonly": bool(readonly),
+                            "vault_sig": vault_sig_str,
+                            "kind": "empty",
+                            "error": "",
+                            "parser_ver": parser_ver,
+                        }
+                    elif (
+                        parsed.metadata.parser_used in ("generic_pdf", "generic_pdf_ocr")
+                        and "icici" in (parsed.metadata.bank_name or "").lower()
+                    ):
+                        skipped_cache[p.name] = {
+                            "size": st.st_size,
+                            "mtime_ns": st.st_mtime_ns,
+                            "mapping_hash": mhash,
+                            "readonly": bool(readonly),
+                            "vault_sig": vault_sig_str,
+                            "kind": "generic_icici",
+                            "error": "",
+                            "parser_ver": parser_ver,
+                        }
+                    else:
+                        skipped_cache.pop(p.name, None)
                     statements.append(parsed)
                     file_fingerprints.append((p.name, st.st_size, st.st_mtime_ns, mhash))
                 except PasswordRequiredError:
+                    msg = f"{p.name}: Password protected — unlock in Rules & Import"
                     locked.append(p.name)
-                    errors.append(f"{p.name}: Password protected — unlock in Rules & Import")
+                    errors.append(msg)
+                    try:
+                        st_err = p.stat()
+                        skipped_cache[p.name] = {
+                            "size": st_err.st_size,
+                            "mtime_ns": st_err.st_mtime_ns,
+                            "mapping_hash": _mapping_hash((self.state.get("tabular_mappings") or {}).get(p.name)),
+                            "readonly": bool(readonly),
+                            "vault_sig": vault_sig_str,
+                            "kind": "locked",
+                            "error": msg,
+                            "parser_ver": parser_ver,
+                        }
+                    except OSError:
+                        pass
                 except Exception as exc:
-                    errors.append(f"{p.name}: {exc}")
+                    msg = f"{p.name}: {exc}"
+                    errors.append(msg)
+                    try:
+                        st_err = p.stat()
+                        skipped_cache[p.name] = {
+                            "size": st_err.st_size,
+                            "mtime_ns": st_err.st_mtime_ns,
+                            "mapping_hash": _mapping_hash((self.state.get("tabular_mappings") or {}).get(p.name)),
+                            "readonly": bool(readonly),
+                            "vault_sig": vault_sig_str,
+                            "kind": "error",
+                            "error": msg,
+                            "parser_ver": parser_ver,
+                        }
+                    except OSError:
+                        pass
 
         for fld in (self.profile.get("linked_folders") or []):
             _ingest_folder(Path(fld), readonly=True)
         _ingest_folder(self.uploads_dir, readonly=False)
 
+        for stale_name in [k for k in list(skipped_cache.keys()) if k not in seen_names]:
+            skipped_cache.pop(stale_name, None)
+
         if self.store is not None:
+            new_skipped_snapshot = json.dumps(skipped_cache, sort_keys=True, ensure_ascii=False)
+            if new_skipped_snapshot != orig_skipped_snapshot:
+                self.store.set_setting("skipped_parse_cache", new_skipped_snapshot)
             self.store.prune_missing(seen_names)
             for manual_st in self.store.load_manual_statements():
                 if manual_st.metadata.source_file not in seen_names:
@@ -380,6 +677,7 @@ class ActiveWorkspace:
             self.run_auto_merge_90()
             if self.store is not None:
                 self.store.set_setting("auto_merge_sig", auto_merge_sig)
+        self._save_current_snapshot()
 
     def upsert_loaded_statement(self, parsed: ParsedStatement, file_sha: str, mapping_hash: str) -> int:
         src = parsed.metadata.source_file
@@ -391,8 +689,11 @@ class ActiveWorkspace:
         self.statements = [s for s in self.statements if s.metadata.source_file != src] + [parsed]
         self.locked_files = [fn for fn in self.locked_files if fn != src]
         self.load_errors = [err for err in self.load_errors if not err.startswith(f"{src}: ")]
+        self._clear_skipped_parse_entries(source_file=src)
         self.invalidate_cache(full=True)
-        return self.run_auto_merge_90()
+        merged = self.run_auto_merge_90()
+        self._save_current_snapshot()
+        return merged
 
     def _effective_metadata(self, st: ParsedStatement):
         modes = self.state.get("statement_modes") or {}
@@ -422,6 +723,7 @@ class ActiveWorkspace:
         self.statements = [s for s in self.statements if s.metadata.source_file != source_file]
         self.locked_files = [fn for fn in self.locked_files if fn != source_file]
         self.load_errors = [err for err in self.load_errors if not err.startswith(f"{source_file}: ")]
+        self._clear_skipped_parse_entries(source_file=source_file)
         # Remove orphaned overrides from in-memory state as well
         kept_ids = {t.txn_id for st in self.statements for t in st.transactions}
         kept_ids.update(m["txn_id"] for m in (self.state.get("manual_transactions") or []) if m.get("txn_id"))
@@ -430,6 +732,7 @@ class ActiveWorkspace:
             if tid not in kept_ids:
                 ovs.pop(tid, None)
         self.invalidate_cache(full=True)
+        self._save_current_snapshot()
 
     def get_included_statements(self) -> list[ParsedStatement]:
         excluded = set(self.state.get("excluded_files") or [])
@@ -987,6 +1290,69 @@ def _manual_statement_to_payload(st: ParsedStatement, mode_cfg: dict | None = No
 
 
 def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
+    clients_list = ws.cm.list_clients()
+    if ws._pending_client_pick and clients_list:
+        empty_cash = {
+            "home_branch": "SHILLONG",
+            "grand_total": 0.0,
+            "total_count": 0,
+            "home_total": 0.0,
+            "home_count": 0,
+            "other_total": 0.0,
+            "other_count": 0,
+            "cash_handling_charges_total": 0.0,
+            "branch_summary": [],
+        }
+        empty_kpis = {
+            "total_deposits": 0.0,
+            "total_withdrawals": 0.0,
+            "net_flow": 0.0,
+            "txn_count": 0,
+            "cash_home_total": 0.0,
+            "cash_other_total": 0.0,
+            "third_party_count": 0,
+            "third_party_unbalanced_count": 0,
+            "has_credit_accounts": False,
+            "bank_accounts": {"account_count": 0, "txn_count": 0, "deposits": 0.0, "withdrawals": 0.0, "net": 0.0, "closing_balance": None, "closing_balance_type": "Cr"},
+            "credit_accounts": {"account_count": 0, "txn_count": 0, "deposits": 0.0, "withdrawals": 0.0, "net": 0.0, "closing_balance": None, "closing_balance_type": "Dr"},
+            "account_summaries": [],
+        }
+        return {
+            "app_version": get_version(),
+            "clients": clients_list,
+            "active_client_id": "",
+            "suggested_client_id": ws.cm.get_active_client_id(),
+            "pick_client_required": True,
+            "client_profile": {},
+            "needs_onboarding": False,
+            "statements": [],
+            "included_statement_count": 0,
+            "excluded_statement_count": 0,
+            "all_verified": False,
+            "load_errors": [],
+            "locked_files": [],
+            "vault_entries": [],
+            "audit_alerts": {"total_alerts": 0},
+            "filter_options": {"fys": [], "files": [], "months": [], "banks": [], "account_types": [], "accounts": [], "channels": []},
+            "active_filter": params,
+            "filter_description": "Select a client workspace to begin",
+            "kpis": empty_kpis,
+            "party_tallies": [],
+            "cash_summary": empty_cash,
+            "monthly_summary": [],
+            "yearly_comparison": {"fys": [], "party_rows": [], "cash_rows": []},
+            "self_and_other": {"summary": []},
+            "transactions": [],
+            "transaction_total": 0,
+            "mismatch_total": 0,
+            "edited_total": 0,
+            "suppressed_duplicate_total": 0,
+            "deduplicate_overlaps": True,
+            "overlap_summary": {"pair_count": 0, "suppressed_total": 0, "matched_total": 0},
+            "merge_suggestions": [],
+            "rules": _empty_state_dict(),
+        }
+
     all_txns = ws.get_cleaned_transactions()
     all_with_dups = ws.get_cleaned_transactions(include_duplicates=True)
     filtered_txns = filter_transactions(all_txns, **params)
@@ -1035,7 +1401,6 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
         overlap_pairs=ov_pairs,
         suppressed_duplicate_total=(ws._overlap_report or {}).get("suppressed_total", 0),
     )
-    clients_list = ws.cm.list_clients()
     mismatch_total = sum(1 for t in filtered_txns if t.has_balance_mismatch)
     edited_total = sum(1 for t in filtered_txns if t.is_manually_edited)
 
@@ -1043,6 +1408,8 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
         "app_version": get_version(),
         "clients": clients_list,
         "active_client_id": ws.client_id,
+        "suggested_client_id": ws.client_id,
+        "pick_client_required": False,
         "client_profile": ws.profile,
         "needs_onboarding": len(clients_list) == 0,
         "statements": stmts_json,
@@ -1114,6 +1481,8 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 {
                     "clients": clients,
                     "active_client_id": ws.client_id,
+                    "suggested_client_id": ws.cm.get_active_client_id() if ws._pending_client_pick else ws.client_id,
+                    "pick_client_required": bool(ws._pending_client_pick and len(clients) >= 2),
                     "active_profile": ws.profile,
                     "needs_onboarding": len(clients) == 0,
                 },
@@ -1160,6 +1529,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
             prev_cid = ws.client_id
+            prev_pending = ws._pending_client_pick
             try:
                 ws.cm.set_active_client(cid)
                 ws.load_active_client()
@@ -1170,7 +1540,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     body=json.dumps({"error": str(exc)}, ensure_ascii=False),
                 )
             except Exception as exc:
-                if prev_cid and prev_cid != cid:
+                if prev_pending:
+                    ws._pending_client_pick = True
+                    ws.client_id = ""
+                elif prev_cid and prev_cid != cid:
                     try:
                         ws.cm.set_active_client(prev_cid)
                         ws.load_active_client()
@@ -1203,16 +1576,18 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             )
         with ws.lock:
             profile = ws.cm.update_client(client_id, updates)
+            ws.evict_client_cache(client_id)
             if client_id == ws.client_id:
-                ws.load_active_client()
+                ws.load_active_client(force_reload=True)
             response.content_type = "application/json; charset=utf-8"
             return json.dumps({"ok": True, "profile": profile}, ensure_ascii=False)
 
     @app.delete("/api/clients/<client_id>")
     def api_delete_client(client_id):
         with ws.lock:
+            ws.evict_client_cache(client_id)
             ws.cm.delete_client(client_id)
-            ws.load_active_client()
+            ws.load_active_client(force_reload=True)
             return {"ok": True, "active_client_id": ws.client_id}
 
     # --- State & Transactions ---
@@ -1518,6 +1893,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 used_pw = unlock_pdf_password(target, explicit_password=password)
                 if save_pw and ws.vault is not None:
                     ws.vault.save_password(fn, used_pw or password)
+                ws._clear_skipped_parse_entries(source_file=fn)
                 ws.reload_statements()
                 return {"ok": True}
             except PasswordRequiredError as exc:
@@ -1572,6 +1948,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         with ws.lock:
             if ws.vault:
                 ws.vault.delete_entry(entry_id)
+                ws._clear_skipped_parse_entries(kinds=("locked",))
                 ws.reload_statements()
             return {"ok": True}
 
@@ -2305,9 +2682,16 @@ def create_workspace(
     seed_root_dir: str | Path | None = None,
     clean_start: bool = False,
     defer_load: bool = False,
+    max_cached_clients: int = 2,
+    require_client_pick: bool = False,
 ) -> ActiveWorkspace:
     cm = ClientManager(data_root=data_dir, seed_root_dir=seed_root_dir, clean_start=clean_start)
-    return ActiveWorkspace(cm, defer_load=defer_load)
+    return ActiveWorkspace(
+        cm,
+        defer_load=defer_load,
+        max_cached_clients=max_cached_clients,
+        require_client_pick=require_client_pick,
+    )
 
 
 def main() -> None:
@@ -2324,6 +2708,8 @@ def main() -> None:
         data_dir=args.data_dir,
         seed_root_dir=None if args.clean_start else args.seed_dir,
         clean_start=args.clean_start,
+        max_cached_clients=2,
+        require_client_pick=True,
     )
     bottle_app = create_app(ws)
     srv = make_server(
@@ -2334,7 +2720,8 @@ def main() -> None:
         handler_class=_FastWSGIHandler,
     )
     url = f"http://{args.host}:{args.port}"
-    print(f"LedgerLens v{get_version()} | Active client: {ws.profile.get('name', '(Onboarding)')} | Statements: {len(ws.statements)} | {url}")
+    active_lbl = "(Select Client)" if ws._pending_client_pick else ws.profile.get("name", "(Onboarding)")
+    print(f"LedgerLens v{get_version()} | Active client: {active_lbl} | Statements: {len(ws.statements)} | {url}")
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:
