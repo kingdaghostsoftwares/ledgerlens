@@ -481,14 +481,18 @@ def export_full_workbook(
 
     ws5["A4"] = "1. Branch-Wise Summary"
     ws5["A4"].font = FONT_SECTION
-    _style_header_row(ws5, 5, ["Scope", "Branch Name", "Deposit Count", "Total Cash Deposited", "Share %"])
+    _style_header_row(ws5, 5, ["Scope", "Branch Name", "Account / Statement", "Deposit Count", "Total Cash Deposited", "Share %"])
     r = 6
     for idx, b in enumerate(cash_summary["branch_summary"]):
+        acct_info = b.get("account_label") or b.get("bank_name") or ""
+        if b.get("source_files"):
+            files_str = ", ".join(b["source_files"])
+            acct_info = f"{acct_info} ({files_str})" if acct_info and files_str != acct_info else files_str
         _style_data_row(
             ws5,
             r,
-            [b["cash_scope_label"], b["branch"], b["count"], b["total_deposit"], f"{b['share_pct']}%"],
-            {4},
+            [b["cash_scope_label"], b["branch"], acct_info, b["count"], b["total_deposit"], f"{b['share_pct']}%"],
+            {5},
             zebra=(idx % 2 == 1),
         )
         r += 1
@@ -496,8 +500,8 @@ def export_full_workbook(
         _style_total_row(
             ws5,
             r,
-            ["TOTAL CASH DEPOSITS", "", f"=SUM(C6:C{r-1})", f"=SUM(D6:D{r-1})", "100.0%"],
-            {4},
+            ["TOTAL CASH DEPOSITS", "", "", f"=SUM(D6:D{r-1})", f"=SUM(E6:E{r-1})", "100.0%"],
+            {5},
         )
         r += 2
     else:

@@ -280,18 +280,21 @@ def export_full_pdf(
     # 4. Cash Deposit Segregation
     story.append(Spacer(1, 8))
     story.append(Paragraph(f"4. Cash Deposit Segregation (Home vs. Other Branches)", st["sec"]))
-    cash_rows = [
-        [b["cash_scope_label"], b["branch"], b["count"], _fmt_inr(b["total_deposit"]), f"{b['share_pct']}%"]
-        for b in cash_summary["branch_summary"]
-    ]
+    cash_rows = []
+    for b in cash_summary["branch_summary"]:
+        acct_info = b.get("account_label") or b.get("bank_name") or ""
+        if b.get("source_files"):
+            files_str = ", ".join(b["source_files"])
+            acct_info = f"{acct_info} ({files_str})" if acct_info and files_str != acct_info else files_str
+        cash_rows.append([b["cash_scope_label"], b["branch"], acct_info, b["count"], _fmt_inr(b["total_deposit"]), f"{b['share_pct']}%"])
     if cash_rows:
-        cash_rows.append(["TOTAL CASH DEPOSITS", "", cash_summary["total_count"], _fmt_inr(cash_summary["grand_total"]), "100.0%"])
+        cash_rows.append(["TOTAL CASH DEPOSITS", "", "", cash_summary["total_count"], _fmt_inr(cash_summary["grand_total"]), "100.0%"])
     story.append(
         _make_table(
-            ["Scope", "Branch Name", "Count", "Total Cash Deposited", "Share %"],
-            cash_rows or [["No cash deposits in active scope.", "", "", "", ""]],
-            [avail_w * w for w in (0.20, 0.35, 0.10, 0.22, 0.13)],
-            {2, 3, 4},
+            ["Scope", "Branch Name", "Account / Statement", "Count", "Total Cash Deposited", "Share %"],
+            cash_rows or [["No cash deposits in active scope.", "", "", "", "", ""]],
+            [avail_w * w for w in (0.16, 0.20, 0.28, 0.08, 0.18, 0.10)],
+            {3, 4, 5},
             has_total_row=bool(cash_summary["branch_summary"]),
             st=st,
         )

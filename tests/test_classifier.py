@@ -107,6 +107,33 @@ class TestClassifier(unittest.TestCase):
         self.assertEqual(cs["other_total"], 1092000.00)
         self.assertEqual(cs["grand_total"], 1602500.00)
 
+    def test_cash_branch_summary_includes_account_statement_and_fy(self):
+        r1 = _mk_raw("BY CASH BR:SHILLONG", deposit="100000.00", d=date(2024, 6, 15))
+        r1.source_file = "hdfc_24_25.pdf"
+        r1.bank_name = "HDFC Bank"
+        r1.account_no = "000111222333"
+        r1.account_label = "HDFC Savings (..2333)"
+
+        r2 = _mk_raw("BY CASH BR:SHILLONG", deposit="250000.00", d=date(2024, 8, 10))
+        r2.source_file = "sbi_24_25.pdf"
+        r2.bank_name = "State Bank of India"
+        r2.account_no = "999888777666"
+        r2.account_label = "SBI Current (..7666)"
+
+        c1 = classify_transaction(r1, home_branch="SHILLONG")
+        c2 = classify_transaction(r2, home_branch="SHILLONG")
+        cs = build_cash_summary([c1, c2], "SHILLONG")
+
+        self.assertEqual(cs["grand_total"], 350000.00)
+        self.assertEqual(len(cs["branch_summary"]), 2)
+        by_acct = {b["account_label"]: b for b in cs["branch_summary"]}
+        self.assertEqual(by_acct["HDFC Savings (..2333)"]["source_files"], ["hdfc_24_25.pdf"])
+        self.assertEqual(by_acct["HDFC Savings (..2333)"]["fys"], ["FY 2024-25"])
+        self.assertEqual(by_acct["HDFC Savings (..2333)"]["total_deposit"], 100000.00)
+        self.assertEqual(by_acct["SBI Current (..7666)"]["source_files"], ["sbi_24_25.pdf"])
+        self.assertEqual(by_acct["SBI Current (..7666)"]["fys"], ["FY 2024-25"])
+        self.assertEqual(by_acct["SBI Current (..7666)"]["total_deposit"], 250000.00)
+
     @unittest.skipUnless(
         (SIB_DIR / "SIB 22-23.pdf").exists() and (SIB_DIR / "SIB 23-24.pdf").exists(),
         "Requires local SIB sample PDFs outside repo",

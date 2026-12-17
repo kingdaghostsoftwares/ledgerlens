@@ -344,6 +344,23 @@ body {
   table-layout: fixed;
   border-collapse: collapse;
 }
+.data-table tfoot td {
+  background: #f1f5f9;
+  font-weight: 700;
+  border-top: 2px solid var(--border);
+  padding: 9px 10px;
+}
+.card-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.card-header-row h3 {
+  margin: 0;
+}
 .data-table.yearly-table {
   table-layout: auto;
   width: max-content;

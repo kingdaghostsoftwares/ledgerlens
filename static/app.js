@@ -643,6 +643,21 @@ function renderCashDeposits() {
   const cs = state.data.cash_summary;
   document.getElementById("inpHomeBranch").value = cs.home_branch;
 
+  document.getElementById("cashGrandTotalVal").textContent = fmtINR(cs.grand_total);
+  document.getElementById("cashGrandTotalCount").textContent = `${cs.total_count} deposits across all branches`;
+  document.getElementById("cashHomeBranchLabel").textContent = cs.home_branch;
+  document.getElementById("cashHomeTotalVal").textContent = fmtINR(cs.home_total);
+  document.getElementById("cashHomeTotalCount").textContent = `${cs.home_count} deposits`;
+  document.getElementById("cashOtherTotalVal").textContent = fmtINR(cs.other_total);
+  document.getElementById("cashOtherTotalCount").textContent = `${cs.other_count} deposits`;
+  document.getElementById("cashChargesTotalVal").textContent = fmtINR(cs.cash_handling_charges_total);
+  document.getElementById("cashChargesTotalCount").textContent = "Linked charges in scope";
+
+  document.getElementById("cashBranchSummaryTotalBadge").textContent = `${cs.total_count} deposits · ${fmtINR(cs.grand_total)}`;
+  document.getElementById("cashHomeTotalBadge").textContent = `${cs.home_count} deposits · ${fmtINR(cs.home_total)}`;
+  document.getElementById("cashOtherTotalBadge").textContent = `${cs.other_count} deposits · ${fmtINR(cs.other_total)}`;
+  document.getElementById("cashChargesTotalBadge").textContent = `Total: ${fmtINR(cs.cash_handling_charges_total)}`;
+
   const seenAccts = new Map();
   state.data.statements.forEach((s) => {
     if (!s.is_excluded && s.account_no && !seenAccts.has(s.account_no)) {
@@ -658,15 +673,40 @@ function renderCashDeposits() {
   `).join("") || `<span class="hint">Import a statement to configure per-account home branches.</span>`;
   document.getElementById("accountHomeBranchRows").innerHTML = acctHtml;
 
-  document.getElementById("cashBranchSummaryBody").innerHTML = cs.branch_summary.map((b) => `
+  document.getElementById("cashBranchSummaryBody").innerHTML = cs.branch_summary.map((b) => {
+    const acctTxt = b.account_label || b.bank_name || "—";
+    const filesTxt = (b.source_files && b.source_files.length) ? b.source_files.join(", ") : "";
+    const fyTxt = (b.fys && b.fys.length) ? b.fys.join(", ") : "";
+    const subParts = [filesTxt, fyTxt].filter(Boolean).join(" · ");
+    return `
+      <tr>
+        <td><span class="tag ${b.cash_scope === "HOME_BRANCH" ? "status-tallied" : "status-paid"}">${esc(b.cash_scope_label)}</span></td>
+        <td><strong>${esc(b.branch)}</strong></td>
+        <td>
+          <div><strong>${esc(acctTxt)}</strong></div>
+          ${subParts ? `<span class="cell-sub">${esc(subParts)}</span>` : ""}
+        </td>
+        <td class="num">${b.count}</td>
+        <td class="num"><strong>${fmtINR(b.total_deposit)}</strong></td>
+        <td class="num">${b.share_pct}%</td>
+      </tr>
+    `;
+  }).join("") || `<tr><td colspan="6" class="hint">No cash deposits in selected scope.</td></tr>`;
+
+  document.getElementById("cashBranchSummaryFoot").innerHTML = cs.branch_summary.length ? `
     <tr>
-      <td><span class="tag ${b.cash_scope === "HOME_BRANCH" ? "status-tallied" : "status-paid"}">${esc(b.cash_scope_label)}</span></td>
-      <td><strong>${esc(b.branch)}</strong></td>
-      <td class="num">${b.count}</td>
-      <td class="num"><strong>${fmtINR(b.total_deposit)}</strong></td>
-      <td class="num">${b.share_pct}%</td>
+      <td colspan="3">TOTAL CASH DEPOSITS</td>
+      <td class="num">${cs.total_count}</td>
+      <td class="num">${fmtINR(cs.grand_total)}</td>
+      <td class="num">100.0%</td>
     </tr>
-  `).join("") || `<tr><td colspan="5" class="hint">No cash deposits in selected scope.</td></tr>`;
+  ` : "";
+
+  const renderAcctCell = (t) => {
+    const acct = t.account_label || t.bank_name || t.source_file;
+    const showStmt = t.source_file && t.source_file !== acct;
+    return `<div>${esc(acct)}</div>${showStmt ? `<span class="cell-sub">${esc(t.source_file)}</span>` : ""}`;
+  };
 
   renderCashBucket(
     "CHARGES",
@@ -674,23 +714,23 @@ function renderCashDeposits() {
     "cashChargesPager",
     "cashChargesPage",
     4,
-    (t) => `<tr><td>${esc(t.date_display)}</td><td>${esc(t.account_label || t.source_file)}</td><td>${esc(t.particulars)}</td><td class="num text-red">${fmtINR(t.withdrawal)}</td></tr>`
+    (t) => `<tr><td><strong>${esc(t.date_display)}</strong><span class="cell-sub">${esc(t.fy)}</span></td><td>${renderAcctCell(t)}</td><td>${esc(t.particulars)}</td><td class="num text-red">${fmtINR(t.withdrawal)}</td></tr>`
   );
   renderCashBucket(
     "HOME_BRANCH",
     "cashHomeBody",
     "cashHomePager",
     "cashHomePage",
-    4,
-    (t) => `<tr><td>${esc(t.date_display)}</td><td>${esc(t.cash_branch)}</td><td class="num text-green"><strong>${fmtINR(t.deposit)}</strong></td><td>${esc(t.particulars)}</td></tr>`
+    5,
+    (t) => `<tr><td><strong>${esc(t.date_display)}</strong><span class="cell-sub">${esc(t.fy)}</span></td><td>${renderAcctCell(t)}</td><td>${esc(t.cash_branch || cs.home_branch)}</td><td class="num text-green"><strong>${fmtINR(t.deposit)}</strong></td><td>${esc(t.particulars)}</td></tr>`
   );
   renderCashBucket(
     "OTHER_BRANCH",
     "cashOtherBody",
     "cashOtherPager",
     "cashOtherPage",
-    4,
-    (t) => `<tr><td>${esc(t.date_display)}</td><td>${esc(t.cash_branch)}</td><td class="num text-amber"><strong>${fmtINR(t.deposit)}</strong></td><td>${esc(t.particulars)}</td></tr>`
+    5,
+    (t) => `<tr><td><strong>${esc(t.date_display)}</strong><span class="cell-sub">${esc(t.fy)}</span></td><td>${renderAcctCell(t)}</td><td>${esc(t.cash_branch)}</td><td class="num text-amber"><strong>${fmtINR(t.deposit)}</strong></td><td>${esc(t.particulars)}</td></tr>`
   );
 }
 

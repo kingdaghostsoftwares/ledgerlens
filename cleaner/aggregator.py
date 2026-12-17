@@ -420,21 +420,36 @@ def build_cash_summary(
     grand_total = home_total + other_total
     charges_total = sum((t.withdrawal for t in charges), Decimal("0.00"))
 
-    by_branch: dict[str, list[CleanedTransaction]] = defaultdict(list)
+    by_branch: dict[tuple[str, str, str], list[CleanedTransaction]] = defaultdict(list)
     for t in home_rows + other_rows:
-        by_branch[(t.cash_scope, t.cash_branch or home_branch)].append(t)
+        acct_key = t.account_no or t.account_label or t.bank_name or t.source_file
+        by_branch[(t.cash_scope, t.cash_branch or home_branch, acct_key)].append(t)
 
     branch_summary = []
-    for (scope_lbl, br_name), rows in sorted(
+    for (scope_lbl, br_name, _acct_key), rows in sorted(
         by_branch.items(), key=lambda kv: (0 if kv[0][0] == "HOME_BRANCH" else 1, -sum(x.deposit for x in kv[1]))
     ):
         sub = sum((r.deposit for r in rows), Decimal("0.00"))
         pct = float((sub / grand_total * Decimal("100")).quantize(Decimal("0.1"))) if grand_total > 0 else 0.0
+        acct_label = (
+            next((r.account_label for r in rows if r.account_label), "")
+            or next((r.bank_name for r in rows if r.bank_name), "")
+            or next((r.source_file for r in rows if r.source_file), "")
+        )
+        bank_name = next((r.bank_name for r in rows if r.bank_name), "")
+        account_no = next((r.account_no for r in rows if r.account_no), "")
+        source_files = sorted({r.source_file for r in rows if r.source_file})
+        fys = sorted({r.fy for r in rows if r.fy})
         branch_summary.append(
             {
                 "cash_scope": scope_lbl,
                 "cash_scope_label": "Home Branch" if scope_lbl == "HOME_BRANCH" else "Other Branch",
                 "branch": br_name,
+                "account_label": acct_label,
+                "bank_name": bank_name,
+                "account_no": account_no,
+                "source_files": source_files,
+                "fys": fys,
                 "count": len(rows),
                 "total_deposit": _d2f(sub),
                 "share_pct": pct,
