@@ -51,8 +51,11 @@ def _ensure_std_streams() -> None:
 
 def _find_free_port(preferred: int = 8765) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        if s.connect_ex(("127.0.0.1", preferred)) != 0:
+        try:
+            s.bind(("127.0.0.1", preferred))
             return preferred
+        except OSError:
+            pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
@@ -118,18 +121,40 @@ def main() -> None:
         data_dir=args.data_dir,
         seed_root_dir=None if (args.clean_start or is_frozen) else SEED_DIR,
         clean_start=args.clean_start or is_frozen,
+        defer_load=not args.self_test,
     )
     bottle_app = create_app(ws)
     port = _find_free_port(8765)
-    srv = make_server(
-        "127.0.0.1",
-        port,
-        bottle_app,
-        server_class=_ThreadedWSGIServer,
-        handler_class=_QuietWSGIHandler,
-    )
+    try:
+        srv = make_server(
+            "127.0.0.1",
+            port,
+            bottle_app,
+            server_class=_ThreadedWSGIServer,
+            handler_class=_QuietWSGIHandler,
+        )
+    except OSError:
+        srv = make_server(
+            "127.0.0.1",
+            0,
+            bottle_app,
+            server_class=_ThreadedWSGIServer,
+            handler_class=_QuietWSGIHandler,
+        )
+    port = int(srv.server_port)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
+
+    if not args.self_test:
+        def _warmup_workspace() -> None:
+            try:
+                ws.ensure_loaded()
+                with ws.lock:
+                    ws.get_cleaned_transactions()
+            except Exception:
+                pass
+
+        threading.Thread(target=_warmup_workspace, daemon=True).start()
 
     if args.self_test:
         exit_code = _run_self_test(port, args.self_test_out)

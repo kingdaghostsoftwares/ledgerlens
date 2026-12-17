@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -14,6 +15,7 @@ from socketserver import ThreadingMixIn
 import sys
 import threading
 import urllib.parse
+import uuid
 import webbrowser
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
@@ -45,6 +47,7 @@ from cleaner.aggregator import (
     serialize_txn,
 )
 from cleaner.classifier import CleanedTransaction, classify_transaction
+from cleaner.dedup import analyze_overlaps_and_deduplicate
 from cleaner.normalizer import (
     apply_workspace_rules,
     auto_merge_suggestions,
@@ -55,16 +58,54 @@ from cleaner.normalizer import (
     update_suggestions_after_merge,
 )
 from exporter.csv_export import export_csv_dataset
-from exporter.excel_export import export_full_workbook, export_party_workbook
-from exporter.pdf_export import export_full_pdf, export_party_pdf
-from parsers.models import ParsedStatement, PasswordRequiredError, ReconciliationReport
+from parsers.models import ParsedStatement, PasswordRequiredError, RawTransaction, ReconciliationReport
 from parsers.ocr_engine import file_sha256, release_ocr_engine, set_ocr_progress_callback
-from parsers.router import parse_any_statement, unlock_pdf_password
-from parsers.tabular import inspect_tabular_headers
 from version import get_version
 from workspace.client_manager import ClientManager
 from workspace.store import WorkspaceStore
 from workspace.vault import PasswordVault
+
+
+def parse_any_statement(*args, **kwargs):
+    from parsers.router import parse_any_statement as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def unlock_pdf_password(*args, **kwargs):
+    from parsers.router import unlock_pdf_password as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def inspect_tabular_headers(*args, **kwargs):
+    from parsers.tabular import inspect_tabular_headers as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def export_full_workbook(*args, **kwargs):
+    from exporter.excel_export import export_full_workbook as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def export_party_workbook(*args, **kwargs):
+    from exporter.excel_export import export_party_workbook as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def export_full_pdf(*args, **kwargs):
+    from exporter.pdf_export import export_full_pdf as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def export_party_pdf(*args, **kwargs):
+    from exporter.pdf_export import export_party_pdf as _impl
+
+    return _impl(*args, **kwargs)
 
 STATIC_DIR = BASE_DIR / "static"
 
@@ -114,13 +155,15 @@ def _empty_state_dict(home_branch: str = "SHILLONG") -> dict:
         "excluded_files": [],
         "tabular_mappings": {},
         "statement_opening_overrides": {},
+        "deduplicate_overlaps": True,
+        "manual_transactions": [],
     }
 
 
 class ActiveWorkspace:
     """Thread-safe active client workspace backed by ClientManager, WorkspaceStore (SQLite), and PasswordVault."""
 
-    def __init__(self, client_manager: ClientManager) -> None:
+    def __init__(self, client_manager: ClientManager, defer_load: bool = False) -> None:
         self.cm = client_manager
         self.lock = threading.Lock()
         self._progress_lock = threading.Lock()
@@ -137,10 +180,23 @@ class ActiveWorkspace:
         self.locked_files: list[str] = []
         self._base_cleaned_cache: list[CleanedTransaction] | None = None
         self._cleaned_cache: list[CleanedTransaction] | None = None
+        self._cleaned_all_cache: list[CleanedTransaction] | None = None
         self._effective_reconciliations: dict[str, ReconciliationReport] = {}
+        self._overlap_report: dict = {}
         self._suggestions_cache: list[dict] | None = None
         self._filter_options_cache: dict | None = None
-        self.load_active_client()
+        self._loaded: bool = False
+        if not defer_load:
+            self.load_active_client()
+            self._loaded = True
+
+    def ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        with self.lock:
+            if not self._loaded:
+                self.load_active_client()
+                self._loaded = True
 
     def set_import_progress(
         self,
@@ -178,14 +234,19 @@ class ActiveWorkspace:
         if full:
             self._base_cleaned_cache = None
             self._effective_reconciliations = {}
+            self._overlap_report = {}
             self._filter_options_cache = None
         self._cleaned_cache = None
+        self._cleaned_all_cache = None
         self._suggestions_cache = None
 
     def load_active_client(self) -> None:
         cid = self.cm.get_active_client_id()
         self.client_id = cid
         self.invalidate_cache(full=True)
+        self.load_errors = []
+        self.locked_files = []
+        self._loaded = True
         if not cid:
             self.profile = {}
             self.state = _empty_state_dict()
@@ -194,8 +255,6 @@ class ActiveWorkspace:
             self.vault = None
             self.store = None
             self.statements = []
-            self.load_errors = []
-            self.locked_files = []
             return
 
         _, uploads_dir, state_path, vault_path = self.cm.get_client_paths(cid)
@@ -223,9 +282,11 @@ class ActiveWorkspace:
         vault_passwords = self.vault.get_passwords() if self.vault else []
         default_home = self.state.get("home_branch") or self.profile.get("default_home_branch") or "SHILLONG"
         used_ocr = False
+        parsed_any_fresh = False
+        file_fingerprints: list[tuple[str, int, int, str]] = []
 
         def _ingest_folder(folder: Path, readonly: bool) -> None:
-            nonlocal used_ocr
+            nonlocal used_ocr, parsed_any_fresh
             if not folder.exists():
                 return
             for p in sorted(folder.iterdir()):
@@ -248,8 +309,14 @@ class ActiveWorkspace:
                         cached = self.store.get_statement_if_fresh(
                             p.name, st.st_size, st.st_mtime_ns, mhash, readonly
                         )
-                        if cached is not None:
+                        is_stale_generic_icici = (
+                            cached is not None
+                            and cached.metadata.parser_used in ("generic_pdf", "generic_pdf_ocr")
+                            and "icici" in (cached.metadata.bank_name or "").lower()
+                        )
+                        if cached is not None and cached.reconciliation.txn_count > 0 and not is_stale_generic_icici:
                             statements.append(cached)
+                            file_fingerprints.append((p.name, st.st_size, st.st_mtime_ns, mhash))
                             continue
                     parsed, _ = parse_any_statement(
                         p,
@@ -259,6 +326,7 @@ class ActiveWorkspace:
                         default_home_branch=default_home,
                         is_readonly=readonly,
                     )
+                    parsed_any_fresh = True
                     if parsed.metadata.is_ocr:
                         used_ocr = True
                     if self.store is not None:
@@ -266,6 +334,7 @@ class ActiveWorkspace:
                             parsed, file_sha256(p), st.st_size, st.st_mtime_ns, mhash
                         )
                     statements.append(parsed)
+                    file_fingerprints.append((p.name, st.st_size, st.st_mtime_ns, mhash))
                 except PasswordRequiredError:
                     locked.append(p.name)
                     errors.append(f"{p.name}: Password protected — unlock in Rules & Import")
@@ -285,7 +354,20 @@ class ActiveWorkspace:
         self.load_errors = errors
         self.locked_files = locked
         self.invalidate_cache(full=True)
-        self.run_auto_merge_90()
+        sig_payload = {
+            "files": sorted(file_fingerprints),
+            "dedup": bool(self.state.get("deduplicate_overlaps", True)),
+            "excluded": sorted(self.state.get("excluded_files") or []),
+            "holders": sorted(str(x).upper() for x in (self.profile.get("holder_aliases") or [])),
+        }
+        auto_merge_sig = hashlib.sha1(
+            json.dumps(sig_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        saved_sig = self.store.get_setting("auto_merge_sig", "") if self.store is not None else ""
+        if parsed_any_fresh or self.store is None or saved_sig != auto_merge_sig:
+            self.run_auto_merge_90()
+            if self.store is not None:
+                self.store.set_setting("auto_merge_sig", auto_merge_sig)
 
     def upsert_loaded_statement(self, parsed: ParsedStatement, file_sha: str, mapping_hash: str) -> int:
         src = parsed.metadata.source_file
@@ -306,11 +388,15 @@ class ActiveWorkspace:
         (self.state.get("tabular_mappings") or {}).pop(source_file, None)
         (self.state.get("statement_opening_overrides") or {}).pop(source_file, None)
         self.state["excluded_files"] = [x for x in (self.state.get("excluded_files") or []) if x != source_file]
+        self.state["manual_transactions"] = [
+            m for m in (self.state.get("manual_transactions") or []) if m.get("source_file") != source_file
+        ]
         self.statements = [s for s in self.statements if s.metadata.source_file != source_file]
         self.locked_files = [fn for fn in self.locked_files if fn != source_file]
         self.load_errors = [err for err in self.load_errors if not err.startswith(f"{source_file}: ")]
         # Remove orphaned overrides from in-memory state as well
         kept_ids = {t.txn_id for st in self.statements for t in st.transactions}
+        kept_ids.update(m["txn_id"] for m in (self.state.get("manual_transactions") or []) if m.get("txn_id"))
         ovs = self.state.get("txn_overrides") or {}
         for tid in list(ovs.keys()):
             if tid not in kept_ids:
@@ -339,6 +425,7 @@ class ActiveWorkspace:
         if not all_stmts:
             self._base_cleaned_cache = []
             self._effective_reconciliations = {}
+            self._overlap_report = {}
             return self._base_cleaned_cache
 
         default_home = (self.state.get("home_branch") or self.profile.get("default_home_branch") or "SHILLONG").upper()
@@ -351,53 +438,155 @@ class ActiveWorkspace:
         included_names = {st.metadata.source_file for st in included_stmts}
 
         eff_recs: dict[str, ReconciliationReport] = {}
+        rows_by_file: dict[str, list[CleanedTransaction]] = {}
         cleaned_included: list[CleanedTransaction] = []
+        txn_overrides = self.state.get("txn_overrides") or {}
+        manual_by_file: dict[str, list[dict]] = {}
+        for m_entry in (self.state.get("manual_transactions") or []):
+            sf = str(m_entry.get("source_file") or "")
+            if sf:
+                manual_by_file.setdefault(sf, []).append(m_entry)
 
         for st in all_stmts:
             st_home = acct_homes.get(st.metadata.account_no) or st.metadata.home_branch or default_home
             stmt_rows: list[CleanedTransaction] = []
-            for raw in st.transactions:
-                stmt_rows.append(
-                    classify_transaction(
+            for raw in sorted(st.transactions, key=lambda r: (r.page_no, r.row_idx)):
+                ov = txn_overrides.get(raw.txn_id)
+                eff_part = str(ov.get("particulars") or "").strip() if ov else ""
+                if eff_part and eff_part != raw.particulars:
+                    cleaned = classify_transaction(
+                        replace(raw, particulars=eff_part),
+                        home_branch=st_home,
+                        account_holder=holder_aliases,
+                        known_accounts=known_accounts,
+                    )
+                    cleaned.original_particulars = raw.particulars
+                    cleaned.is_manually_edited = True
+                else:
+                    cleaned = classify_transaction(
                         raw,
                         home_branch=st_home,
                         account_holder=holder_aliases,
                         known_accounts=known_accounts,
                     )
+                stmt_rows.append(cleaned)
+
+            for m_entry in manual_by_file.get(st.metadata.source_file, []):
+                try:
+                    m_date = datetime.strptime(str(m_entry["date"]), "%Y-%m-%d").date()
+                except Exception:
+                    continue
+                m_w = _parse_money_input(m_entry.get("withdrawal")) or Decimal("0.00")
+                m_d = _parse_money_input(m_entry.get("deposit")) or Decimal("0.00")
+                m_bal = _parse_money_input(m_entry.get("balance"))
+                m_part = str(m_entry.get("particulars") or "").strip()
+                m_tid = str(m_entry.get("txn_id") or "")
+                if not m_part or not m_tid:
+                    continue
+
+                ins_after = str(m_entry.get("insert_after_txn_id") or "").strip()
+                if ins_after == "__START__":
+                    ins_idx = 0
+                    m_page = stmt_rows[0].page_no if stmt_rows else 1
+                elif ins_after == "__END__":
+                    ins_idx = len(stmt_rows)
+                    m_page = stmt_rows[-1].page_no if stmt_rows else 1
+                elif ins_after:
+                    match_pos = next((idx for idx, r in enumerate(stmt_rows) if r.txn_id == ins_after), None)
+                    if match_pos is not None:
+                        ins_idx = match_pos + 1
+                        m_page = stmt_rows[match_pos].page_no
+                    else:
+                        last_le = max((idx for idx, r in enumerate(stmt_rows) if r.date <= m_date), default=-1)
+                        ins_idx = last_le + 1
+                        m_page = stmt_rows[last_le].page_no if last_le >= 0 else (stmt_rows[0].page_no if stmt_rows else 1)
+                else:
+                    last_le = max((idx for idx, r in enumerate(stmt_rows) if r.date <= m_date), default=-1)
+                    ins_idx = last_le + 1
+                    m_page = stmt_rows[last_le].page_no if last_le >= 0 else (stmt_rows[0].page_no if stmt_rows else 1)
+
+                m_raw = RawTransaction(
+                    txn_id=m_tid,
+                    date=m_date,
+                    particulars=m_part,
+                    chq_no=str(m_entry.get("chq_no") or "").strip(),
+                    withdrawal=m_w,
+                    deposit=m_d,
+                    balance=m_bal,
+                    balance_type=str(m_entry.get("balance_type") or "Cr"),
+                    page_no=m_page,
+                    row_idx=0,
+                    source_file=st.metadata.source_file,
+                    bank_name=st.metadata.bank_name,
+                    account_no=st.metadata.account_no,
+                    account_type=st.metadata.account_type,
+                    account_label=st.metadata.account_label,
                 )
-            eff_rep = reconcile_statement_transactions(st, stmt_rows, self.state)
+                ov_m = txn_overrides.get(m_tid)
+                eff_m_part = str(ov_m.get("particulars") or "").strip() if ov_m else ""
+                m_cleaned = classify_transaction(
+                    replace(m_raw, particulars=eff_m_part) if (eff_m_part and eff_m_part != m_part) else m_raw,
+                    home_branch=st_home,
+                    account_holder=holder_aliases,
+                    known_accounts=known_accounts,
+                )
+                m_cleaned.original_particulars = m_part
+                m_cleaned.is_manual_row = True
+                m_cleaned.is_manually_edited = True
+                if m_entry.get("party_name"):
+                    m_cleaned.raw_party = str(m_entry["party_name"]).strip().upper()
+                    m_cleaned.party_name = m_cleaned.raw_party
+                if m_entry.get("entity_group"):
+                    m_cleaned.entity_group = str(m_entry["entity_group"]).strip()
+                if m_entry.get("remark"):
+                    m_cleaned.remark = str(m_entry["remark"])
+                stmt_rows.insert(ins_idx, m_cleaned)
+
+            eff_rep = reconcile_statement_transactions(st, stmt_rows, self.state, preserve_order=True)
             eff_recs[st.metadata.source_file] = eff_rep
             if st.metadata.source_file in included_names:
+                rows_by_file[st.metadata.source_file] = stmt_rows
                 cleaned_included.extend(stmt_rows)
 
-        annotate_cts_pairs(cleaned_included)
-        detect_contra_pairs(cleaned_included)
-        cleaned_included.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
+        dedup_enabled = bool(self.state.get("deduplicate_overlaps", True))
+        self._overlap_report = analyze_overlaps_and_deduplicate(
+            included_stmts, rows_by_file, eff_recs, deduplicate_enabled=dedup_enabled
+        )
+
+        active_only = [t for t in cleaned_included if not t.is_duplicate]
+        annotate_cts_pairs(active_only)
+        detect_contra_pairs(active_only)
+        cleaned_included.sort(key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
         self._effective_reconciliations = eff_recs
         self._base_cleaned_cache = cleaned_included
         return cleaned_included
 
-    def get_cleaned_transactions(self) -> list[CleanedTransaction]:
-        if self._cleaned_cache is not None:
+    def get_cleaned_transactions(self, include_duplicates: bool = False) -> list[CleanedTransaction]:
+        if include_duplicates and self._cleaned_all_cache is not None:
+            return self._cleaned_all_cache
+        if not include_duplicates and self._cleaned_cache is not None:
             return self._cleaned_cache
+
         base = self._ensure_base_cleaned()
         if not base:
+            self._cleaned_all_cache = []
             self._cleaned_cache = []
-            return self._cleaned_cache
+            return self._cleaned_all_cache if include_duplicates else self._cleaned_cache
 
         acct_homes = self.profile.get("account_home_branches") or {}
         cloned = [replace(t) for t in base]
         apply_workspace_rules(cloned, self.state, account_home_branches=acct_homes)
-        self._cleaned_cache = cloned
-        return cloned
+        self._cleaned_all_cache = cloned
+        self._cleaned_cache = [t for t in cloned if not t.is_duplicate]
+        return self._cleaned_all_cache if include_duplicates else self._cleaned_cache
 
     def apply_alias_only_update(self, sources: list[str], canonical: str) -> None:
-        """Fast O(N) in-place update on _cleaned_cache + incremental O(N) suggestion refresh."""
-        if self._cleaned_cache is None:
+        """Fast O(N) in-place update on _cleaned_all_cache/_cleaned_cache + incremental O(N) suggestion refresh."""
+        if self._cleaned_all_cache is None or self._cleaned_cache is None:
             self.get_cleaned_transactions()
         aliases = self.state.get("aliases") or {}
         overrides = self.state.get("txn_overrides") or {}
-        for t in self._cleaned_cache or ():
+        for t in self._cleaned_all_cache or ():
             ov = overrides.get(t.txn_id)
             if ov and ov.get("party_name"):
                 t.party_name = resolve_alias(str(ov["party_name"]).strip().upper(), aliases)
@@ -446,7 +635,7 @@ class ActiveWorkspace:
 
     def get_filter_options_cached(self) -> dict:
         if self._filter_options_cache is None:
-            self._filter_options_cache = get_filter_options(self.get_cleaned_transactions())
+            self._filter_options_cache = get_filter_options(self.get_cleaned_transactions(include_duplicates=True))
         return self._filter_options_cache
 
 
@@ -471,10 +660,13 @@ def _serialize_statement(
     acct_homes: dict[str, str] | None = None,
     excluded_files: set[str] | None = None,
     eff_rec: ReconciliationReport | None = None,
+    overlap_info: dict | None = None,
 ) -> dict:
     m = st.metadata
     r = eff_rec if eff_rec is not None else st.reconciliation
     eff_home = (acct_homes or {}).get(m.account_no) or m.home_branch
+    is_excluded = m.source_file in (excluded_files or set())
+    ov = (overlap_info or {}) if not is_excluded else {}
     return {
         "source_file": m.source_file,
         "bank_name": m.bank_name,
@@ -489,7 +681,7 @@ def _serialize_statement(
         "period_to": m.period_to,
         "page_count": m.page_count,
         "is_readonly": m.is_readonly,
-        "is_excluded": m.source_file in (excluded_files or set()),
+        "is_excluded": is_excluded,
         "parser_used": m.parser_used,
         "is_ocr": m.is_ocr,
         "txn_count": r.txn_count,
@@ -503,6 +695,12 @@ def _serialize_statement(
         "is_verified": r.is_verified,
         "verification_mode": r.verification_mode,
         "balance_errors": r.balance_errors,
+        "has_overlap": bool(ov.get("has_overlap", False)),
+        "is_fully_covered": bool(ov.get("is_fully_covered", False)),
+        "covered_by_file": str(ov.get("covered_by_file") or ""),
+        "suppressed_duplicate_count": int(ov.get("suppressed_duplicate_count", 0)),
+        "matched_duplicate_count": int(ov.get("matched_duplicate_count", 0)),
+        "overlaps": list(ov.get("overlaps") or []),
         "page_checks": [
             {
                 "page_no": pc.page_no,
@@ -527,7 +725,9 @@ def _safe_upload_name(upload) -> str:
 
 def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
     all_txns = ws.get_cleaned_transactions()
+    all_with_dups = ws.get_cleaned_transactions(include_duplicates=True)
     filtered_txns = filter_transactions(all_txns, **params)
+    suppressed_duplicate_total = sum(1 for t in filter_transactions(all_with_dups, **params) if t.is_duplicate)
     filter_desc = describe_filter(**params)
     home_branch = (ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG").upper()
     party_remarks = ws.state.get("party_remarks") or {}
@@ -543,12 +743,15 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
     kpis = build_kpis(filtered_txns, party_tallies, cash_summary)
     suggestions = ws.get_merge_suggestions()
     excluded_set = set(ws.state.get("excluded_files") or [])
+    ov_per_file = (ws._overlap_report or {}).get("per_file") or {}
+    ov_pairs = (ws._overlap_report or {}).get("pairs") or []
     stmts_json = [
         _serialize_statement(
             s,
             acct_homes,
             excluded_set,
             eff_rec=ws._effective_reconciliations.get(s.metadata.source_file),
+            overlap_info=ov_per_file.get(s.metadata.source_file),
         )
         for s in ws.statements
     ]
@@ -558,7 +761,14 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
         if len(filtered_txns) == len(all_txns)
         else build_party_tallies(all_txns, party_remarks, include_transactions=False, include_period_breakdowns=False)
     )
-    audit_alerts = build_audit_alerts(all_txns, all_tallies, stmts_json, ws.locked_files)
+    audit_alerts = build_audit_alerts(
+        all_txns,
+        all_tallies,
+        stmts_json,
+        ws.locked_files,
+        overlap_pairs=ov_pairs,
+        suppressed_duplicate_total=(ws._overlap_report or {}).get("suppressed_total", 0),
+    )
     clients_list = ws.cm.list_clients()
     mismatch_total = sum(1 for t in filtered_txns if t.has_balance_mismatch)
     edited_total = sum(1 for t in filtered_txns if t.is_manually_edited)
@@ -590,6 +800,13 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
         "transaction_total": len(filtered_txns),
         "mismatch_total": mismatch_total,
         "edited_total": edited_total,
+        "suppressed_duplicate_total": suppressed_duplicate_total,
+        "deduplicate_overlaps": bool(ws.state.get("deduplicate_overlaps", True)),
+        "overlap_summary": {
+            "pair_count": len(ov_pairs),
+            "suppressed_total": (ws._overlap_report or {}).get("suppressed_total", 0),
+            "matched_total": (ws._overlap_report or {}).get("matched_total", 0),
+        },
         "merge_suggestions": suggestions,
         "rules": ws.state,
     }
@@ -601,6 +818,11 @@ def _wants_state() -> bool:
 
 def create_app(ws: ActiveWorkspace) -> Bottle:
     app = Bottle()
+
+    @app.hook("before_request")
+    def _ensure_ws_loaded():
+        if request.path.startswith("/api/"):
+            ws.ensure_loaded()
 
     @app.get("/")
     def index():
@@ -705,29 +927,36 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
     def api_transactions():
         with ws.lock:
             params = _extract_filter_params(request.query)
-            all_txns = ws.get_cleaned_transactions()
-            rows = filter_transactions(all_txns, **params)
-
             groups_raw = (request.query.get("entity_groups") or "").strip()
-            if groups_raw:
-                allowed = {g.strip().upper() for g in groups_raw.split(",") if g.strip()}
-                rows = [t for t in rows if t.entity_group in allowed]
-
+            allowed_groups = {g.strip().upper() for g in groups_raw.split(",") if g.strip()} if groups_raw else set()
             cash_scope = (request.query.get("cash_scope") or "").strip().upper()
-            if cash_scope == "HOME_BRANCH":
-                rows = [t for t in rows if t.entity_group == "CASH_HOME_BRANCH"]
-            elif cash_scope == "OTHER_BRANCH":
-                rows = [t for t in rows if t.entity_group == "CASH_OTHER_BRANCH"]
-            elif cash_scope == "CHARGES":
-                rows = [t for t in rows if t.is_cash_handling_charge]
+
+            def _apply_sub_filters(txns_list):
+                res = filter_transactions(txns_list, **params)
+                if allowed_groups:
+                    res = [t for t in res if t.entity_group in allowed_groups]
+                if cash_scope == "HOME_BRANCH":
+                    res = [t for t in res if t.entity_group == "CASH_HOME_BRANCH"]
+                elif cash_scope == "OTHER_BRANCH":
+                    res = [t for t in res if t.entity_group == "CASH_OTHER_BRANCH"]
+                elif cash_scope == "CHARGES":
+                    res = [t for t in res if t.is_cash_handling_charge]
+                return res
+
+            rows = _apply_sub_filters(ws.get_cleaned_transactions())
+            dup_scoped_rows = _apply_sub_filters(ws.get_cleaned_transactions(include_duplicates=True))
 
             scope_total = len(rows)
             mismatch_count = sum(1 for t in rows if t.has_balance_mismatch)
             edited_count = sum(1 for t in rows if t.is_manually_edited)
+            suppressed_duplicate_count = sum(1 for t in dup_scoped_rows if t.is_duplicate)
 
             mismatch_only = str(request.query.get("mismatch_only") or "").strip().lower() in ("1", "true", "yes")
             edited_only = str(request.query.get("edited_only") or "").strip().lower() in ("1", "true", "yes")
-            if mismatch_only:
+            duplicates_only = str(request.query.get("duplicates_only") or "").strip().lower() in ("1", "true", "yes")
+            if duplicates_only:
+                rows = [t for t in dup_scoped_rows if t.is_duplicate]
+            elif mismatch_only:
                 rows = [t for t in rows if t.has_balance_mismatch]
             elif edited_only:
                 rows = [t for t in rows if t.is_manually_edited]
@@ -746,6 +975,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     "scope_total": scope_total,
                     "mismatch_count": mismatch_count,
                     "edited_count": edited_count,
+                    "suppressed_duplicate_count": suppressed_duplicate_count,
                     "page": page,
                     "page_size": page_size,
                     "total_pages": total_pages,
@@ -912,12 +1142,19 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     default_home_branch=default_home,
                     is_readonly=False,
                 )
-            except PasswordRequiredError as exc:
+            except PasswordRequiredError:
+                if safe_name not in ws.locked_files:
+                    ws.locked_files.append(safe_name)
+                msg = (
+                    f"Incorrect password for {safe_name}. Try again or skip this file."
+                    if password
+                    else f"{safe_name} is password-protected. Enter its password or skip it for now."
+                )
                 ws.set_import_progress(job_id, "locked", f"{safe_name} requires a password", 100, file_name=safe_name, done=True)
                 response.content_type = "application/json; charset=utf-8"
                 return HTTPResponse(
                     status=423,
-                    body=json.dumps({"password_required": True, "file_name": safe_name, "message": str(exc)}),
+                    body=json.dumps({"password_required": True, "file_name": safe_name, "message": msg}),
                 )
             except Exception as exc:
                 ws.set_import_progress(job_id, "error", str(exc), 100, file_name=safe_name, done=True, error=str(exc))
@@ -949,12 +1186,13 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             )
             acct_homes = ws.profile.get("account_home_branches") or {}
             eff_rec = ws._effective_reconciliations.get(parsed.metadata.source_file, parsed.reconciliation)
+            ov_info = ((ws._overlap_report or {}).get("per_file") or {}).get(parsed.metadata.source_file)
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(
                 {
                     "ok": True,
                     "auto_merged_count": auto_merged,
-                    "statement": _serialize_statement(parsed, acct_homes, eff_rec=eff_rec),
+                    "statement": _serialize_statement(parsed, acct_homes, eff_rec=eff_rec, overlap_info=ov_info),
                 },
                 ensure_ascii=False,
             )
@@ -1181,7 +1419,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         is_reset = bool(data.get("reset", False))
 
         with ws.lock:
-            all_txns = ws.get_cleaned_transactions()
+            all_txns = ws.get_cleaned_transactions(include_duplicates=True)
             target_txn = next((t for t in all_txns if t.txn_id == txn_id), None)
 
             if is_reset:
@@ -1210,11 +1448,68 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             recalc_balance = bool(data.get("recalc_balance", False))
             cascade_balance = bool(data.get("cascade_balance", False))
 
+            # If editing a manually added row, update its manual_transactions record directly
+            manual_list = ws.state.setdefault("manual_transactions", [])
+            manual_entry = next((m for m in manual_list if m.get("txn_id") == txn_id), None)
+            if manual_entry is not None:
+                if "particulars" in data:
+                    part_val = str(data.get("particulars") or "").strip()
+                    if not part_val:
+                        return HTTPResponse(status=400, body=json.dumps({"error": "particulars cannot be empty"}))
+                    manual_entry["particulars"] = part_val
+                if data.get("date"):
+                    try:
+                        d_parsed = datetime.strptime(str(data["date"]).strip(), "%Y-%m-%d").date()
+                        manual_entry["date"] = d_parsed.isoformat()
+                    except ValueError:
+                        return HTTPResponse(status=400, body=json.dumps({"error": "Invalid date format (expected YYYY-MM-DD)"}))
+                if "chq_no" in data:
+                    manual_entry["chq_no"] = str(data.get("chq_no") or "").strip()
+                if txn_type or (amount_raw is not None and str(amount_raw).strip() != ""):
+                    if txn_type not in ("WITHDRAWAL", "DEPOSIT"):
+                        return HTTPResponse(status=400, body=json.dumps({"error": "txn_type must be WITHDRAWAL or DEPOSIT"}))
+                    amt_dec = _parse_money_input(amount_raw)
+                    if amt_dec is None or amt_dec < Decimal("0.00"):
+                        return HTTPResponse(status=400, body=json.dumps({"error": "Invalid amount"}))
+                    if txn_type == "DEPOSIT":
+                        manual_entry["deposit"] = str(amt_dec)
+                        manual_entry["withdrawal"] = "0.00"
+                    else:
+                        manual_entry["withdrawal"] = str(amt_dec)
+                        manual_entry["deposit"] = "0.00"
+                manual_entry["party_name"] = party_name
+                manual_entry["entity_group"] = entity_group
+                manual_entry["remark"] = remark
+                manual_entry["recalc_balance"] = True if (recalc_balance or manual_entry.get("recalc_balance", True)) else False
+                manual_entry["cascade_balance"] = cascade_balance
+                if apply_all_raw and raw_party and party_name and raw_party != party_name:
+                    ws.state.setdefault("aliases", {})[raw_party] = party_name
+                    if ws.store is not None:
+                        ws.store.upsert_aliases({raw_party: party_name})
+                if ws.store is not None:
+                    ws.store.upsert_manual_transaction(manual_entry)
+                    ws.store.set_txn_override(txn_id, None)
+                (ws.state.get("txn_overrides") or {}).pop(txn_id, None)
+                ws.invalidate_cache(full=True)
+                res = {"ok": True}
+                if include_state:
+                    res["state"] = _build_state_payload(ws, params)
+                response.content_type = "application/json; charset=utf-8"
+                return json.dumps(res, ensure_ascii=False)
+
             ov_entry: dict = {
                 "party_name": party_name,
                 "entity_group": entity_group,
                 "remark": remark,
             }
+            prev_ov = (ws.state.get("txn_overrides") or {}).get(txn_id) or {}
+            if "particulars" in data:
+                part_val = str(data.get("particulars") or "").strip()
+                orig_p = target_txn.original_particulars if target_txn else ""
+                if part_val and part_val != orig_p:
+                    ov_entry["particulars"] = part_val
+            elif prev_ov.get("particulars"):
+                ov_entry["particulars"] = prev_ov["particulars"]
 
             if txn_type or (amount_raw is not None and str(amount_raw).strip() != ""):
                 if txn_type not in ("WITHDRAWAL", "DEPOSIT"):
@@ -1262,6 +1557,132 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(res, ensure_ascii=False)
 
+    @app.get("/api/statement/rows")
+    def api_statement_rows():
+        fn = Path(str(request.query.get("file") or "")).name
+        if not fn:
+            return HTTPResponse(status=400, body=json.dumps({"error": "file is required"}))
+        with ws.lock:
+            all_txns = ws.get_cleaned_transactions(include_duplicates=True)
+            rows = [t for t in all_txns if t.source_file == fn]
+            rows.sort(key=lambda t: (t.stmt_seq, t.page_no, t.row_idx))
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(
+                {
+                    "source_file": fn,
+                    "rows": [
+                        {
+                            "txn_id": t.txn_id,
+                            "date": t.date.isoformat(),
+                            "date_display": t.date.strftime("%d-%m-%Y"),
+                            "page_no": t.page_no,
+                            "row_idx": t.row_idx,
+                            "stmt_seq": t.stmt_seq,
+                            "particulars": t.particulars,
+                            "withdrawal": float(t.withdrawal),
+                            "deposit": float(t.deposit),
+                            "balance": float(t.balance) if t.balance is not None else None,
+                            "has_balance_mismatch": t.has_balance_mismatch,
+                            "is_manual_row": t.is_manual_row,
+                        }
+                        for t in rows
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+    @app.post("/api/transaction/add")
+    def api_txn_add():
+        data = request.json or {}
+        source_file = Path(str(data.get("source_file") or "")).name
+        date_raw = str(data.get("date") or "").strip()
+        particulars = str(data.get("particulars") or "").strip()
+        txn_type = str(data.get("txn_type") or "").strip().upper()
+        amount_raw = data.get("amount")
+        if not source_file or not particulars or not date_raw:
+            return HTTPResponse(status=400, body=json.dumps({"error": "source_file, date, and particulars are required"}))
+        try:
+            txn_date = datetime.strptime(date_raw, "%Y-%m-%d").date()
+        except ValueError:
+            return HTTPResponse(status=400, body=json.dumps({"error": "Invalid date format (expected YYYY-MM-DD)"}))
+        if txn_type not in ("WITHDRAWAL", "DEPOSIT"):
+            return HTTPResponse(status=400, body=json.dumps({"error": "txn_type must be WITHDRAWAL or DEPOSIT"}))
+        amt_dec = _parse_money_input(amount_raw)
+        if amt_dec is None or amt_dec < Decimal("0.00"):
+            return HTTPResponse(status=400, body=json.dumps({"error": "Invalid amount"}))
+
+        recalc_balance = bool(data.get("recalc_balance", True))
+        bal_str: str | None = None
+        bal_type = "Cr"
+        if not recalc_balance:
+            bal_dec = _parse_money_input(data.get("balance"))
+            if bal_dec is None:
+                return HTTPResponse(status=400, body=json.dumps({"error": "Valid balance is required when auto-calculate is off"}))
+            bal_str = str(bal_dec)
+            bal_type = "Dr" if bal_dec < Decimal("0.00") else "Cr"
+
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+
+        with ws.lock:
+            target_st = next((s for s in ws.statements if s.metadata.source_file == source_file), None)
+            if target_st is None:
+                return HTTPResponse(status=404, body=json.dumps({"error": f"Statement '{source_file}' not found"}))
+
+            txn_id = f"manual_{uuid.uuid4().hex[:12]}"
+            entry = {
+                "txn_id": txn_id,
+                "source_file": source_file,
+                "date": txn_date.isoformat(),
+                "particulars": particulars,
+                "chq_no": str(data.get("chq_no") or "").strip(),
+                "withdrawal": str(amt_dec) if txn_type == "WITHDRAWAL" else "0.00",
+                "deposit": str(amt_dec) if txn_type == "DEPOSIT" else "0.00",
+                "balance": bal_str,
+                "balance_type": bal_type,
+                "page_no": 1,
+                "insert_after_txn_id": str(data.get("insert_after_txn_id") or "").strip(),
+                "party_name": str(data.get("party_name") or "").strip().upper(),
+                "entity_group": str(data.get("entity_group") or "").strip(),
+                "remark": str(data.get("remark") or "").strip(),
+                "recalc_balance": recalc_balance,
+                "cascade_balance": bool(data.get("cascade_balance", False)),
+            }
+            ws.state.setdefault("manual_transactions", []).append(entry)
+            if ws.store is not None:
+                ws.store.upsert_manual_transaction(entry)
+            ws.invalidate_cache(full=True)
+            ws.run_auto_merge_90()
+
+            res: dict = {"ok": True, "txn_id": txn_id}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.delete("/api/transaction/manual/<txn_id>")
+    def api_txn_delete_manual(txn_id):
+        tid = str(txn_id or "").strip()
+        if not tid:
+            return HTTPResponse(status=400, body=json.dumps({"error": "txn_id is required"}))
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            manual_list = ws.state.get("manual_transactions") or []
+            if not any(m.get("txn_id") == tid for m in manual_list):
+                return HTTPResponse(status=404, body=json.dumps({"error": f"Manual transaction '{tid}' not found"}))
+            ws.state["manual_transactions"] = [m for m in manual_list if m.get("txn_id") != tid]
+            (ws.state.get("txn_overrides") or {}).pop(tid, None)
+            if ws.store is not None:
+                ws.store.delete_manual_transaction(tid)
+            ws.invalidate_cache(full=True)
+
+            res: dict = {"ok": True, "deleted": tid}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
     @app.post("/api/settings/home-branch")
     def api_home_branch():
         data = request.json or {}
@@ -1283,6 +1704,24 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     ws.profile = ws.cm.update_client(ws.client_id, {"default_home_branch": branch})
                 ws.invalidate_cache(full=False)
         return {"ok": True, "home_branch": branch}
+
+    @app.post("/api/settings/dedup")
+    def api_toggle_dedup():
+        data = request.json or {}
+        enabled = bool(data.get("enabled", True))
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            ws.state["deduplicate_overlaps"] = enabled
+            if ws.store is not None:
+                ws.store.set_setting("deduplicate_overlaps", "1" if enabled else "0")
+            ws.invalidate_cache(full=True)
+            ws.run_auto_merge_90()
+            res: dict = {"ok": True, "deduplicate_overlaps": enabled}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
 
     # --- Exports (Excel, PDF, CSV) ---
     @app.get("/api/export/excel")
@@ -1392,9 +1831,10 @@ def create_workspace(
     data_dir: str | Path | None = None,
     seed_root_dir: str | Path | None = None,
     clean_start: bool = False,
+    defer_load: bool = False,
 ) -> ActiveWorkspace:
     cm = ClientManager(data_root=data_dir, seed_root_dir=seed_root_dir, clean_start=clean_start)
-    return ActiveWorkspace(cm)
+    return ActiveWorkspace(cm, defer_load=defer_load)
 
 
 def main() -> None:

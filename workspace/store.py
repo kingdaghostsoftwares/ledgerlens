@@ -18,7 +18,7 @@ from parsers.models import (
     StatementMetadata,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _dec_to_str(val: Decimal | None) -> str | None:
@@ -108,8 +108,30 @@ class WorkspaceStore:
                 amount TEXT NOT NULL DEFAULT '',
                 recalc_balance INTEGER NOT NULL DEFAULT 0,
                 cascade_balance INTEGER NOT NULL DEFAULT 0,
+                particulars TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS manual_transactions (
+                txn_id TEXT PRIMARY KEY,
+                source_file TEXT NOT NULL,
+                date TEXT NOT NULL,
+                particulars TEXT NOT NULL,
+                chq_no TEXT NOT NULL DEFAULT '',
+                withdrawal TEXT NOT NULL DEFAULT '0.00',
+                deposit TEXT NOT NULL DEFAULT '0.00',
+                balance TEXT,
+                balance_type TEXT NOT NULL DEFAULT 'Cr',
+                page_no INTEGER NOT NULL DEFAULT 1,
+                insert_after_txn_id TEXT NOT NULL DEFAULT '',
+                party_name TEXT NOT NULL DEFAULT '',
+                entity_group TEXT NOT NULL DEFAULT '',
+                remark TEXT NOT NULL DEFAULT '',
+                recalc_balance INTEGER NOT NULL DEFAULT 1,
+                cascade_balance INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_manual_txns_source ON manual_transactions(source_file);
             CREATE TABLE IF NOT EXISTS party_remarks (
                 party_name TEXT PRIMARY KEY,
                 remark TEXT NOT NULL,
@@ -161,6 +183,17 @@ class WorkspaceStore:
                     ):
                         if col_name not in existing_cols:
                             conn.execute(f"ALTER TABLE txn_overrides ADD COLUMN {col_name} {col_def}")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
+                if cur_ver < 3:
+                    existing_cols = {
+                        r["name"]
+                        for r in conn.execute("PRAGMA table_info(txn_overrides)").fetchall()
+                    }
+                    if "particulars" not in existing_cols:
+                        conn.execute("ALTER TABLE txn_overrides ADD COLUMN particulars TEXT NOT NULL DEFAULT ''")
                     conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                         (str(SCHEMA_VERSION),),
@@ -372,9 +405,11 @@ class WorkspaceStore:
                     """
                     DELETE FROM txn_overrides
                     WHERE txn_id IN (SELECT txn_id FROM raw_transactions WHERE source_file = ?)
+                       OR txn_id IN (SELECT txn_id FROM manual_transactions WHERE source_file = ?)
                     """,
-                    (source_file,),
+                    (source_file, source_file),
                 )
+                conn.execute("DELETE FROM manual_transactions WHERE source_file = ?", (source_file,))
                 conn.execute("DELETE FROM statement_opening_overrides WHERE source_file = ?", (source_file,))
                 conn.execute("DELETE FROM excluded_files WHERE source_file = ?", (source_file,))
                 conn.execute("DELETE FROM tabular_mappings WHERE source_file = ?", (source_file,))
@@ -389,6 +424,14 @@ class WorkspaceStore:
             to_delete = [r["source_file"] for r in rows if r["source_file"] not in valid_source_files]
             if to_delete:
                 with conn:
+                    conn.executemany(
+                        """
+                        DELETE FROM txn_overrides
+                        WHERE txn_id IN (SELECT txn_id FROM manual_transactions WHERE source_file = ?)
+                        """,
+                        [(fn,) for fn in to_delete],
+                    )
+                    conn.executemany("DELETE FROM manual_transactions WHERE source_file = ?", [(fn,) for fn in to_delete])
                     conn.executemany("DELETE FROM statements WHERE source_file = ?", [(fn,) for fn in to_delete])
         finally:
             conn.close()
@@ -429,6 +472,12 @@ class WorkspaceStore:
                 hb = str(data.get("home_branch") or "").strip().upper()
                 if hb:
                     conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('home_branch', ?)", (hb,))
+                if "deduplicate_overlaps" in data:
+                    dedup_val = "1" if bool(data.get("deduplicate_overlaps")) else "0"
+                    conn.execute(
+                        "INSERT OR REPLACE INTO settings(key, value) VALUES ('deduplicate_overlaps', ?)",
+                        (dedup_val,),
+                    )
 
                 aliases = data.get("aliases") or {}
                 if isinstance(aliases, dict) and aliases:
@@ -551,7 +600,7 @@ class WorkspaceStore:
             txn_overrides: dict[str, dict] = {}
             for r in conn.execute(
                 """
-                SELECT txn_id, party_name, entity_group, remark, txn_type, amount, recalc_balance, cascade_balance
+                SELECT txn_id, party_name, entity_group, remark, txn_type, amount, recalc_balance, cascade_balance, particulars
                 FROM txn_overrides
                 """
             ).fetchall():
@@ -568,7 +617,41 @@ class WorkspaceStore:
                     ov["recalc_balance"] = True
                 if r["cascade_balance"]:
                     ov["cascade_balance"] = True
+                if r["particulars"]:
+                    ov["particulars"] = r["particulars"]
                 txn_overrides[r["txn_id"]] = ov
+
+            manual_transactions = [
+                {
+                    "txn_id": r["txn_id"],
+                    "source_file": r["source_file"],
+                    "date": r["date"],
+                    "particulars": r["particulars"],
+                    "chq_no": r["chq_no"],
+                    "withdrawal": r["withdrawal"],
+                    "deposit": r["deposit"],
+                    "balance": r["balance"],
+                    "balance_type": r["balance_type"],
+                    "page_no": int(r["page_no"]),
+                    "insert_after_txn_id": r["insert_after_txn_id"],
+                    "party_name": r["party_name"],
+                    "entity_group": r["entity_group"],
+                    "remark": r["remark"],
+                    "recalc_balance": bool(r["recalc_balance"]),
+                    "cascade_balance": bool(r["cascade_balance"]),
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in conn.execute(
+                    """
+                    SELECT txn_id, source_file, date, particulars, chq_no, withdrawal, deposit,
+                           balance, balance_type, page_no, insert_after_txn_id, party_name,
+                           entity_group, remark, recalc_balance, cascade_balance, created_at, updated_at
+                    FROM manual_transactions
+                    ORDER BY created_at ASC, rowid ASC
+                    """
+                ).fetchall()
+            ]
 
             party_remarks = {
                 r["party_name"]: r["remark"]
@@ -606,7 +689,17 @@ class WorkspaceStore:
                 "excluded_files": excluded_files,
                 "tabular_mappings": tabular_mappings,
                 "statement_opening_overrides": statement_opening_overrides,
+                "deduplicate_overlaps": settings_map.get("deduplicate_overlaps", "1") != "0",
+                "manual_transactions": manual_transactions,
             }
+        finally:
+            conn.close()
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row is not None else default
         finally:
             conn.close()
 
@@ -693,8 +786,8 @@ class WorkspaceStore:
                         """
                         INSERT OR REPLACE INTO txn_overrides(
                             txn_id, party_name, entity_group, remark, txn_type, amount,
-                            recalc_balance, cascade_balance, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            recalc_balance, cascade_balance, particulars, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             txn_id,
@@ -705,9 +798,59 @@ class WorkspaceStore:
                             str(override.get("amount") or "").strip(),
                             1 if override.get("recalc_balance") else 0,
                             1 if override.get("cascade_balance") else 0,
+                            str(override.get("particulars") or "").strip(),
                             now_str,
                         ),
                     )
+        finally:
+            conn.close()
+
+    def upsert_manual_transaction(self, entry: dict) -> None:
+        now_str = _now_str()
+        created = str(entry.get("created_at") or now_str)
+        bal = entry.get("balance")
+        bal_str = None if bal in (None, "") else str(bal).strip()
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO manual_transactions(
+                        txn_id, source_file, date, particulars, chq_no, withdrawal, deposit,
+                        balance, balance_type, page_no, insert_after_txn_id, party_name,
+                        entity_group, remark, recalc_balance, cascade_balance, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(entry["txn_id"]),
+                        str(entry["source_file"]),
+                        str(entry["date"]),
+                        str(entry["particulars"]).strip(),
+                        str(entry.get("chq_no") or "").strip(),
+                        str(entry.get("withdrawal") or "0.00"),
+                        str(entry.get("deposit") or "0.00"),
+                        bal_str,
+                        str(entry.get("balance_type") or "Cr"),
+                        int(entry.get("page_no") or 1),
+                        str(entry.get("insert_after_txn_id") or ""),
+                        str(entry.get("party_name") or "").strip().upper(),
+                        str(entry.get("entity_group") or "").strip(),
+                        str(entry.get("remark") or "").strip(),
+                        1 if entry.get("recalc_balance", True) else 0,
+                        1 if entry.get("cascade_balance", False) else 0,
+                        created,
+                        now_str,
+                    ),
+                )
+        finally:
+            conn.close()
+
+    def delete_manual_transaction(self, txn_id: str) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute("DELETE FROM txn_overrides WHERE txn_id = ?", (txn_id,))
+                conn.execute("DELETE FROM manual_transactions WHERE txn_id = ?", (txn_id,))
         finally:
             conn.close()
 

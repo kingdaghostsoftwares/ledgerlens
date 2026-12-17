@@ -10,6 +10,7 @@ import re
 import pdfplumber
 from pypdf import PdfReader
 
+from .detect_utils import extract_pypdf_header_footer
 from .models import (
     ParsedStatement,
     PasswordRequiredError,
@@ -110,14 +111,27 @@ def is_sbi_pdf(pdf_path: str | Path, password: str = "", ocr_cache_dir: str | Pa
     reader = _open_unlocked_reader(pdf_path, password=password)
     if not reader.pages:
         return False
-    p0_txt = (reader.pages[0].extract_text() or "").upper()
+    p0 = reader.pages[0]
+    p0_txt = (p0.extract_text() or "").upper()
     if p0_txt.strip():
-        return "STATE BANK OF INDIA" in p0_txt or "SBIN0" in p0_txt or "SBIYA" in p0_txt or "SBIY2" in p0_txt
+        hdr_txt, ftr_txt, _ = extract_pypdf_header_footer(p0)
+        hdr_upper = hdr_txt.upper()
+        hf_upper = f"{hdr_txt}\n{ftr_txt}".upper()
+        return (
+            "STATE BANK OF INDIA" in hf_upper
+            or "SBIN0" in hf_upper
+            or "SBI.CO.IN" in hf_upper
+            or "SBIYA" in hdr_upper
+            or "SBIY2" in hdr_upper
+        )
 
     pages, _ = ocr_pdf_pages(pdf_path, password=password, cache_dir=ocr_cache_dir, scale=2.5, max_pages=1)
     if not pages:
         return False
-    joined = " ".join(b["text"] for b in pages[0]["boxes"]).upper()
+    pg0 = pages[0]
+    h = float(pg0.get("height") or 842.0)
+    hf_boxes = [b for b in pg0["boxes"] if b["y"] <= h * 0.45 or b["y"] >= h * 0.86]
+    joined = " ".join(b["text"] for b in hf_boxes).upper()
     return "STATE BANK OF INDIA" in joined or "SBIN0" in joined or ("VALUE DATE" in joined and "POST DATE" in joined)
 
 

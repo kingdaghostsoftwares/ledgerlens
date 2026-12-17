@@ -23,27 +23,30 @@ SIB_DIR = Path(__file__).resolve().parents[2] / "SIB"
 
 
 class TestExporterAndTabular(unittest.TestCase):
-    def setUp(self):
-        self.statements = [
+    @unittest.skipUnless(
+        (SIB_DIR / "SIB 22-23.pdf").exists() and (SIB_DIR / "SIB 23-24.pdf").exists(),
+        "Requires local SIB sample PDFs outside repo",
+    )
+    def test_full_7_sheet_excel_and_party_exports(self):
+        statements = [
             parse_sib_pdf(SIB_DIR / "SIB 22-23.pdf", is_readonly=True),
             parse_sib_pdf(SIB_DIR / "SIB 23-24.pdf", is_readonly=True),
         ]
-        self.txns = []
-        for st in self.statements:
+        txns = []
+        for st in statements:
             for raw in st.transactions:
-                self.txns.append(classify_transaction(raw, home_branch="SHILLONG", account_holder="BRYAN KINGSLEY KHONGDEIT"))
-        annotate_cts_pairs(self.txns)
-        self.state = dict(DEFAULT_STATE)
-        self.state["party_remarks"] = {"TEILANG PDE": "Business advance & repayment"}
-        apply_workspace_rules(self.txns, self.state)
-        self.txns.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
+                txns.append(classify_transaction(raw, home_branch="SHILLONG", account_holder="BRYAN KINGSLEY KHONGDEIT"))
+        annotate_cts_pairs(txns)
+        state = dict(DEFAULT_STATE)
+        state["party_remarks"] = {"TEILANG PDE": "Business advance & repayment"}
+        apply_workspace_rules(txns, state)
+        txns.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
 
-    def test_full_7_sheet_excel_and_party_exports(self):
         xlsx_bytes = export_full_workbook(
-            filtered_txns=self.txns,
-            all_txns=self.txns,
-            statements=self.statements,
-            state=self.state,
+            filtered_txns=txns,
+            all_txns=txns,
+            statements=statements,
+            state=state,
             filter_desc="All Years Combined",
         )
         wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
@@ -64,13 +67,13 @@ class TestExporterAndTabular(unittest.TestCase):
         self.assertEqual(ws_ledger["K135"].value, "=SUM(K5:K134)")
         self.assertEqual(ws_ledger["L135"].value, "=SUM(L5:L134)")
 
-        tallies = build_party_tallies(self.txns, self.state["party_remarks"])
+        tallies = build_party_tallies(txns, state["party_remarks"])
         teilang = next(p for p in tallies if p["party_name"] == "TEILANG PDE")
         p_bytes = export_party_workbook(teilang, "All Years Combined", group_by="month")
         p_wb = openpyxl.load_workbook(io.BytesIO(p_bytes), data_only=False)
         self.assertEqual(p_wb.sheetnames, ["Party_Summary", "Party_Ledger"])
 
-        fname, csv_bytes = export_csv_dataset("party_tally", self.txns, self.txns, self.state)
+        fname, csv_bytes = export_csv_dataset("party_tally", txns, txns, state)
         self.assertEqual(fname, "Party_Tally.csv")
         rows = list(csv.reader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
         self.assertEqual(rows[0][0], "Party Name")

@@ -37,9 +37,15 @@ const state = {
   showAllSuggestions: false,
   txnById: new Map(),
   editingTxn: null,
+  editingTxnOrig: null,
+  addTxnRows: [],
   clientModalMode: "create",
   pendingPasswordAction: null,
   uploadQueue: [],
+  uploadBatchTotal: 0,
+  uploadBatchDone: 0,
+  uploadCancelled: false,
+  uploadAbortController: null,
   isUploading: false,
 };
 
@@ -225,11 +231,13 @@ function syncFilterControls() {
   });
 }
 
-function updateTxnFilterPills(mismatchCount, editedCount) {
+function updateTxnFilterPills(mismatchCount, editedCount, duplicateCount) {
   const mBtn = document.getElementById("pillTxnMismatch");
   const eBtn = document.getElementById("pillTxnEdited");
+  const dBtn = document.getElementById("pillTxnDuplicates");
   if (mBtn) mBtn.textContent = `Mismatches Only (${mismatchCount ?? 0})`;
   if (eBtn) eBtn.textContent = `Manually Edited (${editedCount ?? 0})`;
+  if (dBtn) dBtn.textContent = `Suppressed Duplicates (${duplicateCount ?? (state.data && state.data.suppressed_duplicate_total) ?? 0})`;
   document.querySelectorAll("[data-txnfilter]").forEach((b) => {
     b.classList.toggle("active", b.dataset.txnfilter === state.txnFilter);
   });
@@ -279,7 +287,7 @@ function renderAll() {
   document.getElementById("kpiParties").textContent = k.third_party_count;
   document.getElementById("kpiUnbalanced").textContent = `${k.third_party_unbalanced_count} with net difference`;
 
-  updateTxnFilterPills(d.mismatch_total, d.edited_total);
+  updateTxnFilterPills(d.mismatch_total, d.edited_total, d.suppressed_duplicate_total);
   renderAuditStrip();
   renderActiveTab();
 
@@ -310,6 +318,12 @@ function renderAuditStrip() {
   if (aa.unverified_or_locked && aa.unverified_or_locked.length) {
     chips.push(`<button class="audit-chip chip-danger" onclick="jumpToAudit('mismatches')">Locked / Unverified Files: ${aa.unverified_or_locked.length}</button>`);
   }
+  if (aa.overlapping_statements && aa.overlapping_statements.length) {
+    const dedupOn = state.data && state.data.deduplicate_overlaps !== false;
+    const supCnt = aa.suppressed_duplicate_total || 0;
+    const suffix = dedupOn ? ` · ${supCnt} duplicate(s) suppressed` : " · dedup disabled";
+    chips.push(`<button class="audit-chip" onclick="jumpToAudit('overlaps')">Overlapping Statements: ${aa.overlapping_statements.length} pair(s)${suffix}</button>`);
+  }
   if (!chips.length) {
     strip.classList.add("hidden");
     return;
@@ -332,7 +346,7 @@ window.jumpToAudit = function (kind) {
     } else {
       switchTab("rules-import");
     }
-  } else if (kind === "files") {
+  } else if (kind === "files" || kind === "overlaps") {
     switchTab("rules-import");
   }
 };
@@ -685,13 +699,20 @@ async function renderAllTxns() {
   const extra = { page: state.txnsPage, page_size: state.txnsPageSize };
   if (state.txnFilter === "MISMATCH") extra.mismatch_only = "1";
   else if (state.txnFilter === "EDITED") extra.edited_only = "1";
+  else if (state.txnFilter === "DUPLICATES") extra.duplicates_only = "1";
 
   const data = await fetchPagedTransactions(extra);
   state.txnsPage = data.page;
-  updateTxnFilterPills(data.mismatch_count, data.edited_count);
+  updateTxnFilterPills(data.mismatch_count, data.edited_count, data.suppressed_duplicate_count);
+
+  const emptyMsg = state.txnFilter === "MISMATCH"
+    ? "No balance mismatches in this filter scope."
+    : (state.txnFilter === "DUPLICATES"
+      ? "No suppressed duplicate transactions in this filter scope."
+      : "No transactions match filter.");
 
   body.innerHTML = data.items.map((t) => {
-    const rowCls = t.has_balance_mismatch ? "row-mismatch" : "";
+    const rowCls = t.is_duplicate ? "row-duplicate" : (t.has_balance_mismatch ? "row-mismatch" : "");
     const refTxt = t.reference_no || t.chq_no;
     return `
       <tr class="${rowCls}">
@@ -709,15 +730,19 @@ async function renderAllTxns() {
         <td>
           <div>
             <strong>${esc(t.party_name)}</strong>
+            ${t.is_manual_row ? `<span class="tag badge-manual">Manual</span>` : ""}
+            ${t.is_duplicate ? `<span class="tag badge-overlap">Duplicate</span>` : ""}
             ${t.is_contra ? `<span class="tag status-received">Contra${t.contra_match_id ? " " + esc(t.contra_match_id) : ""}</span>` : ""}
             ${t.cts_pair_id ? `<span class="tag status-paid">CTS Bounce Pair</span>` : ""}
             ${t.is_manually_edited ? `<span class="tag badge-edited">Edited</span>` : ""}
             ${t.has_balance_mismatch ? `<span class="tag badge-mismatch">Mismatch</span>` : ""}
           </div>
+          ${t.is_duplicate && t.duplicate_of_file ? `<span class="cell-sub">Suppressed copy of ${esc(t.duplicate_of_file)}</span>` : ""}
           ${t.remark ? `<span class="cell-sub">Note: ${esc(t.remark)}</span>` : ""}
         </td>
         <td>
-          <div>${esc(t.particulars)}</div>
+          <div${t.original_particulars && t.original_particulars !== t.particulars ? ` title="Original: ${esc(t.original_particulars)}"` : ""}>${esc(t.particulars)}</div>
+          ${t.original_particulars && t.original_particulars !== t.particulars ? `<span class="cell-sub">Orig: ${esc(t.original_particulars)}</span>` : ""}
           ${refTxt ? `<span class="cell-sub">Ref/Chq: ${esc(refTxt)}</span>` : ""}
         </td>
         <td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td>
@@ -729,7 +754,7 @@ async function renderAllTxns() {
         <td><button class="btn btn-secondary btn-xs" onclick="openEditTxn('${esc(t.txn_id)}')">Edit</button></td>
       </tr>
     `;
-  }).join("") || `<tr><td colspan="8" class="hint" style="text-align:center;padding:24px">${state.txnFilter === "MISMATCH" ? "No balance mismatches in this filter scope." : "No transactions match filter."}</td></tr>`;
+  }).join("") || `<tr><td colspan="8" class="hint" style="text-align:center;padding:24px">${emptyMsg}</td></tr>`;
 
   renderPager("allTxnsPager", {
     page: data.page,
@@ -781,35 +806,84 @@ async function renderSelfCharges() {
   });
 }
 
+function buildStatementOverlapMessage(s, dedupEnabled) {
+  if (!s || s.is_excluded || !s.has_overlap || !s.overlaps || !s.overlaps.length) return "";
+  const parts = s.overlaps.map((ov) => {
+    if (ov.is_fully_covered) {
+      const supNote = dedupEnabled && ov.duplicate_rows_suppressed > 0
+        ? ` · ${ov.duplicate_rows_suppressed} duplicate row(s) auto-suppressed`
+        : (!dedupEnabled && ov.matched_rows_count > 0 ? ` · ${ov.matched_rows_count} duplicate row(s) not suppressed (dedup off)` : "");
+      return `Fully covered by ${ov.other_file} — safe to exclude/remove${supNote}`;
+    }
+    if (ov.covers_other) {
+      const supNote = dedupEnabled && ov.duplicate_rows_in_other > 0
+        ? ` · ${ov.duplicate_rows_in_other} duplicate row(s) auto-suppressed in ${ov.other_file}`
+        : (!dedupEnabled && ov.matched_rows_count > 0 ? ` · deduplication disabled` : "");
+      return `Covers ${ov.other_file} (${ov.overlap_from} to ${ov.overlap_to})${supNote}`;
+    }
+    if (dedupEnabled) {
+      const dupCnt = ov.duplicate_rows_suppressed > 0 ? ov.duplicate_rows_suppressed : ov.duplicate_rows_in_other;
+      return `Partial overlap with ${ov.other_file} (${ov.overlap_from} to ${ov.overlap_to}) · ${dupCnt} duplicate row(s) auto-suppressed`;
+    }
+    return `Partial overlap with ${ov.other_file} (${ov.overlap_from} to ${ov.overlap_to}) · deduplication disabled`;
+  });
+  return parts.join(" | ");
+}
+
 function renderRulesAndFiles() {
   const d = state.data;
+  const dedupEnabled = d.deduplicate_overlaps !== false;
+  const chkDedup = document.getElementById("chkDedupOverlaps");
+  if (chkDedup) chkDedup.checked = dedupEnabled;
+  const dedupHint = document.getElementById("dedupStatusHint");
+  if (dedupHint) {
+    const osum = d.overlap_summary || {};
+    if (osum.pair_count) {
+      dedupHint.textContent = dedupEnabled
+        ? `${osum.pair_count} overlapping pair(s) · ${osum.suppressed_total || 0} duplicate row(s) suppressed`
+        : `Disabled — ${osum.pair_count} overlapping pair(s) (${osum.matched_total || 0} duplicate rows included)`;
+    } else {
+      dedupHint.textContent = dedupEnabled ? "Active — no overlapping statements detected" : "Disabled";
+    }
+  }
+
   const lockBanner = document.getElementById("lockedFilesBanner");
   if (d.locked_files && d.locked_files.length) {
     lockBanner.classList.remove("hidden");
     lockBanner.innerHTML = `<strong>Locked PDF(s) Need Password:</strong> ` +
-      d.locked_files.map((fn) => `<button class="btn btn-primary btn-sm" style="margin-left:6px" onclick="promptUnlockExisting('${esc(fn)}')">Unlock ${esc(fn)}</button>`).join("");
+      d.locked_files.map((fn) => `
+        <span class="locked-file-chip">
+          <button class="btn btn-primary btn-sm" onclick="promptUnlockExisting('${esc(fn)}')">Unlock ${esc(fn)}</button>
+          <button class="btn btn-danger btn-xs" title="Remove ${esc(fn)}" onclick="confirmDeleteUploadedFile('${esc(fn)}')">✕</button>
+        </span>
+      `).join("");
   } else {
     lockBanner.classList.add("hidden");
   }
 
-  document.getElementById("loadedFilesList").innerHTML = d.statements.map((s) => `
+  document.getElementById("loadedFilesList").innerHTML = d.statements.map((s) => {
+    const ovMsg = buildStatementOverlapMessage(s, dedupEnabled);
+    return `
     <div class="file-row ${s.is_excluded ? "file-excluded" : ""}">
       <div style="min-width:0;flex:1">
         <strong>${esc(s.source_file)}</strong> — ${esc(s.account_label || s.bank_name)} (${s.txn_count} txns)
         <div class="hint">${esc(s.parser_used)}${s.is_ocr ? " • OCR" : ""} • ${esc(s.period_from)} to ${esc(s.period_to)}</div>
+        ${ovMsg ? `<div class="overlap-note">${esc(ovMsg)}</div>` : ""}
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <label class="file-toggle" title="Include or exclude this statement from tallies &amp; exports">
           <input type="checkbox" ${s.is_excluded ? "" : "checked"} onchange="toggleStatementExcluded('${esc(s.source_file)}', !this.checked)" />
           <span>${s.is_excluded ? "Excluded" : "Included"}</span>
         </label>
+        ${ovMsg ? `<span class="tag badge-overlap" title="${esc(ovMsg)}">Overlap</span>` : ""}
         <span class="tag ${s.is_excluded ? "status-excluded" : (s.is_verified ? "status-tallied" : "status-paid")}">
           ${s.is_excluded ? "Excluded" : (s.is_verified ? "Verified" : "Mismatch")}
         </span>
         ${s.is_readonly ? '<span class="tag">Source Folder</span>' : `<button class="btn btn-danger btn-sm" onclick="confirmDeleteUploadedFile('${esc(s.source_file)}')">Remove</button>`}
       </div>
     </div>
-  `).join("") || `<p class="hint">No statements imported for this client yet.</p>`;
+  `;
+  }).join("") || `<p class="hint">No statements imported for this client yet.</p>`;
 
   const vault = d.vault_entries || [];
   document.getElementById("vaultBody").innerHTML = vault.map((v) => `
@@ -1041,6 +1115,10 @@ window.promptUnlockExisting = function (fileName) {
   state.pendingPasswordAction = { type: "existing", fileName };
   document.getElementById("pwModalMsg").textContent = `"${fileName}" is password-protected. Enter its password to unlock.`;
   document.getElementById("inpPdfPassword").value = "";
+  const skipBtn = document.getElementById("btnSkipPdfPassword");
+  const cancelBtn = document.getElementById("btnCancelPdfPassword");
+  if (skipBtn) skipBtn.classList.add("hidden");
+  if (cancelBtn) cancelBtn.textContent = "Cancel";
   document.getElementById("passwordModal").classList.remove("hidden");
   document.getElementById("inpPdfPassword").focus();
 };
@@ -1086,10 +1164,37 @@ window.openEditTxn = function (txnId) {
   const t = state.txnById.get(txnId);
   if (!t) return;
   state.editingTxn = t;
+  state.editingTxnOrig = {
+    particulars: t.particulars || "",
+    party_name: t.party_name || "",
+    entity_group: t.entity_group || "",
+  };
 
   const isDep = t.deposit > 0 && Number(t.withdrawal) === 0;
   const amt = isDep ? Number(t.deposit) : Number(t.withdrawal);
-  document.getElementById("editTxnDesc").textContent = `${t.date_display} • ${t.source_file} • ${t.particulars}`;
+  document.getElementById("editTxnDesc").textContent = `${t.date_display} • ${t.source_file}${t.is_manual_row ? " • Manual Row" : ""}`;
+  document.getElementById("editTxnParticulars").value = t.particulars || "";
+
+  const origHint = document.getElementById("editTxnOrigPartHint");
+  if (!t.is_manual_row && t.original_particulars && t.original_particulars !== t.particulars) {
+    origHint.textContent = `Original parsed particulars: ${t.original_particulars}`;
+    origHint.classList.remove("hidden");
+  } else {
+    origHint.textContent = "";
+    origHint.classList.add("hidden");
+  }
+
+  const manualFields = document.getElementById("editTxnManualFields");
+  if (t.is_manual_row) {
+    manualFields.classList.remove("hidden");
+    document.getElementById("editTxnDate").value = t.date || "";
+    document.getElementById("editTxnChq").value = t.chq_no || "";
+  } else {
+    manualFields.classList.add("hidden");
+    document.getElementById("editTxnDate").value = "";
+    document.getElementById("editTxnChq").value = "";
+  }
+
   document.getElementById("editTxnType").value = isDep ? "DEPOSIT" : "WITHDRAWAL";
   document.getElementById("editTxnAmount").value = amt.toFixed(2);
   document.getElementById("editTxnCascade").checked = false;
@@ -1109,11 +1214,117 @@ window.openEditTxn = function (txnId) {
   document.getElementById("editTxnGroup").value = t.entity_group;
   document.getElementById("editTxnRemark").value = t.remark || "";
   document.getElementById("editTxnApplyAll").checked = false;
-  document.getElementById("btnResetTxnOverride").classList.toggle("hidden", !t.is_manually_edited);
+  document.getElementById("btnResetTxnOverride").classList.toggle("hidden", t.is_manual_row || !t.is_manually_edited);
+  document.getElementById("btnDeleteManualTxn").classList.toggle("hidden", !t.is_manual_row);
 
   updateEditBalancePreview();
   document.getElementById("editTxnModal").classList.remove("hidden");
 };
+
+function updateAddTxnBalancePreview() {
+  const previewEl = document.getElementById("addTxnBalPreview");
+  const posVal = document.getElementById("addTxnPosition").value;
+  const dateVal = document.getElementById("addTxnDate").value;
+  const typeVal = document.getElementById("addTxnType").value;
+  const amtNum = Number(document.getElementById("addTxnAmount").value);
+  const autoBal = document.getElementById("addTxnAutoBal").checked;
+  const rows = state.addTxnRows || [];
+
+  let prevRow = null;
+  if (posVal === "__START__") {
+    prevRow = null;
+  } else if (posVal === "__END__") {
+    prevRow = rows.length ? rows[rows.length - 1] : null;
+  } else if (posVal) {
+    prevRow = rows.find((r) => r.txn_id === posVal) || null;
+  } else if (dateVal && rows.length) {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].date <= dateVal) {
+        prevRow = rows[i];
+        break;
+      }
+    }
+  }
+
+  const prevBal = prevRow && prevRow.balance !== null && prevRow.balance !== undefined ? Number(prevRow.balance) : 0;
+  if (!autoBal) {
+    const manBal = Number(document.getElementById("addTxnBalance").value);
+    const balTxt = Number.isNaN(manBal) ? "—" : fmtINR(manBal);
+    previewEl.innerHTML = `<div><strong>Previous Row Balance:</strong> ${prevRow ? fmtINR(prevBal) : "₹0.00 (Beginning)"}</div><div><strong>Printed Balance:</strong> <strong class="text-navy">${balTxt}</strong></div>`;
+    return;
+  }
+  if (Number.isNaN(amtNum) || document.getElementById("addTxnAmount").value.trim() === "") {
+    previewEl.innerHTML = `<div><strong>Previous Row Balance:</strong> ${prevRow ? `${fmtINR(prevBal)} (${esc(prevRow.date_display)})` : "₹0.00 (Start of Statement)"}</div><div class="hint">Enter an amount to preview the auto-calculated running balance.</div>`;
+    return;
+  }
+  const newBal = typeVal === "DEPOSIT" ? (prevBal + amtNum) : (prevBal - amtNum);
+  const opSym = typeVal === "DEPOSIT" ? "+" : "−";
+  previewEl.innerHTML = `
+    <div><strong>Previous Row Balance:</strong> ${prevRow ? `${fmtINR(prevBal)} (${esc(prevRow.date_display)} · Row #${prevRow.stmt_seq})` : "₹0.00 (Start of Statement)"}</div>
+    <div><strong>Auto-Calculated Balance:</strong> ${fmtINR(prevBal)} ${opSym} ${fmtINR(amtNum)} = <strong class="text-navy">${fmtINR(newBal)}</strong> <span class="hint">(${newBal < 0 ? "Dr" : "Cr"})</span></div>
+  `;
+}
+
+async function loadAddTxnStatementRows() {
+  const sf = document.getElementById("addTxnStatement").value;
+  const posSel = document.getElementById("addTxnPosition");
+  if (!sf) {
+    state.addTxnRows = [];
+    posSel.innerHTML = `<option value="">Auto by Date</option><option value="__START__">Before Row 1</option><option value="__END__">At End</option>`;
+    updateAddTxnBalancePreview();
+    return;
+  }
+  try {
+    const res = await fetch("/api/statement/rows?file=" + encodeURIComponent(sf));
+    const data = await res.json();
+    const rows = (data && data.rows) || [];
+    state.addTxnRows = rows;
+    const opts = [
+      `<option value="">Auto by Date</option>`,
+      `<option value="__START__">Before Row 1 (Start of Statement)</option>`,
+      `<option value="__END__">At End of Statement</option>`,
+    ];
+    rows.forEach((r) => {
+      const partShort = String(r.particulars || "").slice(0, 34);
+      const mmTag = r.has_balance_mismatch ? " [MISMATCH BEFORE HERE]" : "";
+      opts.push(`<option value="${esc(r.txn_id)}">After #${r.stmt_seq} (${esc(r.date_display)}) ${esc(partShort)}${mmTag}</option>`);
+    });
+    posSel.innerHTML = opts.join("");
+    if (rows.length && !document.getElementById("addTxnDate").value) {
+      document.getElementById("addTxnDate").value = rows[rows.length - 1].date || "";
+    }
+  } catch (err) {
+    state.addTxnRows = [];
+  }
+  updateAddTxnBalancePreview();
+}
+
+function openAddTxnModal() {
+  const stmts = (state.data && state.data.statements) || [];
+  if (!stmts.length) {
+    showToast("Import a statement first before adding a missing row.");
+    return;
+  }
+  const selStmt = document.getElementById("addTxnStatement");
+  selStmt.innerHTML = stmts.map((s) => `<option value="${esc(s.source_file)}">${esc(s.source_file)} (${esc(s.account_label || s.bank_name)})</option>`).join("");
+  if (state.filter.scope === "file" && state.filter.file && stmts.some((s) => s.source_file === state.filter.file)) {
+    selStmt.value = state.filter.file;
+  }
+  document.getElementById("addTxnDate").value = "";
+  document.getElementById("addTxnType").value = "WITHDRAWAL";
+  document.getElementById("addTxnAmount").value = "";
+  document.getElementById("addTxnParticulars").value = "";
+  document.getElementById("addTxnChq").value = "";
+  document.getElementById("addTxnAutoBal").checked = true;
+  document.getElementById("addTxnBalanceWrap").classList.add("hidden");
+  document.getElementById("addTxnBalance").value = "";
+  document.getElementById("addTxnCascade").checked = false;
+  document.getElementById("addTxnParty").value = "";
+  document.getElementById("addTxnGroup").value = "";
+  document.getElementById("addTxnRemark").value = "";
+  document.getElementById("addTxnModal").classList.remove("hidden");
+  loadAddTxnStatementRows();
+}
 
 async function savePartyRemark(party, remark) {
   await fetch("/api/party/remark", {
@@ -1147,6 +1358,61 @@ function updateUploadProgressUI({ title, detail, percent, visible = true }) {
   document.getElementById("uploadProgressBar").style.width = `${pct}%`;
 }
 
+function resetUploadState({ refresh = false } = {}) {
+  state.uploadCancelled = true;
+  if (state.uploadAbortController) {
+    try { state.uploadAbortController.abort(); } catch (_) {}
+    state.uploadAbortController = null;
+  }
+  state.uploadQueue = [];
+  state.pendingPasswordAction = null;
+  state.uploadBatchTotal = 0;
+  state.uploadBatchDone = 0;
+  state.isUploading = false;
+  const pwModal = document.getElementById("passwordModal");
+  if (pwModal) pwModal.classList.add("hidden");
+  updateUploadProgressUI({ visible: false });
+  const triggerBtn = document.getElementById("btnTriggerUpload");
+  if (triggerBtn) {
+    triggerBtn.disabled = false;
+    triggerBtn.textContent = "Choose Statement File(s)";
+  }
+  if (refresh) fetchState();
+}
+
+async function skipCurrentLockedUpload() {
+  const act = state.pendingPasswordAction;
+  if (!act || act.type !== "upload") {
+    const pwModal = document.getElementById("passwordModal");
+    if (pwModal) pwModal.classList.add("hidden");
+    state.pendingPasswordAction = null;
+    return;
+  }
+  const skippedName = act.file ? act.file.name : (state.uploadQueue[0] ? state.uploadQueue[0].name : "file");
+  if (state.uploadQueue.length) state.uploadQueue.shift();
+  state.uploadBatchDone += 1;
+  state.pendingPasswordAction = null;
+  document.getElementById("passwordModal").classList.add("hidden");
+  showToast(`Skipped ${skippedName} — you can unlock or remove it later from Locked PDF(s)`);
+  if (state.uploadQueue.length) {
+    await processUploadQueue();
+  } else {
+    resetUploadState({ refresh: true });
+  }
+}
+
+function cancelPasswordPrompt() {
+  const act = state.pendingPasswordAction;
+  if (act && act.type === "upload") {
+    resetUploadState({ refresh: true });
+    showToast("Import cancelled (already imported files were kept)");
+    return;
+  }
+  state.pendingPasswordAction = null;
+  const pwModal = document.getElementById("passwordModal");
+  if (pwModal) pwModal.classList.add("hidden");
+}
+
 async function uploadPdfWithOptionalPassword(file, password = "", savePassword = false, forceDup = false, fileIdx = 1, totalFiles = 1) {
   const jobId = "job_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
   const fd = new FormData();
@@ -1168,6 +1434,7 @@ async function uploadPdfWithOptionalPassword(file, password = "", savePassword =
       const pr = await fetch("/api/upload/progress/" + encodeURIComponent(jobId));
       if (!pr.ok) return;
       const info = await pr.json();
+      if (state.pendingPasswordAction && state.pendingPasswordAction.type === "upload") return;
       updateUploadProgressUI({
         title: `Importing ${fileIdx} of ${totalFiles}: ${file.name}`,
         detail: info.detail || "Processing...",
@@ -1179,11 +1446,22 @@ async function uploadPdfWithOptionalPassword(file, password = "", savePassword =
 
   let res;
   let data;
+  state.uploadAbortController = new AbortController();
   try {
-    res = await fetch("/api/upload", { method: "POST", body: fd });
+    res = await fetch("/api/upload", { method: "POST", body: fd, signal: state.uploadAbortController.signal });
     data = await res.json();
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      return "cancelled";
+    }
+    throw err;
   } finally {
+    state.uploadAbortController = null;
     clearInterval(pollTimer);
+  }
+
+  if (state.uploadCancelled) {
+    return "cancelled";
   }
 
   if (res.status === 409 && data.duplicate) {
@@ -1201,8 +1479,22 @@ async function uploadPdfWithOptionalPassword(file, password = "", savePassword =
 
   if (res.status === 423 && data.password_required) {
     state.pendingPasswordAction = { type: "upload", file, fileIdx, totalFiles };
+    updateUploadProgressUI({
+      title: `Paused on ${fileIdx} of ${totalFiles}: ${file.name}`,
+      detail: "Waiting for password — enter password, skip file, or cancel import.",
+      percent: 100,
+      visible: true,
+    });
     document.getElementById("pwModalMsg").textContent = data.message || `"${file.name}" requires a password.`;
     document.getElementById("inpPdfPassword").value = "";
+    const skipBtn = document.getElementById("btnSkipPdfPassword");
+    const cancelBtn = document.getElementById("btnCancelPdfPassword");
+    if (skipBtn) {
+      const rem = Math.max(0, state.uploadQueue.length - 1);
+      skipBtn.textContent = rem > 0 ? `Skip This File (${rem} left)` : "Skip This File";
+      skipBtn.classList.remove("hidden");
+    }
+    if (cancelBtn) cancelBtn.textContent = "Cancel Import";
     document.getElementById("passwordModal").classList.remove("hidden");
     document.getElementById("inpPdfPassword").focus();
     return "waiting_password";
@@ -1227,28 +1519,30 @@ async function uploadPdfWithOptionalPassword(file, password = "", savePassword =
 async function processUploadQueue() {
   if (state.isUploading) return;
   state.isUploading = true;
+  state.uploadCancelled = false;
   const triggerBtn = document.getElementById("btnTriggerUpload");
   if (triggerBtn) {
     triggerBtn.disabled = true;
     triggerBtn.textContent = "Importing...";
   }
-  const total = state.uploadQueue.length;
-  let idx = 0;
   try {
-    while (state.uploadQueue.length) {
-      idx += 1;
+    while (state.uploadQueue.length && !state.uploadCancelled) {
+      const fileIdx = state.uploadBatchDone + 1;
+      const total = Math.max(state.uploadBatchTotal, fileIdx);
       const file = state.uploadQueue[0];
       const ext = file.name.split(".").pop().toLowerCase();
       if (ext === "pdf") {
-        const outcome = await uploadPdfWithOptionalPassword(file, "", false, false, idx, Math.max(total, idx));
-        if (outcome === "waiting_password") {
+        const outcome = await uploadPdfWithOptionalPassword(file, "", false, false, fileIdx, total);
+        if (outcome === "waiting_password" || outcome === "cancelled") {
           return;
         }
         state.uploadQueue.shift();
+        state.uploadBatchDone += 1;
       } else {
         state.uploadQueue.shift();
+        state.uploadBatchDone += 1;
         updateUploadProgressUI({
-          title: `Inspecting ${idx} of ${Math.max(total, idx)}: ${file.name}`,
+          title: `Inspecting ${fileIdx} of ${total}: ${file.name}`,
           detail: "Detecting spreadsheet columns...",
           percent: 35,
           visible: true,
@@ -1259,29 +1553,69 @@ async function processUploadQueue() {
         const info = await res.json();
         if (!res.ok) {
           showToast(info.error || "Could not inspect " + file.name);
+        } else if (info.auto_detected) {
+          const meta = info.detected_metadata || {};
+          updateUploadProgressUI({
+            title: `Importing ${fileIdx} of ${total}: ${file.name}`,
+            detail: `Auto-detected ${meta.bank_name || "bank"} statement...`,
+            percent: 65,
+            visible: true,
+          });
+          const ufd = new FormData();
+          ufd.append("file", file);
+          ufd.append("mapping", JSON.stringify({
+            header_row_index: info.header_row_index,
+            column_map: info.suggested_mapping,
+            bank_name: meta.bank_name || "Imported Statement",
+            account_no: meta.account_no || "",
+            account_type: meta.account_type || "UNKNOWN",
+          }));
+          const uRes = await fetch("/api/upload", { method: "POST", body: ufd });
+          const uData = await uRes.json();
+          if (!uRes.ok) {
+            showToast(uData.error || "Import failed for " + file.name);
+          } else {
+            showToast(`Imported ${file.name} (${meta.bank_name || "Statement"})`);
+          }
         } else {
           openMappingModal(file, info);
         }
       }
     }
+  } catch (err) {
+    showToast("Import error: " + ((err && err.message) || "failed"));
+    state.uploadQueue = [];
+    state.pendingPasswordAction = null;
   } finally {
     state.isUploading = false;
-    if (triggerBtn) {
+    if (!state.pendingPasswordAction && triggerBtn) {
       triggerBtn.disabled = false;
       triggerBtn.textContent = "Choose Statement File(s)";
     }
-    if (!state.uploadQueue.length) {
+    if (!state.pendingPasswordAction) {
+      state.uploadBatchTotal = 0;
+      state.uploadBatchDone = 0;
       updateUploadProgressUI({ visible: false });
     }
   }
-  fetchState();
+  if (!state.pendingPasswordAction && !state.uploadCancelled) {
+    fetchState();
+  }
 }
 
 function enqueueFiles(fileList) {
   const arr = Array.from(fileList || []);
   if (!arr.length) return;
+  if (!state.isUploading && !state.pendingPasswordAction && state.uploadQueue.length === 0) {
+    state.uploadBatchTotal = 0;
+    state.uploadBatchDone = 0;
+    state.uploadCancelled = false;
+  }
+  state.uploadBatchTotal += arr.length;
   state.uploadQueue.push(...arr);
-  processUploadQueue();
+  if (!state.pendingPasswordAction) {
+    processUploadQueue();
+  }
 }
 
 function openMappingModal(file, info) {
@@ -1299,6 +1633,7 @@ function openMappingModal(file, info) {
     `<option value="">-- None --</option>` +
     info.headers.map((h, i) => `<option value="${i}" ${selectedIdx === i ? "selected" : ""}>${esc(h || "Col " + (i + 1))}</option>`).join("");
 
+  const meta = info.detected_metadata || {};
   const body = document.getElementById("mapModalBody");
   body.innerHTML = `
     <p><strong>${esc(file.name)}</strong> (detected header row #${info.header_row_index + 1})</p>
@@ -1309,10 +1644,10 @@ function openMappingModal(file, info) {
       `).join("")}
     </div>
     <div class="two-col" style="margin-bottom:12px">
-      <div><label><strong>Bank Name:</strong></label><input id="inpMapBankName" class="control" value="Imported Statement" style="width:100%;margin-top:4px" /></div>
+      <div><label><strong>Bank Name:</strong></label><input id="inpMapBankName" class="control" value="${esc(meta.bank_name || "Imported Statement")}" style="width:100%;margin-top:4px" /></div>
       <div><label><strong>Account Type:</strong></label>
         <select id="inpMapAcctType" class="control" style="width:100%;margin-top:4px">
-          <option value="SAVINGS">Savings</option><option value="CURRENT">Current</option><option value="CC">CC</option><option value="OD">OD</option>
+          <option value="SAVINGS" ${meta.account_type === "SAVINGS" ? "selected" : ""}>Savings</option><option value="CURRENT" ${meta.account_type === "CURRENT" ? "selected" : ""}>Current</option><option value="CC" ${meta.account_type === "CC" ? "selected" : ""}>CC</option><option value="OD" ${meta.account_type === "OD" ? "selected" : ""}>OD</option>
         </select>
       </div>
     </div>
@@ -1483,29 +1818,61 @@ document.addEventListener("DOMContentLoaded", () => {
     fetchState();
   });
 
-  // PDF Password Submit
-  document.getElementById("btnSubmitPdfPassword").addEventListener("click", async () => {
+  // PDF Password Submit, Skip, Cancel & Enter-key handling
+  const submitPwBtn = document.getElementById("btnSubmitPdfPassword");
+  submitPwBtn.addEventListener("click", async () => {
     const pw = document.getElementById("inpPdfPassword").value;
     const savePw = document.getElementById("chkSavePdfPassword").checked;
     const act = state.pendingPasswordAction;
     if (!act || !pw) return;
-    if (act.type === "upload") {
-      const outcome = await uploadPdfWithOptionalPassword(act.file, pw, savePw, false, act.fileIdx || 1, act.totalFiles || 1);
-      if (outcome !== "waiting_password") {
-        state.uploadQueue.shift();
-        await processUploadQueue();
+    submitPwBtn.disabled = true;
+    try {
+      if (act.type === "upload") {
+        const outcome = await uploadPdfWithOptionalPassword(act.file, pw, savePw, false, act.fileIdx || 1, act.totalFiles || 1);
+        if (outcome !== "waiting_password" && outcome !== "cancelled") {
+          state.uploadQueue.shift();
+          state.uploadBatchDone += 1;
+          state.pendingPasswordAction = null;
+          if (state.uploadQueue.length) {
+            await processUploadQueue();
+          } else {
+            resetUploadState({ refresh: true });
+          }
+        }
+      } else if (act.type === "existing") {
+        const res = await fetch("/api/files/unlock", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file_name: act.fileName, password: pw, save_password: savePw }),
+        });
+        if (!res.ok) {
+          showToast("Incorrect password. Please try again.");
+          document.getElementById("inpPdfPassword").value = "";
+          document.getElementById("inpPdfPassword").focus();
+          return;
+        }
+        state.pendingPasswordAction = null;
+        document.getElementById("passwordModal").classList.add("hidden");
+        showToast("Unlocked " + act.fileName);
+        fetchState();
       }
-    } else if (act.type === "existing") {
-      const res = await fetch("/api/files/unlock", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file_name: act.fileName, password: pw, save_password: savePw }),
-      });
-      if (!res.ok) return showToast("Incorrect password. Please try again.");
-      document.getElementById("passwordModal").classList.add("hidden");
-      showToast("Unlocked " + act.fileName);
-      fetchState();
+    } catch (err) {
+      showToast("Unlock failed: " + ((err && err.message) || "error"));
+    } finally {
+      submitPwBtn.disabled = false;
     }
+  });
+  document.getElementById("inpPdfPassword").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitPwBtn.click();
+    }
+  });
+  document.getElementById("btnSkipPdfPassword").addEventListener("click", () => { skipCurrentLockedUpload(); });
+  document.getElementById("btnCancelPdfPassword").addEventListener("click", () => { cancelPasswordPrompt(); });
+  document.getElementById("btnCancelUpload").addEventListener("click", () => {
+    resetUploadState({ refresh: true });
+    showToast("Import cancelled");
   });
 
   // Scope & Filter controls
@@ -1639,7 +2006,10 @@ document.addEventListener("DOMContentLoaded", () => {
         closePartyDrawer();
         return;
       }
-      if (m.id === "passwordModal") state.uploadQueue = [];
+      if (m.id === "passwordModal") {
+        cancelPasswordPrompt();
+        return;
+      }
       m.classList.add("hidden");
     });
   });
@@ -1765,6 +2135,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const errCount = (s.balance_errors && s.balance_errors.length) || 0;
       const statusCls = s.is_excluded ? "status-excluded" : (s.is_verified ? "status-tallied" : "badge-mismatch");
       const statusTxt = s.is_excluded ? "EXCLUDED" : (s.is_verified ? "100% VERIFIED" : `MISMATCH${errCount ? ` (${errCount})` : ""}`);
+      const ovMsg = buildStatementOverlapMessage(s, state.data && state.data.deduplicate_overlaps !== false);
       const sortedPages = (s.page_checks || []).slice().sort((a, b) => {
         if (Boolean(a.ok) !== Boolean(b.ok)) return a.ok ? 1 : -1;
         return Number(a.page_no) - Number(b.page_no);
@@ -1778,11 +2149,13 @@ document.addEventListener("DOMContentLoaded", () => {
               <span class="hint">(${esc(s.account_label || s.bank_name)} • ${s.txn_count} txns)</span>
             </span>
             <span class="verify-card-actions">
+              ${ovMsg ? `<span class="tag badge-overlap" title="${esc(ovMsg)}">Overlap</span>` : ""}
               <span class="tag ${statusCls}">${esc(statusTxt)}</span>
               ${isMismatch ? `<button type="button" class="btn btn-primary btn-xs" data-jump-file="${esc(s.source_file)}">Review Mismatches →</button>` : ""}
             </span>
           </summary>
           <div class="verify-card-body">
+            ${ovMsg ? `<div class="overlap-note" style="margin:0 0 8px">${esc(ovMsg)}</div>` : ""}
             <p class="hint" style="margin-top:0">${esc(s.verification_mode)} • Withdrawals: ${fmtINR(s.computed_withdrawals)} (Printed: ${fmtINR(s.expected_withdrawals)}) • Deposits: ${fmtINR(s.computed_deposits)} (Printed: ${fmtINR(s.expected_deposits)}) • Closing: ${fmtINR(s.closing_balance)}</p>
             ${errCount ? `<div class="suggestions-banner" style="background:var(--red-bg);border-color:var(--red-border);color:var(--red);margin:8px 0"><strong>Balance Mismatch Details (${errCount}):</strong><ul style="margin:4px 0 0;padding-left:18px">${s.balance_errors.slice(0, 10).map((e) => `<li>${esc(e)}</li>`).join("")}</ul></div>` : ""}
             ${sortedPages.length ? `<table class="data-table"><colgroup><col style="width:12%"/><col style="width:15%"/><col style="width:15%"/><col style="width:15%"/><col style="width:15%"/><col style="width:18%"/><col style="width:10%"/></colgroup><thead><tr><th>Page</th><th class="num">Computed W</th><th class="num">Printed W</th><th class="num">Computed D</th><th class="num">Printed D</th><th class="num">Closing Bal</th><th>Status</th></tr></thead><tbody>` +
@@ -1809,15 +2182,29 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnSaveTxnOverride").addEventListener("click", async () => {
     const t = state.editingTxn;
     if (!t) return;
+    const particularsVal = document.getElementById("editTxnParticulars").value.trim();
+    if (!particularsVal) {
+      return showToast("Particulars / description cannot be empty");
+    }
     const amtRaw = document.getElementById("editTxnAmount").value.trim();
     if (amtRaw === "" || Number(amtRaw) < 0 || Number.isNaN(Number(amtRaw))) {
       return showToast("Enter a valid non-negative amount");
     }
+
+    const orig = state.editingTxnOrig || {};
+    const particularsChanged = particularsVal !== (orig.particulars || "");
+    const partyInput = document.getElementById("editTxnParty").value.trim();
+    const groupInput = document.getElementById("editTxnGroup").value;
+    const existingOv = (state.data && state.data.rules && state.data.rules.txn_overrides && state.data.rules.txn_overrides[t.txn_id]) || null;
+    const partyChanged = partyInput.toUpperCase() !== String(orig.party_name || "").toUpperCase();
+    const groupChanged = groupInput !== (orig.entity_group || "");
+
     const payload = {
       txn_id: t.txn_id,
       raw_party: t.raw_party,
-      party_name: document.getElementById("editTxnParty").value,
-      entity_group: document.getElementById("editTxnGroup").value,
+      particulars: particularsVal,
+      party_name: (!particularsChanged || partyChanged || (existingOv && existingOv.party_name)) ? partyInput : "",
+      entity_group: (!particularsChanged || groupChanged || (existingOv && existingOv.entity_group)) ? groupInput : "",
       remark: document.getElementById("editTxnRemark").value,
       apply_to_all_raw: document.getElementById("editTxnApplyAll").checked,
       txn_type: document.getElementById("editTxnType").value,
@@ -1825,6 +2212,12 @@ document.addEventListener("DOMContentLoaded", () => {
       recalc_balance: true,
       cascade_balance: document.getElementById("editTxnCascade").checked,
     };
+    if (t.is_manual_row) {
+      const dateVal = document.getElementById("editTxnDate").value.trim();
+      if (!dateVal) return showToast("Date is required");
+      payload.date = dateVal;
+      payload.chq_no = document.getElementById("editTxnChq").value.trim();
+    }
     if (t.is_first_row_in_statement) {
       payload.opening_balance = document.getElementById("editTxnOpening").value.trim();
     }
@@ -1858,7 +2251,117 @@ document.addEventListener("DOMContentLoaded", () => {
     else fetchState();
   });
 
-  // Multi-file Drag & Drop + File Picker
+  document.getElementById("btnDeleteManualTxn").addEventListener("click", async () => {
+    const t = state.editingTxn;
+    if (!t || !t.is_manual_row) return;
+    const ok = await askConfirm(
+      "Delete Manual Transaction?",
+      `Remove this manually added row (${t.date_display} • ${t.particulars}) from ${t.source_file}?`,
+      "Delete Row"
+    );
+    if (!ok) return;
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/transaction/manual/" + encodeURIComponent(t.txn_id) + "?" + qs, {
+      method: "DELETE",
+    });
+    const out = await res.json();
+    if (!res.ok) return showToast(out.error || "Failed to delete manual row");
+    document.getElementById("editTxnModal").classList.add("hidden");
+    showToast("Deleted manual transaction");
+    if (out.state) applyStatePayload(out.state);
+    else fetchState();
+  });
+
+  // Add Missing Transaction Modal listeners
+  const btnOpenAdd = document.getElementById("btnOpenAddTxn");
+  if (btnOpenAdd) btnOpenAdd.addEventListener("click", openAddTxnModal);
+  const selAddStmt = document.getElementById("addTxnStatement");
+  if (selAddStmt) selAddStmt.addEventListener("change", loadAddTxnStatementRows);
+  const chkAddAutoBal = document.getElementById("addTxnAutoBal");
+  if (chkAddAutoBal) {
+    chkAddAutoBal.addEventListener("change", (e) => {
+      document.getElementById("addTxnBalanceWrap").classList.toggle("hidden", !!e.target.checked);
+      updateAddTxnBalancePreview();
+    });
+  }
+  ["addTxnDate", "addTxnPosition", "addTxnType", "addTxnAmount", "addTxnBalance"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener("input", updateAddTxnBalancePreview);
+      el.addEventListener("change", updateAddTxnBalancePreview);
+    }
+  });
+  const btnSaveAdd = document.getElementById("btnSaveAddTxn");
+  if (btnSaveAdd) {
+    btnSaveAdd.addEventListener("click", async () => {
+      const sourceFile = document.getElementById("addTxnStatement").value;
+      const dateVal = document.getElementById("addTxnDate").value.trim();
+      const particulars = document.getElementById("addTxnParticulars").value.trim();
+      const amtRaw = document.getElementById("addTxnAmount").value.trim();
+      const autoBal = document.getElementById("addTxnAutoBal").checked;
+      const balRaw = document.getElementById("addTxnBalance").value.trim();
+
+      if (!sourceFile) return showToast("Select a statement file");
+      if (!dateVal) return showToast("Enter transaction date");
+      if (!particulars) return showToast("Enter particulars / description");
+      if (amtRaw === "" || Number(amtRaw) < 0 || Number.isNaN(Number(amtRaw))) {
+        return showToast("Enter a valid non-negative amount");
+      }
+      if (!autoBal && (balRaw === "" || Number.isNaN(Number(balRaw)))) {
+        return showToast("Enter printed balance or enable auto-calculate");
+      }
+
+      const payload = {
+        source_file: sourceFile,
+        date: dateVal,
+        insert_after_txn_id: document.getElementById("addTxnPosition").value,
+        txn_type: document.getElementById("addTxnType").value,
+        amount: amtRaw,
+        particulars,
+        chq_no: document.getElementById("addTxnChq").value.trim(),
+        recalc_balance: autoBal,
+        balance: autoBal ? null : balRaw,
+        cascade_balance: document.getElementById("addTxnCascade").checked,
+        party_name: document.getElementById("addTxnParty").value.trim(),
+        entity_group: document.getElementById("addTxnGroup").value,
+        remark: document.getElementById("addTxnRemark").value.trim(),
+      };
+      const qs = buildFilterQuery() + "&include_state=1";
+      const res = await fetch("/api/transaction/add?" + qs, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const out = await res.json();
+      if (!res.ok) return showToast(out.error || "Failed to add transaction");
+      document.getElementById("addTxnModal").classList.add("hidden");
+      showToast("Added missing transaction row");
+      if (out.state) applyStatePayload(out.state);
+      else fetchState();
+    });
+  }
+
+  // Multi-file Drag & Drop + File Picker + Overlap Deduplication Toggle
+  const chkDedup = document.getElementById("chkDedupOverlaps");
+  if (chkDedup) {
+    chkDedup.addEventListener("change", async (e) => {
+      const enabled = !!e.target.checked;
+      const qs = buildFilterQuery() + "&include_state=1";
+      const res = await fetch("/api/settings/dedup?" + qs, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        showToast(out.error || "Failed to update deduplication setting");
+        return;
+      }
+      showToast(enabled ? "Cross-statement deduplication enabled" : "Cross-statement deduplication disabled");
+      if (out.state) applyStatePayload(out.state);
+      else fetchState();
+    });
+  }
   document.getElementById("btnOpenUpload").addEventListener("click", () => switchTab("rules-import"));
   document.getElementById("btnTriggerUpload").addEventListener("click", () => document.getElementById("fileInput").click());
   document.getElementById("fileInput").addEventListener("change", (e) => {
@@ -1878,7 +2381,10 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".modal-close").forEach((b) => {
     b.addEventListener("click", () => {
       const m = b.closest(".modal");
-      if (m && m.id === "passwordModal") state.uploadQueue = [];
+      if (m && m.id === "passwordModal") {
+        cancelPasswordPrompt();
+        return;
+      }
       if (m) m.classList.add("hidden");
     });
   });
@@ -1888,6 +2394,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (e.key === "Escape") {
       document.querySelectorAll(".modal:not(.hidden)").forEach((m) => {
         if (m.id === "clientModal" && state.data && state.data.needs_onboarding) return;
+        if (m.id === "passwordModal") {
+          cancelPasswordPrompt();
+          return;
+        }
         m.classList.add("hidden");
       });
       closePartyDrawer();

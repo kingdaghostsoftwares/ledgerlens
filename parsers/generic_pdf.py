@@ -179,9 +179,9 @@ def parse_generic_pdf(
                 for w in line:
                     wl = w["text"].lower()
                     cx = (w["x"] + w["x2"]) / 2.0
-                    if any(k in wl for k in ("debit", "withdrawal", "dr")):
+                    if any(k in wl for k in ("debit", "withdrawal")) or wl in ("dr", "dr."):
                         col_wd_x = cx
-                    elif any(k in wl for k in ("credit", "deposit", "cr")):
+                    elif any(k in wl for k in ("credit", "deposit")) or wl in ("cr", "cr."):
                         col_dep_x = cx
                     elif "balance" in wl:
                         col_bal_x = cx
@@ -220,7 +220,25 @@ def parse_generic_pdf(
             dep = Decimal("0.00")
 
             if len(num_toks) >= 2:
-                bal, btype = _parse_bal(num_toks[-1]["text"])
+                bal_tok = num_toks[-1]
+                bal_str = bal_tok["text"].strip()
+                suffix_word = None
+                for w in chunk:
+                    if w is bal_tok:
+                        continue
+                    wt = w["text"].strip()
+                    if wt.upper() in ("DR", "CR") and abs(w["y"] - bal_tok["y"]) <= 4.5 and w["x"] > bal_tok["x2"] - 2.0:
+                        bal_str = f"{bal_str} {wt}"
+                        suffix_word = w
+                        break
+                if suffix_word is not None:
+                    part_words = [
+                        w["text"]
+                        for w in chunk
+                        if w not in num_toks and w is not suffix_word and not DATE_TOKEN_RE.match(w["text"].strip())
+                    ]
+                    particulars = re.sub(r"\s+", " ", " ".join(part_words)).strip()
+                bal, btype = _parse_bal(bal_str)
                 amt_tok = num_toks[-2]
                 amt = _to_dec(amt_tok["text"])
                 prev_bal = transactions[-1].balance if transactions else None

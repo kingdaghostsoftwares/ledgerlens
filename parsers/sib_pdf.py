@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from pypdf import PdfReader
 
+from .detect_utils import extract_pypdf_header_footer
 from .models import (
     PageCheck,
     ParsedStatement,
@@ -69,13 +70,19 @@ def is_sib_pdf(pdf_path: str | Path, password: str = "") -> bool:
         reader = _open_sib_reader(pdf_path, password=password)
         if not reader.pages:
             return False
-        text = reader.pages[0].extract_text() or ""
-        upper = text.upper()
+        p0 = reader.pages[0]
+        hdr_txt, ftr_txt, _ = extract_pypdf_header_footer(p0)
+        hf_upper = f"{hdr_txt}\n{ftr_txt}".upper()
+        if "FEDERAL BANK" in hf_upper or "FDRL0" in hf_upper:
+            return False
+        if "SOUTH INDIAN BANK" in hf_upper or "SOUTHINDIANBANK" in hf_upper or "SIBL0" in hf_upper:
+            return True
+        full_upper = (p0.extract_text() or "").upper()
+        hdr_upper = hdr_txt.upper()
         return (
-            "SIBL0" in upper
-            or "SOUTH INDIAN BANK" in upper
-            or "SOUTHINDIANBANK" in upper
-            or ("STATEMENT OF ACCOUNT FOR THE PERIOD" in upper and "PARTICULARS" in upper)
+            "STATEMENT OF ACCOUNT FOR THE PERIOD FROM" in hdr_upper
+            and "A/C NO" in hdr_upper
+            and "PAGE TOTAL" in full_upper
         )
     except PasswordRequiredError:
         raise

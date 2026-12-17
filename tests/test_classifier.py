@@ -107,6 +107,10 @@ class TestClassifier(unittest.TestCase):
         self.assertEqual(cs["other_total"], 1092000.00)
         self.assertEqual(cs["grand_total"], 1602500.00)
 
+    @unittest.skipUnless(
+        (SIB_DIR / "SIB 22-23.pdf").exists() and (SIB_DIR / "SIB 23-24.pdf").exists(),
+        "Requires local SIB sample PDFs outside repo",
+    )
     def test_full_statements_sum_integrity_and_teilang_tally(self):
         all_cleaned = []
         for fn in ("SIB 22-23.pdf", "SIB 23-24.pdf"):

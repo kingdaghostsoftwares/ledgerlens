@@ -66,6 +66,12 @@ class CleanedTransaction:
     original_deposit: Decimal | None = None
     original_balance: Decimal | None = None
     is_first_row_in_statement: bool = False
+    is_duplicate: bool = False
+    duplicate_of_file: str = ""
+    duplicate_of_txn_id: str = ""
+    original_particulars: str = ""
+    is_manual_row: bool = False
+    stmt_seq: int = 0
 
 
 def compute_fy(d: date) -> str:
@@ -111,6 +117,7 @@ def _is_ref_or_code_token(token: str) -> bool:
     if u in (
         "CR", "DR", "INWARD", "OUTWARD", "INW", "OUT", "NA",
         "NEFT", "RTGS", "IMPS", "SIBL", "HDFC", "ICIC", "SBIN",
+        "FDRL", "IFO", "P2A", "P2M",
         "TO", "FROM", "BY", "TRF", "TFR", "TRANSFER", "RETURN",
     ):
         return True
@@ -221,10 +228,18 @@ def classify_transaction(
         raw_party = f"CASH DEPOSIT ({cash_branch})"
 
     # 2. Interest Credit & Loan/OD Debit Interest
-    elif up == "INTEREST CREDIT" or "INT.PD" in up or up.startswith("CREDIT INTEREST"):
+    elif "INTEREST CREDIT" in up or "INT.PD" in up or up.startswith("CREDIT INTEREST"):
         channel = "INTEREST"
         entity_group = "INTEREST_INCOME"
         raw_party = "BANK INTEREST CREDIT"
+    elif up.startswith("INT:"):
+        channel = "INTEREST"
+        if raw.deposit > Decimal("0.00") and raw.withdrawal == Decimal("0.00"):
+            entity_group = "INTEREST_INCOME"
+            raw_party = "BANK INTEREST CREDIT"
+        else:
+            entity_group = "BANK_CHARGES"
+            raw_party = "LOAN / OD INTEREST CHARGED"
     elif up in ("TO INTEREST", "INTEREST DEBIT", "INTEREST CHARGED") or up.startswith("TO INTEREST"):
         channel = "INTEREST"
         entity_group = "BANK_CHARGES"
@@ -255,7 +270,9 @@ def classify_transaction(
             "COMM ON LOAN PROCESSING",
             "CERSAI CHARGES",
             "FUNDS INSUFFIC",
+            "DEBIT CARD AMC",
         )
+        or ("CREDIT CARD" in up and "FEE" in up)
     ):
         channel = "BANK CHARGES"
         entity_group = "BANK_CHARGES"
@@ -267,8 +284,10 @@ def classify_transaction(
             raw_party = "CONSOLIDATED BANK CHARGES"
         elif "AC KEEPING FEES" in up:
             raw_party = "A/C KEEPING FEES"
-        elif "ATMCARD AMC" in up:
-            raw_party = "ATM CARD AMC"
+        elif "ATMCARD AMC" in up or "DEBIT CARD AMC" in up:
+            raw_party = "ATM / DEBIT CARD AMC"
+        elif "CREDIT CARD" in up and "FEE" in up:
+            raw_party = "CREDIT CARD FEE"
         elif "MANDATE FAIL CHRG" in up:
             raw_party = "MANDATE FAIL CHARGE"
         elif "PMSBY RENEWAL" in up:
@@ -322,6 +341,20 @@ def classify_transaction(
         if m_rrn:
             reference_no = m_rrn.group(1)
         merchant = re.sub(r"/RRN-\d+.*$", "", rest, flags=re.IGNORECASE).strip()
+        raw_party = merchant.upper() or "POS SHOPPING"
+    elif up.startswith("POS/"):
+        channel = "POS/CARD"
+        entity_group = "ATM_POS"
+        parts = [seg.strip() for seg in p.split("/") if seg.strip()]
+        rrn_cand = next((s for s in parts[1:] if re.match(r"^\d{6,}$", s)), "")
+        if rrn_cand:
+            reference_no = rrn_cand
+        merch_parts = [
+            s
+            for s in parts[1:]
+            if s != rrn_cand and not re.match(r"^\d{1,2}:\d{2}(?::\d{2})?$", s)
+        ]
+        merchant = re.sub(r"\\.*$", "", merch_parts[0]).strip() if merch_parts else ""
         raw_party = merchant.upper() or "POS SHOPPING"
 
     # 7. SBI NACH / CMP Mandate / INB / PFN / SBIY Transfer / SBI IMPS / SBI UPI
@@ -540,21 +573,38 @@ def classify_transaction(
             entity_group = "SELF_OWN"
             raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
 
-    # 11. IMPS (SIB / HDFC / Generic)
-    elif up.startswith("IMPS/") or up.startswith("IMPS-"):
+    # 11. IMPS (SIB / Federal / HDFC / Generic)
+    elif (
+        up.startswith("IMPS/")
+        or up.startswith("IMPS-")
+        or re.match(r"^(?:FT|MB)\s+IMPS[/-]", up)
+    ):
         channel = "IMPS"
-        m_imps = re.match(r"^IMPS/([^/]+)/(\d+)/([^/]+)(?:/(.*))?$", p, re.IGNORECASE)
+        imps_body = re.sub(r"^(?:FT|MB)\s+", "", p, flags=re.IGNORECASE)
+        m_imps = re.match(r"^IMPS/([^/]+)/(\d+)/([^/]+)(?:/(.*))?$", imps_body, re.IGNORECASE)
         if m_imps:
             reference_no = m_imps.group(2)
-            raw_party = _clean_spaces(m_imps.group(3)).upper()
-            sub_tag = _clean_spaces(m_imps.group(4) or "")
+            cand3 = _clean_spaces(m_imps.group(3)).upper()
+            cand4 = _clean_spaces(m_imps.group(4) or "").upper()
+            if _is_ref_or_code_token(cand3) and cand4:
+                raw_party = cand4
+                sub_tag = cand3
+            else:
+                raw_party = cand3
+                sub_tag = cand4
         else:
-            sep = "/" if "/" in p else "-"
-            parts = [seg.strip() for seg in p.split(sep) if seg.strip()]
+            sep = "/" if "/" in imps_body else "-"
+            parts = [seg.strip() for seg in imps_body.split(sep) if seg.strip()]
             rrn_cand = next((s for s in parts if re.match(r"^\d{8,}$", s)), "")
             reference_no = rrn_cand
-            name_cands = [s for s in parts[1:] if s != rrn_cand and s.upper() not in ("NA", "IMPS", "MOBLTA")]
-            raw_party = _clean_spaces(name_cands[0]).upper() if name_cands else up
+            name_cands = [
+                s
+                for s in parts[1:]
+                if s != rrn_cand
+                and s.upper() not in ("NA", "IMPS", "MOBLTA")
+                and not _is_ref_or_code_token(s)
+            ]
+            raw_party = _clean_spaces(name_cands[0]).upper() if name_cands else imps_body.upper()
         if _is_holder_name(raw_party, holder_aliases):
             entity_group = "SELF_OWN"
             raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
@@ -631,6 +681,13 @@ def classify_transaction(
             entity_group = "SELF_OWN"
             is_contra = True
             raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
+    elif up.startswith("TFR:"):
+        channel = "CHEQUE" if raw.chq_no else "BANK TRANSFER"
+        raw_party = _clean_spaces(p.split(":", 1)[1]).upper() or up
+        if _is_holder_name(raw_party, holder_aliases):
+            entity_group = "SELF_OWN"
+            is_contra = True
+            raw_party = holder_aliases[0].upper() if holder_aliases else raw_party
 
     # 13. SELF Cheque & Plain Counterparty Names
     elif up == "SELF":
@@ -673,4 +730,5 @@ def classify_transaction(
         account_type=raw.account_type,
         account_label=raw.account_label,
         is_contra=is_contra,
+        original_particulars=raw.particulars,
     )

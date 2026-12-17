@@ -1,0 +1,5 @@
+-r requirements.txt
+pywebview>=5.0
+pythonnet>=3.0
+clr-loader>=0.2
+pyinstaller>=6.0

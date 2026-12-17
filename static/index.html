@@ -321,8 +321,12 @@
           <button class="pill active" data-txnfilter="ALL">All Transactions</button>
           <button class="pill" data-txnfilter="MISMATCH" id="pillTxnMismatch">Mismatches Only (0)</button>
           <button class="pill" data-txnfilter="EDITED" id="pillTxnEdited">Manually Edited (0)</button>
+          <button class="pill" data-txnfilter="DUPLICATES" id="pillTxnDuplicates">Suppressed Duplicates (0)</button>
         </div>
-        <span class="hint">Click <strong>Edit</strong> on any row to fix amount, type, party, category, or remarks — balance recalculates automatically.</span>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <span class="hint">Click <strong>Edit</strong> on any row to fix particulars, amount, type, party, category, or remarks.</span>
+          <button id="btnOpenAddTxn" class="btn btn-primary btn-sm">+ Add Row / Txn</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="data-table">
@@ -387,17 +391,27 @@
           <h3>Loaded Statements for Active Client</h3>
           <p class="hint" style="margin-top:-4px;margin-bottom:10px">Uncheck any statement to exclude it from tallies &amp; exports without deleting the file, or click Remove to delete the uploaded file and all its imported transactions.</p>
           <div id="lockedFilesBanner" class="suggestions-banner hidden"></div>
+          <div id="loadedFilesList"></div>
           <div id="uploadProgress" class="upload-progress hidden">
             <div class="progress-header">
               <span class="progress-title-wrap"><span class="spinner" aria-hidden="true"></span><span id="uploadProgressTitle">Preparing import...</span></span>
-              <span id="uploadProgressPct" class="progress-pct">0%</span>
+              <span class="progress-right">
+                <span id="uploadProgressPct" class="progress-pct">0%</span>
+                <button type="button" id="btnCancelUpload" class="btn btn-danger btn-xs">Cancel</button>
+              </span>
             </div>
             <div class="progress-track">
               <div id="uploadProgressBar" class="progress-fill" style="width:0%"></div>
             </div>
             <div id="uploadProgressDetail" class="progress-detail">Waiting...</div>
           </div>
-          <div id="loadedFilesList"></div>
+          <div class="dedup-bar" style="margin-top:12px">
+            <label class="file-toggle" title="Automatically suppress matching duplicate rows across overlapping statements for the same bank account">
+              <input type="checkbox" id="chkDedupOverlaps" checked />
+              <span>Auto-deduplicate overlapping same-account transactions</span>
+            </label>
+            <span id="dedupStatusHint" class="hint"></span>
+          </div>
           <div class="upload-box" id="dropZone">
             <p><strong>Drag &amp; Drop Statements Here (Multi-File Supported)</strong></p>
             <p class="hint">SIB, SBI, HDFC, IDFC, Other Bank PDFs (text, scanned, or password-locked) + CSV / Excel. 100% offline.</p>
@@ -569,7 +583,9 @@
         </label>
         <p class="hint" style="margin-top:8px">100% offline: passwords are encrypted locally and never transmitted anywhere.</p>
         <div class="modal-actions">
-          <button id="btnSubmitPdfPassword" class="btn btn-primary">Unlock &amp; Import</button>
+          <button type="button" id="btnCancelPdfPassword" class="btn btn-secondary">Cancel Import</button>
+          <button type="button" id="btnSkipPdfPassword" class="btn btn-secondary hidden">Skip This File</button>
+          <button type="button" id="btnSubmitPdfPassword" class="btn btn-primary">Unlock &amp; Import</button>
         </div>
       </div>
     </div>
@@ -617,6 +633,21 @@
       </div>
       <div class="modal-body">
         <p id="editTxnDesc" class="hint" style="margin-top:0"></p>
+
+        <div id="editTxnManualFields" class="edit-grid-2 hidden" style="margin-bottom:10px">
+          <div>
+            <label for="editTxnDate"><strong>Date:</strong></label>
+            <input type="date" id="editTxnDate" class="control" style="width:100%;margin-top:4px" />
+          </div>
+          <div>
+            <label for="editTxnChq"><strong>Chq / Ref No.:</strong></label>
+            <input type="text" id="editTxnChq" class="control" style="width:100%;margin-top:4px" placeholder="Optional" />
+          </div>
+        </div>
+
+        <label for="editTxnParticulars"><strong>Particulars / Description (Statement Text):</strong></label>
+        <textarea id="editTxnParticulars" class="control" rows="2" style="width:100%;margin:4px 0 6px" placeholder="Enter statement narration / particulars..."></textarea>
+        <p id="editTxnOrigPartHint" class="hint hidden" style="margin:0 0 8px"></p>
 
         <div class="edit-grid-2">
           <div>
@@ -669,11 +700,113 @@
         </label>
 
         <div class="modal-actions" style="justify-content:space-between">
-          <button id="btnResetTxnOverride" class="btn btn-danger hidden">Reset to Original</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button id="btnResetTxnOverride" class="btn btn-danger hidden">Reset to Original</button>
+            <button id="btnDeleteManualTxn" class="btn btn-danger hidden">Delete Manual Row</button>
+          </div>
           <div style="display:flex;gap:8px;margin-left:auto">
             <button class="btn btn-secondary modal-close">Cancel</button>
             <button id="btnSaveTxnOverride" class="btn btn-primary">Save Changes</button>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADD MISSING TRANSACTION MODAL -->
+  <div id="addTxnModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="modal-head">
+        <h3>Add Missing Row / Transaction</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <label for="addTxnStatement"><strong>Statement File *:</strong></label>
+        <select id="addTxnStatement" class="control" style="width:100%;margin:4px 0 10px"></select>
+
+        <div class="edit-grid-2">
+          <div>
+            <label for="addTxnDate"><strong>Date *:</strong></label>
+            <input type="date" id="addTxnDate" class="control" style="width:100%;margin-top:4px" />
+          </div>
+          <div>
+            <label for="addTxnPosition"><strong>Insert Position in Statement:</strong></label>
+            <select id="addTxnPosition" class="control" style="width:100%;margin-top:4px">
+              <option value="">Auto by Date</option>
+              <option value="__START__">Before Row 1 (Beginning of Statement)</option>
+              <option value="__END__">At End of Statement</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="edit-grid-2" style="margin-top:10px">
+          <div>
+            <label for="addTxnType"><strong>Type (Debit / Credit) *:</strong></label>
+            <select id="addTxnType" class="control" style="width:100%;margin-top:4px">
+              <option value="WITHDRAWAL">Withdrawal (Subtract −)</option>
+              <option value="DEPOSIT">Deposit (Add +)</option>
+            </select>
+          </div>
+          <div>
+            <label for="addTxnAmount"><strong>Amount (₹) *:</strong></label>
+            <input type="number" id="addTxnAmount" step="0.01" min="0" class="control" style="width:100%;margin-top:4px" placeholder="0.00" />
+          </div>
+        </div>
+
+        <label for="addTxnParticulars" style="display:block;margin-top:10px"><strong>Particulars / Description *:</strong></label>
+        <textarea id="addTxnParticulars" class="control" rows="2" style="width:100%;margin:4px 0 8px" placeholder="e.g., NEFT/CR/UTR123456/ABC TRADERS"></textarea>
+
+        <div class="edit-grid-2">
+          <div>
+            <label for="addTxnChq"><strong>Chq / Ref No. (Optional):</strong></label>
+            <input type="text" id="addTxnChq" class="control" style="width:100%;margin-top:4px" placeholder="Optional" />
+          </div>
+          <div id="addTxnBalanceWrap" class="hidden">
+            <label for="addTxnBalance"><strong>Printed Balance (₹):</strong></label>
+            <input type="number" id="addTxnBalance" step="0.01" class="control" style="width:100%;margin-top:4px" placeholder="e.g., 12500.00 or -5000.00 for Dr" />
+          </div>
+        </div>
+
+        <label style="display:flex;align-items:center;gap:8px;margin:10px 0 6px">
+          <input type="checkbox" id="addTxnAutoBal" checked />
+          <span>Auto-calculate running balance from previous row</span>
+        </label>
+
+        <div id="addTxnBalPreview" class="bal-calc-preview"></div>
+
+        <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px">
+          <input type="checkbox" id="addTxnCascade" />
+          <span>Also recalculate balances for all following rows in this statement</span>
+        </label>
+
+        <div class="edit-grid-2">
+          <div>
+            <label for="addTxnParty"><strong>Clean Party Name (Optional):</strong></label>
+            <input type="text" id="addTxnParty" class="control" style="width:100%;margin-top:4px" placeholder="Leave blank to auto-detect" />
+          </div>
+          <div>
+            <label for="addTxnGroup"><strong>Category:</strong></label>
+            <select id="addTxnGroup" class="control" style="width:100%;margin-top:4px">
+              <option value="">Auto-detect from Particulars</option>
+              <option value="THIRD_PARTY">Third Party</option>
+              <option value="SELF_OWN">Self / Own Account</option>
+              <option value="CASH_HOME_BRANCH">Cash Deposit (Home Branch)</option>
+              <option value="CASH_OTHER_BRANCH">Cash Deposit (Other Branch)</option>
+              <option value="BANK_CHARGES">Bank Charges &amp; Fees</option>
+              <option value="INTEREST_INCOME">Interest Credit</option>
+              <option value="ATM_POS">ATM / POS Card</option>
+              <option value="EXPORT_BILLS">Export / Bill Realization</option>
+              <option value="CTS_REVERSAL">CTS Cheque / Reversal</option>
+            </select>
+          </div>
+        </div>
+
+        <label for="addTxnRemark" style="display:block;margin-top:10px"><strong>Remarks (Optional):</strong></label>
+        <input type="text" id="addTxnRemark" class="control" style="width:100%;margin:4px 0 10px" placeholder="Reason for adding missing row..." />
+
+        <div class="modal-actions">
+          <button class="btn btn-secondary modal-close">Cancel</button>
+          <button id="btnSaveAddTxn" class="btn btn-primary">Add Transaction</button>
         </div>
       </div>
     </div>

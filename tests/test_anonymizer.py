@@ -19,6 +19,7 @@ SBI_DIR = ROOT_DIR / "SBI"
 
 
 class TestStatementAnonymizer(unittest.TestCase):
+    @unittest.skipUnless((SIB_DIR / "SIB 22-23.pdf").exists(), "Requires local SIB sample PDF outside repo")
     def test_sib_anonymized_pdf_parses_verified_with_zero_pii(self):
         with tempfile.TemporaryDirectory() as td:
             out_pdf = Path(td) / "sib_anon.pdf"
@@ -51,6 +52,7 @@ class TestStatementAnonymizer(unittest.TestCase):
             self.assertEqual(rep.computed_deposits, Decimal("3985500.00") * 3)
             self.assertEqual(rep.closing_balance, Decimal("183212.66") * 3)
 
+    @unittest.skipUnless((SBI_DIR / "SBI 25-26 Current.pdf").exists(), "Requires local SBI sample PDF outside repo")
     def test_sbi_current_anonymized_pdf_parses_verified_with_zero_pii(self):
         with tempfile.TemporaryDirectory() as td:
             out_pdf = Path(td) / "sbi_cur_anon.pdf"

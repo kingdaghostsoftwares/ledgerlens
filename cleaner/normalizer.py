@@ -21,6 +21,7 @@ DEFAULT_STATE = {
     "excluded_files": [],
     "tabular_mappings": {},
     "statement_opening_overrides": {},
+    "deduplicate_overlaps": True,
 }
 
 _BF_ERR_RE = re.compile(r"from\s+Brought\s+Forward\s+(-?[\d.]+)", re.IGNORECASE)
@@ -39,6 +40,7 @@ def load_workspace_state(state_path: str | Path) -> dict:
             "excluded_files": [],
             "tabular_mappings": {},
             "statement_opening_overrides": {},
+            "deduplicate_overlaps": True,
         }
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -50,6 +52,7 @@ def load_workspace_state(state_path: str | Path) -> dict:
         merged["excluded_files"] = list(merged.get("excluded_files") or [])
         merged["tabular_mappings"] = dict(merged.get("tabular_mappings") or {})
         merged["statement_opening_overrides"] = dict(merged.get("statement_opening_overrides") or {})
+        merged["deduplicate_overlaps"] = bool(merged.get("deduplicate_overlaps", True))
         return merged
     except Exception:
         return dict(DEFAULT_STATE)
@@ -110,20 +113,28 @@ def reconcile_statement_transactions(
     statement: ParsedStatement,
     stmt_cleaned: list[CleanedTransaction],
     state: dict,
+    preserve_order: bool = False,
 ) -> ReconciliationReport:
     """Apply numeric transaction overrides, auto-calculate edited balances, and re-verify a statement."""
-    stmt_cleaned.sort(key=lambda t: (t.page_no, t.row_idx))
+    if not preserve_order:
+        stmt_cleaned.sort(key=lambda t: (t.page_no, t.row_idx))
     overrides = state.get("txn_overrides") or {}
     opening_ovs = state.get("statement_opening_overrides") or {}
     src_file = statement.metadata.source_file
+    manual_by_id = {
+        m["txn_id"]: m
+        for m in (state.get("manual_transactions") or [])
+        if m.get("source_file") == src_file and m.get("txn_id")
+    }
     opening_bal = _resolve_opening_balance(statement, state)
     has_opening_ov = src_file in opening_ovs and _parse_dec_safe(opening_ovs.get(src_file)) is not None
 
     balance_errors: list[str] = []
     cascading = False
-    any_edited = has_opening_ov
+    any_edited = has_opening_ov or bool(manual_by_id)
 
     for idx, t in enumerate(stmt_cleaned):
+        t.stmt_seq = idx + 1
         t.original_withdrawal = t.withdrawal
         t.original_deposit = t.deposit
         t.original_balance = t.balance
@@ -144,6 +155,13 @@ def reconcile_statement_transactions(
         else:
             t.prev_balance = stmt_cleaned[idx - 1].balance
 
+        m_entry = manual_by_id.get(t.txn_id) if t.is_manual_row else None
+        if t.is_manual_row:
+            t.is_manually_edited = True
+            any_edited = True
+            if m_entry and m_entry.get("cascade_balance"):
+                cascading = True
+
         ov = overrides.get(t.txn_id)
         numeric_edited = False
         if ov:
@@ -162,8 +180,10 @@ def reconcile_statement_transactions(
             if ov.get("cascade_balance"):
                 cascading = True
 
+        manual_recalc = bool(t.is_manual_row and (t.balance is None or (m_entry and m_entry.get("recalc_balance"))))
         should_recalc = (
             numeric_edited
+            or manual_recalc
             or bool(ov and ov.get("recalc_balance"))
             or cascading
             or (idx == 0 and has_opening_ov)
@@ -287,6 +307,8 @@ def apply_workspace_rules(
         ov = overrides.get(t.txn_id)
         if ov:
             t.is_manually_edited = True
+            if ov.get("particulars"):
+                t.particulars = str(ov["particulars"]).strip()
             if ov.get("party_name"):
                 t.party_name = resolve_alias(str(ov["party_name"]).strip().upper(), aliases)
             if ov.get("entity_group"):

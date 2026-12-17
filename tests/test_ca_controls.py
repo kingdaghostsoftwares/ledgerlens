@@ -18,6 +18,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 
 
 class TestCaControlsAndAuditAlerts(unittest.TestCase):
+    @unittest.skipUnless((ROOT_DIR / "SIB" / "SIB 22-23.pdf").exists(), "Requires local SIB sample PDF outside repo")
     def test_toggle_exclude_duplicate_upload_client_edit_delete_and_audit_alerts(self):
         with tempfile.TemporaryDirectory() as td:
             ws = app_mod.create_workspace(data_dir=td, clean_start=True)

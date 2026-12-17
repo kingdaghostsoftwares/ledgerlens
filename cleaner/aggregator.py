@@ -259,6 +259,12 @@ def serialize_txn(t: CleanedTransaction) -> dict:
         "original_deposit": _d2f(t.original_deposit),
         "original_balance": _d2f(t.original_balance),
         "is_first_row_in_statement": t.is_first_row_in_statement,
+        "is_duplicate": t.is_duplicate,
+        "duplicate_of_file": t.duplicate_of_file,
+        "duplicate_of_txn_id": t.duplicate_of_txn_id,
+        "original_particulars": t.original_particulars or t.particulars,
+        "is_manual_row": t.is_manual_row,
+        "stmt_seq": t.stmt_seq,
         "txn_type": "DEPOSIT" if (t.deposit > 0 and t.withdrawal == 0) else "WITHDRAWAL",
     }
 
@@ -674,8 +680,10 @@ def build_audit_alerts(
     party_tallies: list[dict],
     statements_meta: list[dict],
     locked_files: list[str] | None = None,
+    overlap_pairs: list[dict] | None = None,
+    suppressed_duplicate_total: int = 0,
 ) -> dict:
-    """Compute CA audit-readiness alerts: Sec 269ST cash >= 2L, SFT annual cash, large missing remarks, and unverified/locked files."""
+    """Compute CA audit-readiness alerts: Sec 269ST cash >= 2L, SFT annual cash, large missing remarks, unverified/locked files, and overlapping statements."""
     # 1. Section 269ST single cash deposits >= Rs 2,00,000
     sec_269st = []
     for t in txns:
@@ -732,11 +740,21 @@ def build_audit_alerts(
     for lf in (locked_files or []):
         unverified_or_locked.append({"file_name": lf, "issue": "Password locked"})
 
-    total = len(sec_269st) + len(sft_cash) + len(missing_remarks) + len(unverified_or_locked)
+    overlapping_statements = list(overlap_pairs or [])
+
+    total = (
+        len(sec_269st)
+        + len(sft_cash)
+        + len(missing_remarks)
+        + len(unverified_or_locked)
+        + len(overlapping_statements)
+    )
     return {
         "total_alerts": total,
         "sec_269st": sec_269st,
         "sft_cash": sft_cash,
         "missing_remarks": missing_remarks,
         "unverified_or_locked": unverified_or_locked,
+        "overlapping_statements": overlapping_statements,
+        "suppressed_duplicate_total": int(suppressed_duplicate_total),
     }

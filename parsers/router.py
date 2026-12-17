@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from pypdf import PdfReader
 
+from .federal_pdf import is_federal_pdf, parse_federal_pdf
 from .generic_pdf import parse_generic_pdf
 from .hdfc_idfc_pdf import is_hdfc_pdf, is_idfc_pdf, parse_hdfc_pdf, parse_idfc_pdf
+from .icici_pdf import is_icici_pdf, parse_icici_pdf
 from .models import ParsedStatement, PasswordRequiredError
 from .sbi_pdf import is_sbi_pdf, parse_sbi_pdf
 from .sib_pdf import is_sib_pdf, parse_sib_pdf
@@ -82,12 +84,52 @@ def parse_any_statement(
 
     if is_sib_pdf(path, password=used_pw):
         return parse_sib_pdf(path, is_readonly=is_readonly, password=used_pw), used_pw
+    if is_federal_pdf(path, password=used_pw):
+        return (
+            parse_federal_pdf(
+                path,
+                password=used_pw,
+                ocr_cache_dir=ocr_cache_dir,
+                is_readonly=is_readonly,
+                default_home_branch=default_home_branch,
+            ),
+            used_pw,
+        )
     if is_sbi_pdf(path, password=used_pw, ocr_cache_dir=ocr_cache_dir):
         return parse_sbi_pdf(path, password=used_pw, ocr_cache_dir=ocr_cache_dir, is_readonly=is_readonly), used_pw
     if is_hdfc_pdf(path, password=used_pw):
-        return parse_hdfc_pdf(path, password=used_pw, is_readonly=is_readonly, default_home_branch=default_home_branch), used_pw
+        return (
+            parse_hdfc_pdf(
+                path,
+                password=used_pw,
+                is_readonly=is_readonly,
+                default_home_branch=default_home_branch,
+                ocr_cache_dir=ocr_cache_dir,
+            ),
+            used_pw,
+        )
     if is_idfc_pdf(path, password=used_pw):
-        return parse_idfc_pdf(path, password=used_pw, is_readonly=is_readonly, default_home_branch=default_home_branch), used_pw
+        return (
+            parse_idfc_pdf(
+                path,
+                password=used_pw,
+                is_readonly=is_readonly,
+                default_home_branch=default_home_branch,
+                ocr_cache_dir=ocr_cache_dir,
+            ),
+            used_pw,
+        )
+    if is_icici_pdf(path, password=used_pw):
+        return (
+            parse_icici_pdf(
+                path,
+                password=used_pw,
+                ocr_cache_dir=ocr_cache_dir,
+                is_readonly=is_readonly,
+                default_home_branch=default_home_branch,
+            ),
+            used_pw,
+        )
 
     return (
         parse_generic_pdf(

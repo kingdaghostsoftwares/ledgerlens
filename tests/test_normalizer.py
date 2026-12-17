@@ -24,8 +24,10 @@ from cleaner.normalizer import (
 from parsers.sib_pdf import parse_sib_pdf
 
 SIB_DIR = Path(__file__).resolve().parents[2] / "SIB"
+_HAS_SIB = (SIB_DIR / "SIB 22-23.pdf").exists() and (SIB_DIR / "SIB 23-24.pdf").exists()
 
 
+@unittest.skipUnless(_HAS_SIB, "Requires local SIB sample PDFs outside repo")
 class TestNormalizerAndAggregations(unittest.TestCase):
     def setUp(self):
         self.txns = []

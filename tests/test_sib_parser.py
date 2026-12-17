@@ -10,8 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from parsers.sib_pdf import is_sib_pdf, parse_sib_pdf
 
 SIB_DIR = Path(__file__).resolve().parents[2] / "SIB"
+_HAS_SIB = (SIB_DIR / "SIB 22-23.pdf").exists() and (SIB_DIR / "SIB 23-24.pdf").exists()
 
 
+@unittest.skipUnless(_HAS_SIB, "Requires local SIB sample PDFs outside repo")
 class TestSibPdfParser(unittest.TestCase):
     def test_sib_22_23_verified(self):
         pdf = SIB_DIR / "SIB 22-23.pdf"

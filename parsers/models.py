@@ -24,6 +24,7 @@ def make_account_label(bank_name: str, account_type: str, account_no: str, fallb
         .replace("State Bank of India", "SBI")
         .replace("HDFC Bank", "HDFC")
         .replace("IDFC FIRST Bank", "IDFC")
+        .replace("Federal Bank", "Federal")
         .strip()
     )
     type_lbl = {

@@ -26,6 +26,10 @@ SIB_DIR = ROOT_DIR / "SIB"
 
 
 class TestSbiMultiBankAndVault(unittest.TestCase):
+    @unittest.skipUnless(
+        (SBI_DIR / "SBI 25-26 Current.pdf").exists() and (SBI_DIR / "SBI 26-27 Savings.pdf").exists(),
+        "Requires local SBI sample PDFs outside repo",
+    )
     def test_sbi_current_text_and_savings_ocr(self):
         with tempfile.TemporaryDirectory() as td:
             cache = Path(td) / "ocr_cache"
@@ -77,6 +81,7 @@ class TestSbiMultiBankAndVault(unittest.TestCase):
             cur_only = filter_transactions(cleaned, account_no="41569130992")
             self.assertEqual(len(cur_only), 5)
 
+    @unittest.skipUnless((SIB_DIR / "SIB 22-23.pdf").exists(), "Requires local SIB sample PDF outside repo")
     def test_encrypted_pdf_and_dpapi_vault(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
