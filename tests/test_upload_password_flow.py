@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -153,6 +154,19 @@ class TestUploadPasswordFlow(unittest.TestCase):
                 self.assertFalse((ws.uploads_dir / "locked_one.pdf").exists())
             finally:
                 srv.shutdown()
+
+    def test_headless_vault_fallback_when_os_getlogin_raises_oserror(self) -> None:
+        from workspace.vault import PasswordVault
+
+        with tempfile.TemporaryDirectory() as td:
+            vpath = Path(td) / "vault.enc"
+            with patch("workspace.vault._dpapi_protect", side_effect=RuntimeError("No DPAPI")), patch(
+                "os.getlogin", side_effect=OSError(25, "Inappropriate ioctl for device")
+            ):
+                v1 = PasswordVault(vpath)
+                v1.save_password("Headless Test", "Secret#123")
+                v2 = PasswordVault(vpath)
+                self.assertEqual(v2.get_passwords(), ["Secret#123"])
 
 
 if __name__ == "__main__":

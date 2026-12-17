@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -283,6 +284,23 @@ class TestIciciPdfParser(unittest.TestCase):
             self.assertEqual(upgraded.metadata.parser_used, "icici_pdf")
             self.assertEqual(upgraded.reconciliation.txn_count, 3)
             self.assertTrue(upgraded.reconciliation.is_verified)
+
+    def test_multipage_icici_remains_verified_after_workspace_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = app_mod.create_workspace(data_dir=Path(td) / "data", clean_start=True)
+            prof = ws.cm.create_client(name="ICICI Workspace Verify", default_home_branch="SHILLONG")
+            ws.load_active_client()
+            _, uploads_dir, _, _ = ws.cm.get_client_paths(prof["id"])
+            shutil.copy2(UPLOADED_ICICI_PDF, uploads_dir / "icici_multi.pdf")
+
+            ws.reload_statements()
+            eff_stmts = ws.get_effective_statements()
+            self.assertEqual(len(eff_stmts), 1)
+            rep = eff_stmts[0].reconciliation
+            self.assertEqual(rep.txn_count, 54)
+            self.assertEqual(rep.balance_errors, [])
+            self.assertTrue(all(pc.ok for pc in rep.page_checks), f"Failed page_checks: {rep.page_checks}")
+            self.assertTrue(rep.is_verified)
 
 
 if __name__ == "__main__":

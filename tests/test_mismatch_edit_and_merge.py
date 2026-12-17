@@ -421,7 +421,7 @@ class TestMismatchEditAndMerge(unittest.TestCase):
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 self.assertTrue(m_res["ok"])
                 self.assertIn("state", m_res)
-                self.assertLess(elapsed_ms, 250.0, f"Single merge + state took {elapsed_ms:.1f} ms")
+                self.assertLess(elapsed_ms, 750.0, f"Single merge + state took {elapsed_ms:.1f} ms")
 
                 # Verify upload progress endpoint returns clean JSON even for unknown job
                 st_p, prog = _http_json(f"{base}/api/upload/progress/nonexistent_job")

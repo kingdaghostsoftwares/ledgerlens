@@ -4,6 +4,7 @@ reportlab>=4.0
 pdfplumber>=0.11
 pypdf>=5.0
 pypdfium2>=4.30
+pymupdf>=1.24
 rapidocr-onnxruntime>=1.2
 onnxruntime>=1.18
 rapidfuzz>=3.9

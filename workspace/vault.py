@@ -60,8 +60,22 @@ def _dpapi_unprotect(enc: bytes) -> bytes:
         kernel32.LocalFree(blob_out.pbData)
 
 
+def _get_machine_username() -> str:
+    try:
+        return os.getlogin()
+    except Exception:
+        pass
+    try:
+        import getpass
+
+        return getpass.getuser()
+    except Exception:
+        pass
+    return os.environ.get("USER") or os.environ.get("USERNAME") or "user"
+
+
 def _fallback_machine_key(salt: bytes) -> bytes:
-    seed = f"{os.getlogin() if hasattr(os, 'getlogin') else 'user'}:{uuid.getnode()}".encode("utf-8")
+    seed = f"{_get_machine_username()}:{uuid.getnode()}".encode("utf-8")
     dk = hashlib.pbkdf2_hmac("sha256", seed, salt, 200_000, dklen=32)
     return base64.urlsafe_b64encode(dk)
 

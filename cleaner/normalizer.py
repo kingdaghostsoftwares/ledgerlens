@@ -226,10 +226,15 @@ def reconcile_statement_transactions(
 
     new_page_checks: list[PageCheck] = []
     for pc in orig_rep.page_checks:
-        p_rows = by_page.get(pc.page_no, [])
-        cw = sum((r.withdrawal for r in p_rows), Decimal("0.00"))
-        cd = sum((r.deposit for r in p_rows), Decimal("0.00"))
-        cb = p_rows[-1].balance if p_rows else None
+        if pc.note == "Statement Page Total":
+            cw = tot_w
+            cd = tot_d
+            cb = closing
+        else:
+            p_rows = by_page.get(pc.page_no, [])
+            cw = sum((r.withdrawal for r in p_rows), Decimal("0.00"))
+            cd = sum((r.deposit for r in p_rows), Decimal("0.00"))
+            cb = p_rows[-1].balance if p_rows else None
         ok = (
             (pc.expected_w is None or cw == pc.expected_w)
             and (pc.expected_d is None or cd == pc.expected_d)
