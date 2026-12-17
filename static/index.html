@@ -27,6 +27,7 @@
         <button id="btnDeleteClient" class="btn btn-sm btn-topbar-danger" title="Delete active client workspace">Delete</button>
       </div>
       <button id="btnVerifyBadge" class="badge-btn" title="Click to inspect Page &amp; Grand Total audit">Checking...</button>
+      <button id="btnNewManualStmt" class="btn btn-topbar" title="Create a new statement manually with an editable transaction table">+ New Statement</button>
       <button id="btnOpenUpload" class="btn btn-topbar">+ Import Statement</button>
       <div class="dropdown">
         <button id="btnExportMenu" class="btn btn-primary">Export Report ▾</button>
@@ -457,7 +458,10 @@
             <p><strong>Drag &amp; Drop Statements Here (Multi-File Supported)</strong></p>
             <p class="hint">SIB, SBI, HDFC, IDFC, Other Bank PDFs (text, scanned, or password-locked) + CSV / Excel. 100% offline.</p>
             <input type="file" id="fileInput" accept=".pdf,.csv,.xlsx,.xlsm" multiple hidden />
-            <button id="btnTriggerUpload" class="btn btn-primary" style="margin-top:8px">Choose Statement File(s)</button>
+            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:8px">
+              <button id="btnTriggerUpload" class="btn btn-primary">Choose Statement File(s)</button>
+              <button id="btnCreateManualStmtImport" type="button" class="btn btn-secondary">+ Create Statement Manually</button>
+            </div>
           </div>
 
           <h3 style="margin-top:18px">Encrypted Local Password Vault (Client-Only)</h3>
@@ -861,6 +865,130 @@
         <button class="btn btn-sm btn-ghost modal-close">✕</button>
       </div>
       <div id="mapModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- CREATE / EDIT MANUAL STATEMENT MODAL -->
+  <div id="manualStmtModal" class="modal hidden">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <h3 id="manualStmtModalTitle">Create New Statement</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="ms-meta-grid">
+          <div>
+            <label for="msName"><strong>Statement Name *</strong></label>
+            <input type="text" id="msName" class="control" placeholder="e.g., IDFC Savings 25-26" />
+          </div>
+          <div>
+            <label for="msStartDate"><strong>Start Date</strong></label>
+            <input type="date" id="msStartDate" class="control" />
+          </div>
+          <div>
+            <label for="msEndDate"><strong>End Date</strong></label>
+            <input type="date" id="msEndDate" class="control" />
+          </div>
+          <div>
+            <label for="msOpeningBal"><strong>Opening Balance (₹)</strong></label>
+            <input type="number" id="msOpeningBal" step="0.01" class="control" placeholder="0.00 (negative for Dr)" />
+          </div>
+          <div>
+            <label for="msAccountHolder"><strong>Name of Account</strong></label>
+            <input type="text" id="msAccountHolder" class="control" placeholder="Account holder / client name" />
+          </div>
+          <div>
+            <label for="msAccountNo"><strong>Account Number</strong></label>
+            <input type="text" id="msAccountNo" class="control" placeholder="e.g., 10012345678" />
+          </div>
+          <div>
+            <label for="msBankName"><strong>Bank Name</strong></label>
+            <input type="text" id="msBankName" list="bankNameList" class="control" placeholder="e.g., IDFC FIRST Bank" />
+            <datalist id="bankNameList">
+              <option value="IDFC FIRST Bank"></option>
+              <option value="HDFC Bank"></option>
+              <option value="ICICI Bank"></option>
+              <option value="State Bank of India"></option>
+              <option value="South Indian Bank"></option>
+              <option value="Federal Bank"></option>
+              <option value="Axis Bank"></option>
+              <option value="Kotak Mahindra Bank"></option>
+              <option value="Canara Bank"></option>
+              <option value="IndusInd Bank"></option>
+              <option value="Punjab National Bank"></option>
+              <option value="Yes Bank"></option>
+              <option value="Bank of Baroda"></option>
+              <option value="Union Bank of India"></option>
+              <option value="Bandhan Bank"></option>
+            </datalist>
+          </div>
+          <div>
+            <label for="msBranch"><strong>Branch</strong></label>
+            <input type="text" id="msBranch" class="control" placeholder="e.g., SHILLONG" />
+          </div>
+          <div>
+            <label for="msAccountType"><strong>Account Type</strong></label>
+            <select id="msAccountType" class="control">
+              <option value="SAVINGS">Savings</option>
+              <option value="CURRENT">Current</option>
+              <option value="CC">Cash Credit (CC)</option>
+              <option value="OD">Overdraft (OD)</option>
+              <option value="LOAN">Loan</option>
+            </select>
+          </div>
+          <div>
+            <label for="msBalanceMode"><strong>Balance Calculation</strong></label>
+            <select id="msBalanceMode" class="control">
+              <option value="standard">Standard (Prev + Credit − Debit)</option>
+              <option value="liability_positive">CC/Loan Outstanding (+): Prev + Debit − Credit</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="ms-table-toolbar">
+          <div>
+            <strong>Transactions</strong>
+            <span class="hint" style="margin-left:8px">Balance auto-calculates from Opening Balance, or type directly into Balance to override a row.</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" id="btnMsAddRow" class="btn btn-secondary btn-sm">+ Add Row</button>
+            <button type="button" id="btnMsAdd5Rows" class="btn btn-secondary btn-sm">+ Add 5 Rows</button>
+          </div>
+        </div>
+
+        <div class="table-wrap ms-table-wrap">
+          <table class="data-table ms-entry-table">
+            <colgroup>
+              <col style="width:4%" />
+              <col style="width:14%" />
+              <col style="width:34%" />
+              <col style="width:13%" />
+              <col style="width:13%" />
+              <col style="width:15%" />
+              <col style="width:7%" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Date *</th>
+                <th>Transaction Details / Particulars *</th>
+                <th class="num">Debit / Withdrawal</th>
+                <th class="num">Credit / Deposit</th>
+                <th class="num">Balance (Auto / Override)</th>
+                <th>Row</th>
+              </tr>
+            </thead>
+            <tbody id="msRowsBody"></tbody>
+          </table>
+        </div>
+
+        <div id="msSummaryBar" class="ms-summary-bar"></div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary modal-close">Cancel</button>
+          <button type="button" id="btnSaveManualStmt" class="btn btn-primary">Save Statement</button>
+        </div>
+      </div>
     </div>
   </div>
 

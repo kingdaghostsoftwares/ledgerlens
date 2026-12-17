@@ -39,6 +39,8 @@ const state = {
   editingTxn: null,
   editingTxnOrig: null,
   addTxnRows: [],
+  manualStmtEditing: null,
+  manualStmtRows: [],
   clientModalMode: "create",
   pendingPasswordAction: null,
   uploadQueue: [],
@@ -47,6 +49,11 @@ const state = {
   uploadCancelled: false,
   uploadAbortController: null,
   isUploading: false,
+  clientSwitchSeq: 0,
+  isSwitchingClient: false,
+  clientsSignature: "",
+  activeFetchController: null,
+  txnFetchControllers: new Set(),
 };
 
 function resetPages() {
@@ -190,11 +197,41 @@ function applyStatePayload(payload) {
   renderAll();
 }
 
+function abortInFlightFetches() {
+  if (state.activeFetchController) {
+    try { state.activeFetchController.abort(); } catch (_) {}
+    state.activeFetchController = null;
+  }
+  state.txnFetchControllers.forEach((ctrl) => {
+    try { ctrl.abort(); } catch (_) {}
+  });
+  state.txnFetchControllers.clear();
+}
+
 async function fetchState() {
-  const qs = buildFilterQuery();
-  const res = await fetch("/api/state?" + qs);
-  const data = await res.json();
-  applyStatePayload(data);
+  const seq = state.clientSwitchSeq;
+  if (state.activeFetchController) {
+    try { state.activeFetchController.abort(); } catch (_) {}
+  }
+  const ctrl = new AbortController();
+  state.activeFetchController = ctrl;
+  try {
+    const qs = buildFilterQuery();
+    const res = await fetch("/api/state?" + qs, { cache: "no-store", signal: ctrl.signal });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error((data && data.error) || `HTTP ${res.status}`);
+    }
+    if (seq !== state.clientSwitchSeq) return;
+    applyStatePayload(data);
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    showToast("Failed to load workspace state: " + ((err && err.message) || "error"));
+  } finally {
+    if (state.activeFetchController === ctrl) {
+      state.activeFetchController = null;
+    }
+  }
 }
 
 function syncFilterControls() {
@@ -210,9 +247,15 @@ function syncFilterControls() {
 
   const clients = state.data.clients || [];
   const selClient = document.getElementById("selClient");
-  selClient.innerHTML = clients.map(
-    (c) => `<option value="${esc(c.id)}" ${c.id === state.data.active_client_id ? "selected" : ""}>${esc(c.name)}${c.pan ? " (" + esc(c.pan) + ")" : ""}</option>`
-  ).join("") || `<option value="">No Clients Yet</option>`;
+  const clientsSig = clients.map((c) => `${c.id}\0${c.name || ""}\0${c.pan || ""}`).join("\n");
+  if (clientsSig !== state.clientsSignature || !selClient.options.length) {
+    state.clientsSignature = clientsSig;
+    selClient.innerHTML = clients.map(
+      (c) => `<option value="${esc(c.id)}">${esc(c.name)}${c.pan ? " (" + esc(c.pan) + ")" : ""}</option>`
+    ).join("") || `<option value="">No Clients Yet</option>`;
+  }
+  selClient.value = state.data.active_client_id || "";
+  selClient.disabled = state.isSwitchingClient || !clients.length;
 
   document.getElementById("btnEditClient").disabled = !clients.length;
   document.getElementById("btnDeleteClient").disabled = !clients.length;
@@ -688,15 +731,30 @@ function renderMonthlySummary() {
 }
 
 async function fetchPagedTransactions(extraParams) {
-  const qs = buildFilterQuery() + "&" + new URLSearchParams(extraParams).toString();
-  const res = await fetch("/api/transactions?" + qs);
-  const data = await res.json();
-  (data.items || []).forEach((t) => state.txnById.set(t.txn_id, t));
-  return data;
+  const seq = state.clientSwitchSeq;
+  const ctrl = new AbortController();
+  state.txnFetchControllers.add(ctrl);
+  try {
+    const qs = buildFilterQuery() + "&" + new URLSearchParams(extraParams).toString();
+    const res = await fetch("/api/transactions?" + qs, { cache: "no-store", signal: ctrl.signal });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error((data && data.error) || `HTTP ${res.status}`);
+    }
+    if (seq !== state.clientSwitchSeq) return null;
+    (data.items || []).forEach((t) => state.txnById.set(t.txn_id, t));
+    return data;
+  } catch (err) {
+    if (err && err.name === "AbortError") return null;
+    throw err;
+  } finally {
+    state.txnFetchControllers.delete(ctrl);
+  }
 }
 
 async function renderCashBucket(scope, bodyId, pagerId, pageKey, emptyColspan, rowRenderer) {
   const data = await fetchPagedTransactions({ cash_scope: scope, page: state[pageKey], page_size: 50 });
+  if (!data) return;
   state[pageKey] = data.page;
   document.getElementById(bodyId).innerHTML =
     data.items.map(rowRenderer).join("") || `<tr><td colspan="${emptyColspan}" class="hint">None.</td></tr>`;
@@ -813,6 +871,7 @@ async function renderAllTxns() {
   else if (state.txnFilter === "DUPLICATES") extra.duplicates_only = "1";
 
   const data = await fetchPagedTransactions(extra);
+  if (!data) return;
   state.txnsPage = data.page;
   updateTxnFilterPills(data.mismatch_count, data.edited_count, data.suppressed_duplicate_count);
 
@@ -890,6 +949,7 @@ async function renderSelfCharges() {
 
   const groups = "SELF_OWN,BANK_CHARGES,INTEREST_INCOME,EXPORT_BILLS,ATM_POS,CTS_REVERSAL";
   const data = await fetchPagedTransactions({ entity_groups: groups, page: state.selfPage, page_size: 100 });
+  if (!data) return;
   state.selfPage = data.page;
 
   document.getElementById("selfOtherBody").innerHTML = data.items.map((t) => {
@@ -994,6 +1054,7 @@ function renderRulesAndFiles() {
           <span class="tag ${s.is_excluded ? "status-excluded" : (s.is_verified ? "status-tallied" : "status-paid")}">
             ${s.is_excluded ? "Excluded" : (s.is_verified ? "Verified" : "Mismatch")}
           </span>
+          ${s.is_manual ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openManualStatementModal('${esc(s.source_file)}')">Edit Statement</button>` : ""}
           ${s.is_readonly ? '<span class="tag">Source Folder</span>' : `<button class="btn btn-danger btn-sm" onclick="confirmDeleteUploadedFile('${esc(s.source_file)}')">Remove</button>`}
         </div>
       </div>
@@ -1500,6 +1561,298 @@ function openAddTxnModal() {
   loadAddTxnStatementRows();
 }
 
+function _blankManualRow(defaultDate = "") {
+  return {
+    date: defaultDate,
+    particulars: "",
+    chq_no: "",
+    withdrawal: "",
+    deposit: "",
+    balance: "0.00",
+    balance_overridden: false,
+  };
+}
+
+function recalcManualStatementRows() {
+  const obRaw = document.getElementById("msOpeningBal").value.trim();
+  const opening = obRaw === "" ? 0 : (parseFloat(obRaw) || 0);
+  const balMode = document.getElementById("msBalanceMode").value || "standard";
+  const liabMode = balMode === "liability_positive";
+
+  let running = opening;
+  let totWd = 0;
+  let totDep = 0;
+  let overriddenCount = 0;
+  let mismatchCount = 0;
+
+  state.manualStmtRows.forEach((row, idx) => {
+    const wd = parseFloat(row.withdrawal) || 0;
+    const dep = parseFloat(row.deposit) || 0;
+    totWd += wd;
+    totDep += dep;
+
+    const expected = Math.round((liabMode ? (running + wd - dep) : (running + dep - wd)) * 100) / 100;
+    if (!row.balance_overridden) {
+      row.balance = expected.toFixed(2);
+    }
+    const balVal = parseFloat(row.balance);
+    const hasNumBal = !Number.isNaN(balVal);
+    const isMismatch = row.balance_overridden && (!hasNumBal || Math.abs(balVal - expected) > 0.005);
+    if (row.balance_overridden) overriddenCount += 1;
+    if (isMismatch) mismatchCount += 1;
+    running = hasNumBal ? balVal : expected;
+
+    const tr = document.querySelector(`#msRowsBody tr[data-idx="${idx}"]`);
+    if (tr) {
+      const balInp = tr.querySelector(".ms-col-bal");
+      const rstBtn = tr.querySelector(".ms-reset-bal");
+      if (balInp) {
+        if (!row.balance_overridden) balInp.value = row.balance;
+        balInp.classList.toggle("ms-bal-overridden", !!row.balance_overridden);
+        balInp.classList.toggle("ms-bal-mismatch", !!isMismatch);
+        balInp.title = isMismatch
+          ? `Overridden (formula expected ${expected.toFixed(2)})`
+          : (row.balance_overridden ? "Manually overridden balance" : "Auto-calculated balance");
+      }
+      if (rstBtn) rstBtn.classList.toggle("hidden", !row.balance_overridden);
+    }
+  });
+
+  const bar = document.getElementById("msSummaryBar");
+  if (bar) {
+    const statusTag = mismatchCount > 0
+      ? `<span class="tag status-paid">${mismatchCount} overridden row(s) differ from running math</span>`
+      : (overriddenCount > 0
+        ? `<span class="tag status-tallied">Balanced ✓ (${overriddenCount} overridden)</span>`
+        : `<span class="tag status-tallied">Balanced ✓ (Auto-calculated)</span>`);
+    bar.innerHTML = `
+      <span>Opening: <strong>${fmtINR(opening)}</strong></span>
+      <span>Total Debits: <strong class="text-red">${fmtINR(totWd)}</strong></span>
+      <span>Total Credits: <strong class="text-green">${fmtINR(totDep)}</strong></span>
+      <span>Closing: <strong>${fmtINR(running)}</strong></span>
+      <span>Rows: <strong>${state.manualStmtRows.length}</strong></span>
+      ${statusTag}
+    `;
+  }
+}
+
+function renderManualStmtRows() {
+  const tbody = document.getElementById("msRowsBody");
+  tbody.innerHTML = state.manualStmtRows.map((row, idx) => `
+    <tr data-idx="${idx}">
+      <td class="hint" style="text-align:center">${idx + 1}</td>
+      <td><input type="date" class="control ms-col-date" value="${esc(row.date || "")}" /></td>
+      <td><input type="text" class="control ms-col-part" value="${esc(row.particulars || "")}" placeholder="NEFT / UPI / Cash / Interest..." /></td>
+      <td><input type="number" step="0.01" min="0" class="control num ms-col-wd" value="${esc(row.withdrawal || "")}" placeholder="0.00" /></td>
+      <td><input type="number" step="0.01" min="0" class="control num ms-col-dep" value="${esc(row.deposit || "")}" placeholder="0.00" /></td>
+      <td>
+        <div class="ms-bal-cell">
+          <input type="number" step="0.01" class="control ms-col-bal" value="${esc(row.balance || "")}" />
+          <button type="button" class="ms-reset-bal ${row.balance_overridden ? "" : "hidden"}" title="Restore auto-calculated balance">↺</button>
+        </div>
+      </td>
+      <td>
+        <div class="ms-row-actions">
+          <button type="button" class="btn btn-secondary btn-xs ms-row-ins" title="Insert row below">+</button>
+          <button type="button" class="btn btn-danger btn-xs ms-row-del" title="Remove row">✕</button>
+        </div>
+      </td>
+    </tr>
+  `).join("");
+
+  tbody.querySelectorAll("tr").forEach((tr) => {
+    const idx = Number(tr.dataset.idx);
+    tr.querySelector(".ms-col-date").addEventListener("input", (e) => {
+      state.manualStmtRows[idx].date = e.target.value;
+    });
+    tr.querySelector(".ms-col-part").addEventListener("input", (e) => {
+      state.manualStmtRows[idx].particulars = e.target.value;
+    });
+    tr.querySelector(".ms-col-wd").addEventListener("input", (e) => {
+      state.manualStmtRows[idx].withdrawal = e.target.value;
+      recalcManualStatementRows();
+    });
+    tr.querySelector(".ms-col-dep").addEventListener("input", (e) => {
+      state.manualStmtRows[idx].deposit = e.target.value;
+      recalcManualStatementRows();
+    });
+    tr.querySelector(".ms-col-bal").addEventListener("input", (e) => {
+      state.manualStmtRows[idx].balance_overridden = true;
+      state.manualStmtRows[idx].balance = e.target.value;
+      recalcManualStatementRows();
+    });
+    tr.querySelector(".ms-reset-bal").addEventListener("click", () => {
+      state.manualStmtRows[idx].balance_overridden = false;
+      recalcManualStatementRows();
+    });
+    tr.querySelector(".ms-row-ins").addEventListener("click", () => {
+      const defDate = state.manualStmtRows[idx].date || document.getElementById("msStartDate").value || "";
+      state.manualStmtRows.splice(idx + 1, 0, _blankManualRow(defDate));
+      renderManualStmtRows();
+      const nxt = document.querySelector(`#msRowsBody tr[data-idx="${idx + 1}"] .ms-col-part`);
+      if (nxt) nxt.focus();
+    });
+    tr.querySelector(".ms-row-del").addEventListener("click", () => {
+      if (state.manualStmtRows.length <= 1) {
+        state.manualStmtRows[0] = _blankManualRow(document.getElementById("msStartDate").value || "");
+      } else {
+        state.manualStmtRows.splice(idx, 1);
+      }
+      renderManualStmtRows();
+    });
+  });
+
+  recalcManualStatementRows();
+}
+
+function addManualStmtRows(count = 1, focusNew = false) {
+  const startIdx = state.manualStmtRows.length;
+  const lastDate = startIdx > 0
+    ? (state.manualStmtRows[startIdx - 1].date || document.getElementById("msStartDate").value || "")
+    : (document.getElementById("msStartDate").value || "");
+  for (let i = 0; i < count; i += 1) {
+    state.manualStmtRows.push(_blankManualRow(lastDate));
+  }
+  renderManualStmtRows();
+  if (focusNew) {
+    const target = document.querySelector(`#msRowsBody tr[data-idx="${startIdx}"] .ms-col-date`);
+    if (target) target.focus();
+  }
+}
+
+async function openManualStatementModal(sourceFile = null) {
+  if (!state.data || !state.data.active_client_id) {
+    showToast("Create or select a client profile first.");
+    return;
+  }
+  const prof = state.data.client_profile || {};
+  state.manualStmtEditing = sourceFile || null;
+
+  if (!sourceFile) {
+    document.getElementById("manualStmtModalTitle").textContent = "Create New Statement";
+    document.getElementById("btnSaveManualStmt").textContent = "Save Statement";
+    document.getElementById("msName").value = "";
+    document.getElementById("msStartDate").value = "";
+    document.getElementById("msEndDate").value = "";
+    document.getElementById("msOpeningBal").value = "";
+    document.getElementById("msAccountHolder").value = prof.name || "";
+    document.getElementById("msAccountNo").value = "";
+    document.getElementById("msBankName").value = "";
+    document.getElementById("msBranch").value = prof.default_home_branch || "SHILLONG";
+    document.getElementById("msAccountType").value = "SAVINGS";
+    document.getElementById("msBalanceMode").value = "standard";
+    state.manualStmtRows = [_blankManualRow("")];
+    renderManualStmtRows();
+    document.getElementById("manualStmtModal").classList.remove("hidden");
+    document.getElementById("msName").focus();
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/statement/manual/" + encodeURIComponent(sourceFile));
+    const out = await res.json();
+    if (!res.ok || !out.statement) {
+      showToast(out.error || "Could not load manual statement");
+      return;
+    }
+    const s = out.statement;
+    document.getElementById("manualStmtModalTitle").textContent = `Edit Statement — ${s.statement_name}`;
+    document.getElementById("btnSaveManualStmt").textContent = "Update Statement";
+    document.getElementById("msName").value = s.statement_name || "";
+    document.getElementById("msStartDate").value = s.start_date || "";
+    document.getElementById("msEndDate").value = s.end_date || "";
+    document.getElementById("msOpeningBal").value = s.opening_balance || "";
+    document.getElementById("msAccountHolder").value = s.account_holder || "";
+    document.getElementById("msAccountNo").value = s.account_no || "";
+    document.getElementById("msBankName").value = s.bank_name || "";
+    document.getElementById("msBranch").value = s.branch || "";
+    document.getElementById("msAccountType").value = s.account_type && s.account_type !== "UNKNOWN" ? s.account_type : "SAVINGS";
+    document.getElementById("msBalanceMode").value = s.balance_mode === "liability_positive" ? "liability_positive" : "standard";
+    state.manualStmtRows = (s.rows && s.rows.length) ? s.rows.map((r) => ({ ...r })) : [_blankManualRow("")];
+    renderManualStmtRows();
+    document.getElementById("manualStmtModal").classList.remove("hidden");
+  } catch (err) {
+    showToast("Failed to load statement: " + err.message);
+  }
+}
+window.openManualStatementModal = openManualStatementModal;
+
+async function saveManualStatement() {
+  const statementName = document.getElementById("msName").value.trim();
+  if (!statementName) {
+    showToast("Please enter a Statement Name");
+    document.getElementById("msName").focus();
+    return;
+  }
+
+  // Drop trailing completely untouched blank rows if user added extra empty rows
+  const rows = state.manualStmtRows.filter((r) =>
+    (r.date || "").trim() || (r.particulars || "").trim() || (r.withdrawal || "").trim() || (r.deposit || "").trim()
+  );
+  if (!rows.length) {
+    showToast("Enter at least one transaction row");
+    return;
+  }
+  for (let i = 0; i < rows.length; i += 1) {
+    if (!(rows[i].date || "").trim()) {
+      showToast(`Row ${i + 1}: Date is required`);
+      return;
+    }
+    if (!(rows[i].particulars || "").trim()) {
+      showToast(`Row ${i + 1}: Transaction Details / Particulars is required`);
+      return;
+    }
+  }
+
+  const payload = {
+    statement_name: statementName,
+    start_date: document.getElementById("msStartDate").value,
+    end_date: document.getElementById("msEndDate").value,
+    opening_balance: document.getElementById("msOpeningBal").value.trim(),
+    account_holder: document.getElementById("msAccountHolder").value.trim(),
+    account_no: document.getElementById("msAccountNo").value.trim(),
+    bank_name: document.getElementById("msBankName").value.trim(),
+    branch: document.getElementById("msBranch").value.trim(),
+    account_type: document.getElementById("msAccountType").value,
+    balance_mode: document.getElementById("msBalanceMode").value,
+    rows: rows.map((r) => ({
+      date: r.date,
+      particulars: r.particulars,
+      chq_no: r.chq_no || "",
+      withdrawal: r.withdrawal,
+      deposit: r.deposit,
+      balance: r.balance,
+      balance_overridden: !!r.balance_overridden,
+    })),
+  };
+
+  const btn = document.getElementById("btnSaveManualStmt");
+  btn.disabled = true;
+  try {
+    const isEdit = !!state.manualStmtEditing;
+    const qs = buildFilterQuery() + "&include_state=1";
+    const url = isEdit
+      ? `/api/statement/manual/${encodeURIComponent(state.manualStmtEditing)}?${qs}`
+      : `/api/statement/manual?${qs}`;
+    const res = await fetch(url, {
+      method: isEdit ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const out = await res.json();
+    if (!res.ok) {
+      showToast(out.error || "Failed to save statement");
+      return;
+    }
+    document.getElementById("manualStmtModal").classList.add("hidden");
+    showToast(isEdit ? `Updated statement "${out.source_file}"` : `Created statement "${out.source_file}"`);
+    if (out.state) applyStatePayload(out.state);
+    else fetchState();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function savePartyRemark(party, remark) {
   await fetch("/api/party/remark", {
     method: "POST",
@@ -1925,20 +2278,57 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Client Switcher, Create, Edit & Delete
   document.getElementById("selClient").addEventListener("change", async (e) => {
-    const cid = e.target.value;
-    if (!cid) return;
-    await fetch("/api/clients/select", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_id: cid }),
-    });
-    state.selectedParties.clear();
-    state.txnById.clear();
-    state.txnFilter = "ALL";
-    resetPages();
-    closePartyDrawer();
-    state.filter = { scope: "all", fy: "", file: "", month: "", date_from: "", date_to: "", bank: "", account_type: "", account_no: "", channel: "", search: "" };
-    fetchState();
+    const selClient = e.target;
+    const cid = selClient.value;
+    const prevCid = (state.data && state.data.active_client_id) || "";
+    if (!cid || state.isSwitchingClient) {
+      selClient.value = prevCid;
+      return;
+    }
+
+    state.isSwitchingClient = true;
+    selClient.disabled = true;
+    state.clientSwitchSeq += 1;
+    const seq = state.clientSwitchSeq;
+    abortInFlightFetches();
+
+    try {
+      const res = await fetch("/api/clients/select?scope=all&include_state=1", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_id: cid }),
+      });
+      let out = null;
+      try {
+        out = await res.json();
+      } catch (_) {
+        out = null;
+      }
+      if (!res.ok || !out || !out.ok) {
+        throw new Error((out && out.error) || `Failed to switch client (HTTP ${res.status})`);
+      }
+      if (seq !== state.clientSwitchSeq) return;
+
+      state.selectedParties.clear();
+      state.txnById.clear();
+      state.txnFilter = "ALL";
+      resetPages();
+      closePartyDrawer();
+      state.filter = { scope: "all", fy: "", file: "", month: "", date_from: "", date_to: "", bank: "", account_type: "", account_no: "", channel: "", search: "" };
+      const inpSearch = document.getElementById("inpSearch");
+      if (inpSearch) inpSearch.value = "";
+
+      if (out.state) applyStatePayload(out.state);
+      else await fetchState();
+    } catch (err) {
+      selClient.value = prevCid;
+      showToast((err && err.message) || "Failed to switch client");
+    } finally {
+      state.isSwitchingClient = false;
+      const hasClients = Boolean(state.data && state.data.clients && state.data.clients.length);
+      selClient.disabled = !hasClients;
+    }
   });
 
   document.getElementById("btnNewClient").addEventListener("click", () => openClientModal("create"));
@@ -2537,6 +2927,22 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   document.getElementById("btnOpenUpload").addEventListener("click", () => switchTab("rules-import"));
+  document.getElementById("btnNewManualStmt").addEventListener("click", () => openManualStatementModal(null));
+  const btnMsImport = document.getElementById("btnCreateManualStmtImport");
+  if (btnMsImport) btnMsImport.addEventListener("click", () => openManualStatementModal(null));
+  document.getElementById("btnMsAddRow").addEventListener("click", () => addManualStmtRows(1, true));
+  document.getElementById("btnMsAdd5Rows").addEventListener("click", () => addManualStmtRows(5, false));
+  document.getElementById("msOpeningBal").addEventListener("input", () => recalcManualStatementRows());
+  document.getElementById("msBalanceMode").addEventListener("change", () => recalcManualStatementRows());
+  document.getElementById("msStartDate").addEventListener("change", (e) => {
+    const val = e.target.value;
+    if (val && state.manualStmtRows.length && !state.manualStmtRows[0].date) {
+      state.manualStmtRows[0].date = val;
+      const firstDateInp = document.querySelector('#msRowsBody tr[data-idx="0"] .ms-col-date');
+      if (firstDateInp) firstDateInp.value = val;
+    }
+  });
+  document.getElementById("btnSaveManualStmt").addEventListener("click", saveManualStatement);
   document.getElementById("btnTriggerUpload").addEventListener("click", () => document.getElementById("fileInput").click());
   document.getElementById("fileInput").addEventListener("change", (e) => {
     enqueueFiles(e.target.files);

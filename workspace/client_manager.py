@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import time
 
 
 def resolve_data_root(explicit_data_dir: str | Path | None = None) -> Path:
@@ -71,8 +72,16 @@ class ClientManager:
 
     def _save_index(self, data: dict) -> None:
         tmp = self.index_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.index_path)
+        payload = json.dumps(data, indent=2, ensure_ascii=False)
+        for attempt in range(5):
+            tmp.write_text(payload, encoding="utf-8")
+            try:
+                tmp.replace(self.index_path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
 
     def _bootstrap_seed_client(self, root_dir: Path) -> None:
         """Auto-create default client from existing bank folders in dev workspace (migration-safe)."""

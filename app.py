@@ -58,7 +58,14 @@ from cleaner.normalizer import (
     update_suggestions_after_merge,
 )
 from exporter.csv_export import export_csv_dataset
-from parsers.models import ParsedStatement, PasswordRequiredError, RawTransaction, ReconciliationReport, make_account_label
+from parsers.models import (
+    ParsedStatement,
+    PasswordRequiredError,
+    RawTransaction,
+    ReconciliationReport,
+    StatementMetadata,
+    make_account_label,
+)
 from parsers.ocr_engine import file_sha256, release_ocr_engine, set_ocr_progress_callback
 from version import get_version
 from workspace.client_manager import ClientManager
@@ -348,6 +355,10 @@ class ActiveWorkspace:
 
         if self.store is not None:
             self.store.prune_missing(seen_names)
+            for manual_st in self.store.load_manual_statements():
+                if manual_st.metadata.source_file not in seen_names:
+                    statements.append(manual_st)
+                    file_fingerprints.append((manual_st.metadata.source_file, 0, 0, "MANUAL"))
         if used_ocr:
             release_ocr_engine()
 
@@ -722,6 +733,7 @@ def _serialize_statement(
         "is_excluded": is_excluded,
         "parser_used": m.parser_used,
         "is_ocr": m.is_ocr,
+        "is_manual": m.parser_used == "manual_entry",
         "txn_count": r.txn_count,
         "computed_withdrawals": float(r.computed_withdrawals),
         "expected_withdrawals": float(r.expected_withdrawals) if r.expected_withdrawals is not None else None,
@@ -759,6 +771,219 @@ def _safe_upload_name(upload) -> str:
     raw = str(getattr(upload, "raw_filename", None) or upload.filename or "statement").replace("\\", "/")
     name = Path(raw).name.strip()
     return "".join(c if c not in '<>:"/\\|?*' else "_" for c in name) or "statement"
+
+
+def _safe_statement_name(raw_name: str) -> str:
+    raw = str(raw_name or "").replace("\\", "/").strip()
+    name = Path(raw).name.strip() if raw else ""
+    return "".join(c if c not in '<>:"/\\|?*' else "_" for c in name).strip()
+
+
+def _parse_iso_date_to_dmy(val: str) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s, fmt).date().strftime("%d-%m-%Y")
+        except ValueError:
+            continue
+    return s
+
+
+def _dmy_to_iso_date(val: str) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def _build_manual_parsed_statement(data: dict, default_home_branch: str) -> tuple[ParsedStatement, str]:
+    source_file = _safe_statement_name(str(data.get("statement_name") or ""))
+    if not source_file:
+        raise ValueError("Statement name is required")
+
+    acct_no = str(data.get("account_no") or "").strip()
+    account_holder = str(data.get("account_holder") or "").strip()
+    bank_name = str(data.get("bank_name") or "").strip() or "Manual Bank"
+    home_branch = (str(data.get("branch") or "").strip() or default_home_branch or "SHILLONG").upper()
+    ifsc = str(data.get("ifsc") or "").strip().upper()
+    acct_type = str(data.get("account_type") or "SAVINGS").strip().upper()
+    if acct_type not in ("SAVINGS", "CURRENT", "CC", "OD", "LOAN", "UNKNOWN"):
+        acct_type = "SAVINGS"
+
+    bal_mode = str(data.get("balance_mode") or "auto").strip().lower()
+    if bal_mode not in ("auto", "standard", "liability_positive"):
+        bal_mode = "auto"
+
+    ob_raw = str(data.get("opening_balance") if data.get("opening_balance") is not None else "").strip()
+    opening_bal: Decimal | None = None
+    if ob_raw != "":
+        opening_bal = _parse_money_input(ob_raw)
+        if opening_bal is None:
+            raise ValueError("Invalid Opening Balance")
+
+    raw_rows = data.get("rows")
+    if not isinstance(raw_rows, list) or not raw_rows:
+        raise ValueError("Add at least one transaction row")
+
+    acct_label = make_account_label(bank_name, acct_type, acct_no, source_file)
+    txns: list[RawTransaction] = []
+    running = opening_bal if opening_bal is not None else Decimal("0.00")
+    balance_errors: list[str] = []
+    liab_mode = bal_mode == "liability_positive"
+
+    for idx, r in enumerate(raw_rows):
+        if not isinstance(r, dict):
+            raise ValueError(f"Row {idx + 1}: invalid row format")
+        date_raw = str(r.get("date") or "").strip()
+        particulars = str(r.get("particulars") or "").strip()
+        if not date_raw:
+            raise ValueError(f"Row {idx + 1}: Date is required")
+        if not particulars:
+            raise ValueError(f"Row {idx + 1}: Transaction Details / Particulars is required")
+        try:
+            txn_date = datetime.strptime(date_raw, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError(f"Row {idx + 1}: Invalid Date '{date_raw}' (expected YYYY-MM-DD)")
+
+        wd_raw = str(r.get("withdrawal") if r.get("withdrawal") is not None else "").strip()
+        dep_raw = str(r.get("deposit") if r.get("deposit") is not None else "").strip()
+        wd = _parse_money_input(wd_raw) if wd_raw != "" else Decimal("0.00")
+        dep = _parse_money_input(dep_raw) if dep_raw != "" else Decimal("0.00")
+        if wd is None or wd < Decimal("0.00"):
+            raise ValueError(f"Row {idx + 1}: Invalid Debit/Withdrawal amount")
+        if dep is None or dep < Decimal("0.00"):
+            raise ValueError(f"Row {idx + 1}: Invalid Credit/Deposit amount")
+
+        bal_overridden = bool(r.get("balance_overridden", False))
+        bal_raw = str(r.get("balance") if r.get("balance") is not None else "").strip()
+        expected = (running + wd - dep if liab_mode else running + dep - wd).quantize(Decimal("0.01"))
+        if bal_overridden and bal_raw != "":
+            bal = _parse_money_input(bal_raw)
+            if bal is None:
+                raise ValueError(f"Row {idx + 1}: Invalid Balance amount")
+            if bal != expected:
+                balance_errors.append(
+                    f"Page 1 Row {idx + 1} ({txn_date}): expected {expected:.2f}, found {bal:.2f}"
+                )
+        else:
+            bal = expected
+
+        running = bal
+        btype = "Dr" if (not liab_mode and bal < Decimal("0.00")) else "Cr"
+        chq_no = str(r.get("chq_no") or "").strip()
+        tid = RawTransaction.make_id(source_file, 1, idx + 1, txn_date, wd, dep, bal, particulars)
+        txns.append(
+            RawTransaction(
+                txn_id=tid,
+                date=txn_date,
+                particulars=particulars,
+                chq_no=chq_no,
+                withdrawal=wd,
+                deposit=dep,
+                balance=bal,
+                balance_type=btype,
+                page_no=1,
+                row_idx=idx + 1,
+                source_file=source_file,
+                bank_name=bank_name,
+                account_no=acct_no,
+                account_type=acct_type,
+                account_label=acct_label,
+            )
+        )
+
+    start_raw = str(data.get("start_date") or "").strip()
+    end_raw = str(data.get("end_date") or "").strip()
+    period_from = _parse_iso_date_to_dmy(start_raw) if start_raw else min(t.date for t in txns).strftime("%d-%m-%Y")
+    period_to = _parse_iso_date_to_dmy(end_raw) if end_raw else max(t.date for t in txns).strftime("%d-%m-%Y")
+
+    meta = StatementMetadata(
+        source_file=source_file,
+        file_path="",
+        bank_name=bank_name,
+        account_no=acct_no,
+        account_holder=account_holder,
+        ifsc=ifsc,
+        home_branch=home_branch,
+        period_from=period_from,
+        period_to=period_to,
+        page_count=1,
+        is_readonly=False,
+        account_type=acct_type,
+        account_label=acct_label,
+        parser_used="manual_entry",
+        is_ocr=False,
+    )
+    tot_w = sum((t.withdrawal for t in txns), Decimal("0.00"))
+    tot_d = sum((t.deposit for t in txns), Decimal("0.00"))
+    closing = txns[-1].balance if txns else opening_bal
+    rep = ReconciliationReport(
+        source_file=source_file,
+        txn_count=len(txns),
+        computed_withdrawals=tot_w,
+        expected_withdrawals=None,
+        computed_deposits=tot_d,
+        expected_deposits=None,
+        closing_balance=closing,
+        expected_closing_balance=None,
+        page_checks=[],
+        balance_errors=balance_errors,
+        is_verified=len(txns) > 0 and len(balance_errors) == 0,
+        verification_mode="Manual Entry + Running Balance",
+        brought_forward=opening_bal,
+    )
+    return ParsedStatement(metadata=meta, transactions=txns, reconciliation=rep), bal_mode
+
+
+def _manual_statement_to_payload(st: ParsedStatement, mode_cfg: dict | None = None) -> dict:
+    m = st.metadata
+    r = st.reconciliation
+    mc = mode_cfg or {}
+    bal_mode = str(mc.get("balance_mode") or "auto").strip().lower()
+    liab_mode = bal_mode == "liability_positive"
+    opening = r.brought_forward
+    running = opening if opening is not None else Decimal("0.00")
+
+    rows_out: list[dict] = []
+    for t in sorted(st.transactions, key=lambda x: (x.page_no, x.row_idx)):
+        expected = (running + t.withdrawal - t.deposit if liab_mode else running + t.deposit - t.withdrawal).quantize(
+            Decimal("0.01")
+        )
+        is_overridden = t.balance is not None and t.balance != expected
+        running = t.balance if t.balance is not None else expected
+        rows_out.append(
+            {
+                "date": t.date.isoformat(),
+                "particulars": t.particulars,
+                "chq_no": t.chq_no,
+                "withdrawal": f"{t.withdrawal:.2f}" if t.withdrawal > Decimal("0.00") else "",
+                "deposit": f"{t.deposit:.2f}" if t.deposit > Decimal("0.00") else "",
+                "balance": f"{t.balance:.2f}" if t.balance is not None else "",
+                "balance_overridden": is_overridden,
+            }
+        )
+
+    return {
+        "statement_name": m.source_file,
+        "start_date": _dmy_to_iso_date(m.period_from),
+        "end_date": _dmy_to_iso_date(m.period_to),
+        "account_no": m.account_no,
+        "account_holder": m.account_holder,
+        "bank_name": m.bank_name,
+        "branch": m.home_branch,
+        "ifsc": m.ifsc,
+        "account_type": m.account_type,
+        "opening_balance": f"{opening:.2f}" if opening is not None else "",
+        "balance_mode": bal_mode,
+        "rows": rows_out,
+    }
 
 
 def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
@@ -865,6 +1090,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         if request.path.startswith("/api/"):
             ws.ensure_loaded()
 
+    @app.hook("after_request")
+    def _no_cache_api():
+        if request.path.startswith("/api/"):
+            response.set_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            response.set_header("Pragma", "no-cache")
+
     @app.get("/")
     def index():
         return static_file("index.html", root=str(STATIC_DIR))
@@ -922,10 +1153,39 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
     def api_select_client():
         data = request.json or {}
         cid = str(data.get("client_id") or "").strip()
+        if not cid:
+            response.content_type = "application/json; charset=utf-8"
+            return HTTPResponse(status=400, body=json.dumps({"error": "client_id is required"}))
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
-            ws.cm.set_active_client(cid)
-            ws.load_active_client()
-            return {"ok": True, "active_client_id": ws.client_id}
+            prev_cid = ws.client_id
+            try:
+                ws.cm.set_active_client(cid)
+                ws.load_active_client()
+            except ValueError as exc:
+                return HTTPResponse(
+                    status=404,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({"error": str(exc)}, ensure_ascii=False),
+                )
+            except Exception as exc:
+                if prev_cid and prev_cid != cid:
+                    try:
+                        ws.cm.set_active_client(prev_cid)
+                        ws.load_active_client()
+                    except Exception:
+                        pass
+                return HTTPResponse(
+                    status=500,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({"error": f"Failed to switch client: {exc}"}, ensure_ascii=False),
+                )
+            res: dict = {"ok": True, "active_client_id": ws.client_id}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
 
     @app.put("/api/clients/<client_id>")
     def api_update_client(client_id):
@@ -1290,10 +1550,15 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             return HTTPResponse(status=400, body=json.dumps({"error": "No active client"}))
         safe_name = Path(urllib.parse.unquote(filename)).name
         target = ws.uploads_dir / safe_name
-        if not target.exists():
-            return HTTPResponse(status=400, body=json.dumps({"error": "Only uploaded files in this client workspace can be removed."}))
-        target.unlink()
         with ws.lock:
+            is_manual_stmt = any(
+                s.metadata.source_file == safe_name and s.metadata.parser_used == "manual_entry"
+                for s in ws.statements
+            )
+            if target.exists():
+                target.unlink()
+            elif not is_manual_stmt:
+                return HTTPResponse(status=400, body=json.dumps({"error": "Only uploaded files in this client workspace can be removed."}))
             ws.remove_loaded_statement(safe_name)
         return {"ok": True}
 
@@ -1802,6 +2067,130 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             ws.invalidate_cache(full=True)
 
             res: dict = {"ok": True, "source_file": source_file, "mode": modes.get(source_file) or {"balance_mode": "auto", "swap_dr_cr": False, "account_type": ""}}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.get("/api/statement/manual/<source_file>")
+    def api_get_manual_statement(source_file):
+        safe_name = _safe_statement_name(urllib.parse.unquote(source_file))
+        with ws.lock:
+            st = next((s for s in ws.statements if s.metadata.source_file == safe_name), None)
+            if st is None or st.metadata.parser_used != "manual_entry":
+                return HTTPResponse(status=404, body=json.dumps({"error": f"Manual statement '{safe_name}' not found"}))
+            mode_cfg = (ws.state.get("statement_modes") or {}).get(safe_name) or {}
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps({"ok": True, "statement": _manual_statement_to_payload(st, mode_cfg)}, ensure_ascii=False)
+
+    @app.post("/api/statement/manual")
+    def api_create_manual_statement():
+        if not ws.client_id:
+            return HTTPResponse(status=400, body=json.dumps({"error": "No active client"}))
+        data = request.json or {}
+        default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
+        try:
+            parsed, bal_mode = _build_manual_parsed_statement(data, default_home)
+        except ValueError as exc:
+            return HTTPResponse(status=400, body=json.dumps({"error": str(exc)}))
+
+        src = parsed.metadata.source_file
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+
+        with ws.lock:
+            if any(s.metadata.source_file == src for s in ws.statements):
+                return HTTPResponse(status=409, body=json.dumps({"error": f"A statement named '{src}' already exists"}))
+
+            modes = dict(ws.state.get("statement_modes") or {})
+            if bal_mode != "auto":
+                modes[src] = {"balance_mode": bal_mode, "swap_dr_cr": False, "account_type": ""}
+                ws.state["statement_modes"] = modes
+                if ws.store is not None:
+                    ws.store.set_setting("statement_modes", json.dumps(modes, ensure_ascii=False))
+
+            if ws.store is not None:
+                ws.store.upsert_statement(parsed, "MANUAL", 0, 0, "MANUAL")
+            ws.statements.append(parsed)
+            ws.invalidate_cache(full=True)
+            ws.run_auto_merge_90()
+
+            res: dict = {"ok": True, "source_file": src}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.put("/api/statement/manual/<source_file>")
+    def api_update_manual_statement(source_file):
+        if not ws.client_id:
+            return HTTPResponse(status=400, body=json.dumps({"error": "No active client"}))
+        old_name = _safe_statement_name(urllib.parse.unquote(source_file))
+        data = request.json or {}
+        default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
+        try:
+            parsed, bal_mode = _build_manual_parsed_statement(data, default_home)
+        except ValueError as exc:
+            return HTTPResponse(status=400, body=json.dumps({"error": str(exc)}))
+
+        new_name = parsed.metadata.source_file
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+
+        with ws.lock:
+            existing = next((s for s in ws.statements if s.metadata.source_file == old_name), None)
+            if existing is None or existing.metadata.parser_used != "manual_entry":
+                return HTTPResponse(status=404, body=json.dumps({"error": f"Manual statement '{old_name}' not found"}))
+
+            if new_name != old_name and any(s.metadata.source_file == new_name for s in ws.statements):
+                return HTTPResponse(status=409, body=json.dumps({"error": f"A statement named '{new_name}' already exists"}))
+
+            if new_name != old_name:
+                if ws.store is not None:
+                    ws.store.rename_statement(old_name, new_name)
+                ws.state["excluded_files"] = [
+                    new_name if x == old_name else x for x in (ws.state.get("excluded_files") or [])
+                ]
+                for m in (ws.state.get("manual_transactions") or []):
+                    if m.get("source_file") == old_name:
+                        m["source_file"] = new_name
+                ob_ovs = ws.state.get("statement_opening_overrides") or {}
+                if old_name in ob_ovs:
+                    ob_ovs[new_name] = ob_ovs.pop(old_name)
+                modes = dict(ws.state.get("statement_modes") or {})
+                if old_name in modes:
+                    modes[new_name] = modes.pop(old_name)
+                    ws.state["statement_modes"] = modes
+
+            # Clear stale statement_opening_overrides when user explicitly saves Opening Balance in the builder
+            ob_ovs = ws.state.get("statement_opening_overrides") or {}
+            if new_name in ob_ovs:
+                ob_ovs.pop(new_name, None)
+                if ws.store is not None:
+                    ws.store.set_statement_opening_override(new_name, None)
+
+            modes = dict(ws.state.get("statement_modes") or {})
+            prev_cfg = modes.get(new_name) or {}
+            if bal_mode == "auto" and not prev_cfg.get("swap_dr_cr") and not prev_cfg.get("account_type"):
+                modes.pop(new_name, None)
+            else:
+                modes[new_name] = {
+                    "balance_mode": bal_mode,
+                    "swap_dr_cr": bool(prev_cfg.get("swap_dr_cr", False)),
+                    "account_type": str(prev_cfg.get("account_type") or ""),
+                }
+            ws.state["statement_modes"] = modes
+            if ws.store is not None:
+                ws.store.set_setting("statement_modes", json.dumps(modes, ensure_ascii=False))
+                ws.store.upsert_statement(parsed, "MANUAL", 0, 0, "MANUAL")
+
+            ws.statements = [
+                s for s in ws.statements if s.metadata.source_file not in (old_name, new_name)
+            ] + [parsed]
+            ws.invalidate_cache(full=True)
+            ws.run_auto_merge_90()
+
+            res: dict = {"ok": True, "source_file": new_name}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
             response.content_type = "application/json; charset=utf-8"

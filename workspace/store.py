@@ -201,6 +201,76 @@ class WorkspaceStore:
         finally:
             conn.close()
 
+    def _hydrate_statement_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> ParsedStatement:
+        source_file = row["source_file"]
+        meta_dict = json.loads(row["metadata_json"])
+        metadata = StatementMetadata(**meta_dict)
+
+        rec_dict = json.loads(row["reconciliation_json"])
+        page_checks = [
+            PageCheck(
+                page_no=pc["page_no"],
+                computed_w=Decimal(pc["computed_w"]),
+                expected_w=_str_to_dec(pc["expected_w"]),
+                computed_d=Decimal(pc["computed_d"]),
+                expected_d=_str_to_dec(pc["expected_d"]),
+                closing_balance=_str_to_dec(pc["closing_balance"]),
+                expected_closing_balance=_str_to_dec(pc["expected_closing_balance"]),
+                ok=bool(pc["ok"]),
+                note=pc.get("note", ""),
+            )
+            for pc in rec_dict.get("page_checks", [])
+        ]
+        reconciliation = ReconciliationReport(
+            source_file=rec_dict["source_file"],
+            txn_count=rec_dict["txn_count"],
+            computed_withdrawals=Decimal(rec_dict["computed_withdrawals"]),
+            expected_withdrawals=_str_to_dec(rec_dict["expected_withdrawals"]),
+            computed_deposits=Decimal(rec_dict["computed_deposits"]),
+            expected_deposits=_str_to_dec(rec_dict["expected_deposits"]),
+            closing_balance=_str_to_dec(rec_dict["closing_balance"]),
+            expected_closing_balance=_str_to_dec(rec_dict["expected_closing_balance"]),
+            page_checks=page_checks,
+            balance_errors=list(rec_dict.get("balance_errors", [])),
+            is_verified=bool(rec_dict["is_verified"]),
+            verification_mode=rec_dict.get("verification_mode", "3-Layer (Row + Page + Grand Total)"),
+            brought_forward=_str_to_dec(rec_dict.get("brought_forward")),
+        )
+
+        txn_rows = conn.execute(
+            """
+            SELECT txn_id, date, particulars, chq_no, withdrawal, deposit, balance,
+                   balance_type, page_no, row_idx, source_file, bank_name,
+                   account_no, account_type, account_label
+            FROM raw_transactions
+            WHERE source_file = ?
+            ORDER BY id ASC
+            """,
+            (source_file,),
+        ).fetchall()
+
+        transactions = [
+            RawTransaction(
+                txn_id=r["txn_id"],
+                date=date.fromisoformat(r["date"]),
+                particulars=r["particulars"],
+                chq_no=r["chq_no"],
+                withdrawal=Decimal(r["withdrawal"]),
+                deposit=Decimal(r["deposit"]),
+                balance=_str_to_dec(r["balance"]),
+                balance_type=r["balance_type"],
+                page_no=r["page_no"],
+                row_idx=r["row_idx"],
+                source_file=r["source_file"],
+                bank_name=r["bank_name"],
+                account_no=r["account_no"],
+                account_type=r["account_type"],
+                account_label=r["account_label"],
+            )
+            for r in txn_rows
+        ]
+        return ParsedStatement(metadata=metadata, transactions=transactions, reconciliation=reconciliation)
+
     def get_statement_if_fresh(
         self,
         source_file: str,
@@ -213,7 +283,7 @@ class WorkspaceStore:
         try:
             row = conn.execute(
                 """
-                SELECT file_size, file_mtime_ns, mapping_hash, is_readonly, metadata_json, reconciliation_json
+                SELECT source_file, file_size, file_mtime_ns, mapping_hash, is_readonly, metadata_json, reconciliation_json
                 FROM statements
                 WHERE source_file = ?
                 """,
@@ -228,74 +298,23 @@ class WorkspaceStore:
                 or bool(row["is_readonly"]) != bool(is_readonly)
             ):
                 return None
+            return self._hydrate_statement_row(conn, row)
+        finally:
+            conn.close()
 
-            meta_dict = json.loads(row["metadata_json"])
-            metadata = StatementMetadata(**meta_dict)
-
-            rec_dict = json.loads(row["reconciliation_json"])
-            page_checks = [
-                PageCheck(
-                    page_no=pc["page_no"],
-                    computed_w=Decimal(pc["computed_w"]),
-                    expected_w=_str_to_dec(pc["expected_w"]),
-                    computed_d=Decimal(pc["computed_d"]),
-                    expected_d=_str_to_dec(pc["expected_d"]),
-                    closing_balance=_str_to_dec(pc["closing_balance"]),
-                    expected_closing_balance=_str_to_dec(pc["expected_closing_balance"]),
-                    ok=bool(pc["ok"]),
-                    note=pc.get("note", ""),
-                )
-                for pc in rec_dict.get("page_checks", [])
-            ]
-            reconciliation = ReconciliationReport(
-                source_file=rec_dict["source_file"],
-                txn_count=rec_dict["txn_count"],
-                computed_withdrawals=Decimal(rec_dict["computed_withdrawals"]),
-                expected_withdrawals=_str_to_dec(rec_dict["expected_withdrawals"]),
-                computed_deposits=Decimal(rec_dict["computed_deposits"]),
-                expected_deposits=_str_to_dec(rec_dict["expected_deposits"]),
-                closing_balance=_str_to_dec(rec_dict["closing_balance"]),
-                expected_closing_balance=_str_to_dec(rec_dict["expected_closing_balance"]),
-                page_checks=page_checks,
-                balance_errors=list(rec_dict.get("balance_errors", [])),
-                is_verified=bool(rec_dict["is_verified"]),
-                verification_mode=rec_dict.get("verification_mode", "3-Layer (Row + Page + Grand Total)"),
-                brought_forward=_str_to_dec(rec_dict.get("brought_forward")),
-            )
-
-            txn_rows = conn.execute(
+    def load_manual_statements(self) -> list[ParsedStatement]:
+        """Load all manually created statements stored directly in SQLite."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
                 """
-                SELECT txn_id, date, particulars, chq_no, withdrawal, deposit, balance,
-                       balance_type, page_no, row_idx, source_file, bank_name,
-                       account_no, account_type, account_label
-                FROM raw_transactions
-                WHERE source_file = ?
-                ORDER BY id ASC
-                """,
-                (source_file,),
+                SELECT source_file, file_size, file_mtime_ns, mapping_hash, is_readonly, metadata_json, reconciliation_json
+                FROM statements
+                WHERE mapping_hash = 'MANUAL'
+                ORDER BY parsed_at ASC, source_file ASC
+                """
             ).fetchall()
-
-            transactions = [
-                RawTransaction(
-                    txn_id=r["txn_id"],
-                    date=date.fromisoformat(r["date"]),
-                    particulars=r["particulars"],
-                    chq_no=r["chq_no"],
-                    withdrawal=Decimal(r["withdrawal"]),
-                    deposit=Decimal(r["deposit"]),
-                    balance=_str_to_dec(r["balance"]),
-                    balance_type=r["balance_type"],
-                    page_no=r["page_no"],
-                    row_idx=r["row_idx"],
-                    source_file=r["source_file"],
-                    bank_name=r["bank_name"],
-                    account_no=r["account_no"],
-                    account_type=r["account_type"],
-                    account_label=r["account_label"],
-                )
-                for r in txn_rows
-            ]
-            return ParsedStatement(metadata=metadata, transactions=transactions, reconciliation=reconciliation)
+            return [self._hydrate_statement_row(conn, row) for row in rows]
         finally:
             conn.close()
 
@@ -417,10 +436,71 @@ class WorkspaceStore:
         finally:
             conn.close()
 
+    def rename_statement(self, old_source_file: str, new_source_file: str) -> None:
+        """Rename a statement's source_file across all SQLite tables while preserving FK integrity."""
+        if not old_source_file or not new_source_file or old_source_file == new_source_file:
+            return
+        conn = self._connect()
+        try:
+            with conn:
+                old_row = conn.execute(
+                    """
+                    SELECT file_path, file_sha256, file_size, file_mtime_ns, mapping_hash,
+                           is_readonly, metadata_json, reconciliation_json, parsed_at
+                    FROM statements WHERE source_file = ?
+                    """,
+                    (old_source_file,),
+                ).fetchone()
+                if old_row is None:
+                    return
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO statements (
+                        source_file, file_path, file_sha256, file_size, file_mtime_ns,
+                        mapping_hash, is_readonly, metadata_json, reconciliation_json, parsed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_source_file,
+                        old_row["file_path"],
+                        old_row["file_sha256"],
+                        old_row["file_size"],
+                        old_row["file_mtime_ns"],
+                        old_row["mapping_hash"],
+                        old_row["is_readonly"],
+                        old_row["metadata_json"],
+                        old_row["reconciliation_json"],
+                        old_row["parsed_at"],
+                    ),
+                )
+                conn.execute(
+                    "UPDATE raw_transactions SET source_file = ? WHERE source_file = ?",
+                    (new_source_file, old_source_file),
+                )
+                conn.execute(
+                    "UPDATE manual_transactions SET source_file = ? WHERE source_file = ?",
+                    (new_source_file, old_source_file),
+                )
+                conn.execute(
+                    "UPDATE statement_opening_overrides SET source_file = ? WHERE source_file = ?",
+                    (new_source_file, old_source_file),
+                )
+                conn.execute(
+                    "UPDATE excluded_files SET source_file = ? WHERE source_file = ?",
+                    (new_source_file, old_source_file),
+                )
+                conn.execute(
+                    "UPDATE tabular_mappings SET source_file = ? WHERE source_file = ?",
+                    (new_source_file, old_source_file),
+                )
+                conn.execute("DELETE FROM statements WHERE source_file = ?", (old_source_file,))
+        finally:
+            conn.close()
+
     def prune_missing(self, valid_source_files: set[str]) -> None:
         conn = self._connect()
         try:
-            rows = conn.execute("SELECT source_file FROM statements").fetchall()
+            rows = conn.execute("SELECT source_file FROM statements WHERE mapping_hash != 'MANUAL'").fetchall()
             to_delete = [r["source_file"] for r in rows if r["source_file"] not in valid_source_files]
             if to_delete:
                 with conn:
