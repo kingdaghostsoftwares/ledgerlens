@@ -10,7 +10,7 @@ import re
 from rapidfuzz import fuzz, process
 
 from parsers.models import PageCheck, ParsedStatement, ReconciliationReport
-from .classifier import CleanedTransaction, _is_home_branch
+from .classifier import CleanedTransaction, _is_home_branch, get_party_tally_groups
 
 DEFAULT_STATE = {
     "home_branch": "SHILLONG",
@@ -23,6 +23,8 @@ DEFAULT_STATE = {
     "statement_opening_overrides": {},
     "statement_modes": {},
     "deduplicate_overlaps": True,
+    "categories": {},
+    "party_categories": {},
 }
 
 _BF_ERR_RE = re.compile(r"from\s+Brought\s+Forward\s+(-?[\d.]+)", re.IGNORECASE)
@@ -43,6 +45,8 @@ def load_workspace_state(state_path: str | Path) -> dict:
             "statement_opening_overrides": {},
             "statement_modes": {},
             "deduplicate_overlaps": True,
+            "categories": {},
+            "party_categories": {},
         }
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -56,6 +60,8 @@ def load_workspace_state(state_path: str | Path) -> dict:
         merged["statement_opening_overrides"] = dict(merged.get("statement_opening_overrides") or {})
         merged["statement_modes"] = dict(merged.get("statement_modes") or {})
         merged["deduplicate_overlaps"] = bool(merged.get("deduplicate_overlaps", True))
+        merged["categories"] = dict(merged.get("categories") or {})
+        merged["party_categories"] = dict(merged.get("party_categories") or {})
         return merged
     except Exception:
         return dict(DEFAULT_STATE)
@@ -362,11 +368,12 @@ def apply_workspace_rules(
     state: dict,
     account_home_branches: dict[str, str] | None = None,
 ) -> list[CleanedTransaction]:
-    """Apply per-account Home Branch setting, alias merges, and per-transaction overrides."""
+    """Apply per-account Home Branch setting, alias merges, party category rules, and per-transaction overrides."""
     default_home = (state.get("home_branch") or "SHILLONG").strip().upper()
     acct_branches = {str(k): str(v).strip().upper() for k, v in (account_home_branches or {}).items()}
     aliases = state.get("aliases") or {}
     overrides = state.get("txn_overrides") or {}
+    party_categories = state.get("party_categories") or {}
 
     for t in txns:
         # Dynamic re-evaluation of Home vs Other Branch for cash deposits (per account if configured)
@@ -382,7 +389,12 @@ def apply_workspace_rules(
         # Apply alias mapping
         t.party_name = resolve_alias(t.raw_party, aliases)
 
-        # Apply per-transaction override if any
+        # Apply persistent party-level category rule (auto < party_categories < txn_override)
+        pcat = party_categories.get(t.party_name)
+        if pcat:
+            t.entity_group = str(pcat).strip().upper()
+
+        # Apply per-transaction override if any (highest precedence)
         ov = overrides.get(t.txn_id)
         if ov:
             t.is_manually_edited = True
@@ -390,8 +402,12 @@ def apply_workspace_rules(
                 t.particulars = str(ov["particulars"]).strip()
             if ov.get("party_name"):
                 t.party_name = resolve_alias(str(ov["party_name"]).strip().upper(), aliases)
+                if not ov.get("entity_group"):
+                    ov_pcat = party_categories.get(t.party_name)
+                    if ov_pcat:
+                        t.entity_group = str(ov_pcat).strip().upper()
             if ov.get("entity_group"):
-                t.entity_group = str(ov["entity_group"]).strip()
+                t.entity_group = str(ov["entity_group"]).strip().upper()
             if "remark" in ov:
                 t.remark = str(ov["remark"] or "")
 
@@ -468,7 +484,8 @@ def find_merge_suggestions(
     dismissed = {tuple(sorted(pair)) for pair in (state.get("dismissed_suggestions") or [])}
     suggestions: list[dict] = []
 
-    for group in ("THIRD_PARTY", "SELF_OWN"):
+    merge_groups = sorted(set(get_party_tally_groups(state)) | {"THIRD_PARTY", "SELF_OWN"})
+    for group in merge_groups:
         counts: dict[str, int] = {}
         for t in txns:
             if t.entity_group == group and t.party_name:
@@ -650,7 +667,8 @@ def auto_merge_suggestions(
 
     aliases = state.setdefault("aliases", {})
     all_changed: dict[str, str] = {}
-    for group in ("THIRD_PARTY", "SELF_OWN"):
+    merge_groups = sorted(set(get_party_tally_groups(state)) | {"THIRD_PARTY", "SELF_OWN"})
+    for group in merge_groups:
         grp_sugs = [s for s in sugs if s["entity_group"] == group]
         if not grp_sugs:
             continue
@@ -686,7 +704,8 @@ def update_suggestions_after_merge(
 
     kept = [s for s in existing if s["a"] not in affected and s["b"] not in affected]
 
-    for group in ("THIRD_PARTY", "SELF_OWN"):
+    merge_groups = sorted(set(get_party_tally_groups(state)) | {"THIRD_PARTY", "SELF_OWN"})
+    for group in merge_groups:
         counts: dict[str, int] = {}
         for t in txns:
             if t.entity_group == group and t.party_name:

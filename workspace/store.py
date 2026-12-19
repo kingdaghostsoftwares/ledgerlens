@@ -18,7 +18,7 @@ from parsers.models import (
     StatementMetadata,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _dec_to_str(val: Decimal | None) -> str | None:
@@ -157,6 +157,20 @@ class WorkspaceStore:
                 opening_balance TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS categories (
+                code TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT '',
+                is_builtin INTEGER NOT NULL DEFAULT 0,
+                include_in_party_tally INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS party_categories (
+                party_name TEXT PRIMARY KEY,
+                category_code TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -194,6 +208,11 @@ class WorkspaceStore:
                     }
                     if "particulars" not in existing_cols:
                         conn.execute("ALTER TABLE txn_overrides ADD COLUMN particulars TEXT NOT NULL DEFAULT ''")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
+                if cur_ver < 4:
                     conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                         (str(SCHEMA_VERSION),),
@@ -767,6 +786,28 @@ class WorkspaceStore:
             except Exception:
                 statement_modes = {}
 
+            categories: dict[str, dict] = {}
+            for r in conn.execute(
+                """
+                SELECT code, label, color, is_builtin, include_in_party_tally, sort_order
+                FROM categories
+                ORDER BY sort_order ASC, label ASC
+                """
+            ).fetchall():
+                categories[r["code"]] = {
+                    "code": r["code"],
+                    "label": r["label"],
+                    "color": r["color"],
+                    "is_builtin": bool(r["is_builtin"]),
+                    "include_in_party_tally": bool(r["include_in_party_tally"]),
+                    "sort_order": int(r["sort_order"]),
+                }
+
+            party_categories = {
+                r["party_name"]: r["category_code"]
+                for r in conn.execute("SELECT party_name, category_code FROM party_categories").fetchall()
+            }
+
             return {
                 "home_branch": (settings_map.get("home_branch") or default_home_branch or "SHILLONG").strip().upper(),
                 "aliases": aliases,
@@ -779,6 +820,8 @@ class WorkspaceStore:
                 "statement_modes": statement_modes,
                 "deduplicate_overlaps": settings_map.get("deduplicate_overlaps", "1") != "0",
                 "manual_transactions": manual_transactions,
+                "categories": categories,
+                "party_categories": party_categories,
             }
         finally:
             conn.close()
@@ -984,5 +1027,139 @@ class WorkspaceStore:
                         "INSERT OR REPLACE INTO tabular_mappings(source_file, mapping_json, updated_at) VALUES (?, ?, ?)",
                         (source_file, json.dumps(mapping, ensure_ascii=False), now_str),
                     )
+        finally:
+            conn.close()
+
+    def upsert_category(
+        self,
+        code: str,
+        label: str,
+        color: str = "",
+        is_builtin: bool = False,
+        include_in_party_tally: bool = True,
+        sort_order: int = 100,
+    ) -> None:
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO categories(
+                        code, label, color, is_builtin, include_in_party_tally, sort_order, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        code.strip().upper(),
+                        label.strip(),
+                        color.strip(),
+                        1 if is_builtin else 0,
+                        1 if include_in_party_tally else 0,
+                        int(sort_order),
+                        now_str,
+                    ),
+                )
+        finally:
+            conn.close()
+
+    def delete_category(self, code: str, reassign_to: str = "THIRD_PARTY") -> None:
+        code_u = code.strip().upper()
+        target_u = (reassign_to or "THIRD_PARTY").strip().upper()
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute("DELETE FROM categories WHERE code = ? AND is_builtin = 0", (code_u,))
+                if target_u and target_u != code_u:
+                    conn.execute(
+                        "UPDATE party_categories SET category_code = ?, updated_at = ? WHERE category_code = ?",
+                        (target_u, now_str, code_u),
+                    )
+                    conn.execute(
+                        "UPDATE txn_overrides SET entity_group = ?, updated_at = ? WHERE entity_group = ?",
+                        (target_u, now_str, code_u),
+                    )
+                    conn.execute(
+                        "UPDATE manual_transactions SET entity_group = ?, updated_at = ? WHERE entity_group = ?",
+                        (target_u, now_str, code_u),
+                    )
+                else:
+                    conn.execute("DELETE FROM party_categories WHERE category_code = ?", (code_u,))
+                    conn.execute(
+                        "UPDATE txn_overrides SET entity_group = '', updated_at = ? WHERE entity_group = ?",
+                        (now_str, code_u),
+                    )
+                    conn.execute(
+                        "UPDATE manual_transactions SET entity_group = '', updated_at = ? WHERE entity_group = ?",
+                        (now_str, code_u),
+                    )
+        finally:
+            conn.close()
+
+    def set_party_category(self, party_name: str, category_code: str) -> None:
+        party_u = party_name.strip().upper()
+        cat_u = category_code.strip().upper()
+        if not party_u:
+            return
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                if cat_u:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO party_categories(party_name, category_code, updated_at) VALUES (?, ?, ?)",
+                        (party_u, cat_u, now_str),
+                    )
+                else:
+                    conn.execute("DELETE FROM party_categories WHERE party_name = ?", (party_u,))
+        finally:
+            conn.close()
+
+    def bulk_set_party_categories(self, party_names: Iterable[str], category_code: str) -> None:
+        cat_u = category_code.strip().upper()
+        names = [str(p).strip().upper() for p in party_names if str(p).strip()]
+        if not names:
+            return
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                if cat_u:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO party_categories(party_name, category_code, updated_at) VALUES (?, ?, ?)",
+                        [(n, cat_u, now_str) for n in names],
+                    )
+                else:
+                    conn.executemany(
+                        "DELETE FROM party_categories WHERE party_name = ?",
+                        [(n,) for n in names],
+                    )
+        finally:
+            conn.close()
+
+    def rename_party_category_key(self, old_name: str, new_name: str) -> None:
+        old_u = old_name.strip().upper()
+        new_u = new_name.strip().upper()
+        if not old_u or not new_u or old_u == new_u:
+            return
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                row = conn.execute(
+                    "SELECT category_code FROM party_categories WHERE party_name = ?",
+                    (old_u,),
+                ).fetchone()
+                if row is not None:
+                    existing_new = conn.execute(
+                        "SELECT 1 FROM party_categories WHERE party_name = ?",
+                        (new_u,),
+                    ).fetchone()
+                    if existing_new is None:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO party_categories(party_name, category_code, updated_at) VALUES (?, ?, ?)",
+                            (new_u, row["category_code"], now_str),
+                        )
+                    conn.execute("DELETE FROM party_categories WHERE party_name = ?", (old_u,))
         finally:
             conn.close()

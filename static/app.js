@@ -1,8 +1,7 @@
 "use strict";
 
-const state = {
-  data: null,
-  filter: {
+function defaultFilterState() {
+  return {
     scope: "all",
     fy: "",
     file: "",
@@ -14,13 +13,32 @@ const state = {
     account_no: "",
     channel: "",
     search: "",
-  },
-  partyFilter: "THIRD_PARTY",
-  ycFilter: "THIRD_PARTY",
+    exclude_self: false,
+    party_mode: "",
+    include_categories: [],
+    exclude_categories: [],
+    amount_field: "any",
+    amount_op: "",
+    amount_val: "",
+    amount_max: "",
+    party_name: "",
+  };
+}
+
+const state = {
+  data: null,
+  filter: defaultFilterState(),
+  partyFilter: "ALL",
+  partyStatusFilter: "",
+  ycFilter: "ALL",
   txnFilter: "ALL",
   partyQuickSearch: "",
   partySort: { key: "volume", dir: -1 },
   selectedParties: new Set(),
+  catMgrSearch: "",
+  fmMode: "exclude",
+  fmSelectedCats: new Set(),
+  fmCatSearch: "",
   drawerParty: null,
   drawerPartyData: null,
   drawerMode: "txns",
@@ -146,12 +164,24 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
-function showToast(msg) {
+function showToast(msg, undoFn = null) {
   const el = document.getElementById("toast");
-  el.textContent = msg;
+  if (!el) return;
+  if (undoFn) {
+    el.innerHTML = `<span>${esc(msg)}</span><button type="button" class="toast-undo" id="toastUndoBtn">Undo</button>`;
+    const ub = document.getElementById("toastUndoBtn");
+    if (ub) {
+      ub.onclick = async () => {
+        el.classList.add("hidden");
+        await undoFn();
+      };
+    }
+  } else {
+    el.textContent = msg;
+  }
   el.classList.remove("hidden");
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => el.classList.add("hidden"), 3200);
+  showToast._t = setTimeout(() => el.classList.add("hidden"), undoFn ? 5500 : 3200);
 }
 
 function askConfirm(title, msg, okLabel = "Confirm", okClass = "btn-danger-solid") {
@@ -176,19 +206,83 @@ function askConfirm(title, msg, okLabel = "Confirm", okClass = "btn-danger-solid
   });
 }
 
+function getAllCategories() {
+  return (state.data && Array.isArray(state.data.categories) && state.data.categories) || [];
+}
+
+function getCatMeta(code) {
+  const cUp = String(code || "").toUpperCase();
+  return getAllCategories().find((c) => c.code === cUp) || { code: cUp, label: cUp, color: "#64748b", is_builtin: false, include_in_party_tally: true };
+}
+
+function buildCategoryOptionsHtml(selectedCode, { includeAuto = false, autoLabel = "Auto-detect from Particulars" } = {}) {
+  const cats = getAllCategories();
+  const selUp = String(selectedCode || "").toUpperCase();
+  let html = includeAuto ? `<option value="">${esc(autoLabel)}</option>` : "";
+  html += cats.map((c) => `<option value="${esc(c.code)}" ${c.code === selUp ? "selected" : ""}>${esc(c.label)}</option>`).join("");
+  return html;
+}
+
+function syncCategoryDropdowns() {
+  const editSel = document.getElementById("editTxnGroup");
+  if (editSel) {
+    const cur = editSel.value;
+    editSel.innerHTML = buildCategoryOptionsHtml(cur || "THIRD_PARTY");
+  }
+  const addSel = document.getElementById("addTxnGroup");
+  if (addSel) {
+    const cur = addSel.value;
+    addSel.innerHTML = buildCategoryOptionsHtml(cur, { includeAuto: true });
+  }
+  const bulkSel = document.getElementById("selBulkCategory");
+  if (bulkSel) {
+    const cur = bulkSel.value || "THIRD_PARTY";
+    bulkSel.innerHTML = buildCategoryOptionsHtml(cur);
+  }
+  const drawerSel = document.getElementById("drawerCategorySelect");
+  if (drawerSel && state.drawerPartyData) {
+    drawerSel.innerHTML = buildCategoryOptionsHtml(state.drawerPartyData.entity_group);
+  }
+}
+
+function countActiveAdvancedFilters() {
+  const f = state.filter;
+  let n = 0;
+  if (f.date_from || f.date_to) n += 1;
+  if (f.exclude_self) n += 1;
+  if (f.party_mode && f.party_mode !== "ALL") n += 1;
+  if (f.include_categories && f.include_categories.length) n += f.include_categories.length;
+  if (f.exclude_categories && f.exclude_categories.length) n += f.exclude_categories.length;
+  if (f.amount_op && ((f.amount_op === "between" && (f.amount_val || f.amount_max)) || (f.amount_op !== "between" && f.amount_val))) n += 1;
+  if (f.party_name) n += 1;
+  return n;
+}
+
 function buildFilterQuery() {
+  const f = state.filter;
   const p = new URLSearchParams();
-  p.set("scope", state.filter.scope);
-  if (state.filter.fy) p.set("fy", state.filter.fy);
-  if (state.filter.file) p.set("file", state.filter.file);
-  if (state.filter.month) p.set("month", state.filter.month);
-  if (state.filter.date_from) p.set("date_from", state.filter.date_from);
-  if (state.filter.date_to) p.set("date_to", state.filter.date_to);
-  if (state.filter.bank) p.set("bank", state.filter.bank);
-  if (state.filter.account_type) p.set("account_type", state.filter.account_type);
-  if (state.filter.account_no) p.set("account_no", state.filter.account_no);
-  if (state.filter.channel) p.set("channel", state.filter.channel);
-  if (state.filter.search) p.set("search", state.filter.search);
+  p.set("scope", f.scope);
+  if (f.fy) p.set("fy", f.fy);
+  if (f.file) p.set("file", f.file);
+  if (f.month) p.set("month", f.month);
+  if (f.date_from) p.set("date_from", f.date_from);
+  if (f.date_to) p.set("date_to", f.date_to);
+  if (f.bank) p.set("bank", f.bank);
+  if (f.account_type) p.set("account_type", f.account_type);
+  if (f.account_no) p.set("account_no", f.account_no);
+  if (f.channel) p.set("channel", f.channel);
+  if (f.search) p.set("search", f.search);
+  if (f.exclude_self) p.set("exclude_self", "1");
+  if (f.party_mode && f.party_mode !== "ALL") p.set("party_mode", f.party_mode);
+  if (f.include_categories && f.include_categories.length) p.set("include_categories", f.include_categories.join(","));
+  if (f.exclude_categories && f.exclude_categories.length) p.set("exclude_categories", f.exclude_categories.join(","));
+  if (f.amount_op && (f.amount_val !== "" || f.amount_max !== "")) {
+    p.set("amount_field", f.amount_field || "any");
+    p.set("amount_op", f.amount_op);
+    if (f.amount_val !== "") p.set("amount_val", f.amount_val);
+    if (f.amount_max !== "") p.set("amount_max", f.amount_max);
+  }
+  if (f.party_name) p.set("party_name", f.party_name);
   return p.toString();
 }
 
@@ -291,9 +385,111 @@ function syncFilterControls() {
   if (state.filter.scope === "file" && !state.filter.file && selFile.value) state.filter.file = selFile.value;
   if (state.filter.scope === "month" && !state.filter.month && selMonth.value) state.filter.month = selMonth.value;
 
+  const chkExcl = document.getElementById("chkExcludeSelf");
+  if (chkExcl) chkExcl.checked = Boolean(state.filter.exclude_self);
+
+  const fFrom = document.getElementById("inpFrom");
+  const fTo = document.getElementById("inpTo");
+  if (fFrom) fFrom.value = state.filter.date_from || "";
+  if (fTo) fTo.value = state.filter.date_to || "";
+  const pFrom = document.getElementById("inpPartyDateFrom");
+  const pTo = document.getElementById("inpPartyDateTo");
+  if (pFrom) pFrom.value = state.filter.date_from || "";
+  if (pTo) pTo.value = state.filter.date_to || "";
+  const tFrom = document.getElementById("inpTxnDateFrom");
+  const tTo = document.getElementById("inpTxnDateTo");
+  if (tFrom) tFrom.value = state.filter.date_from || "";
+  if (tTo) tTo.value = state.filter.date_to || "";
+
+  const hasDates = Boolean(state.filter.date_from || state.filter.date_to);
+  const clrPD = document.getElementById("btnClearPartyDates");
+  if (clrPD) clrPD.classList.toggle("hidden", !hasDates);
+  const clrTD = document.getElementById("btnClearTxnDates");
+  if (clrTD) clrTD.classList.toggle("hidden", !hasDates);
+
+  const cnt = countActiveAdvancedFilters();
+  ["filterActiveCount", "partyFilterCount", "txnsFilterCount"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = String(cnt);
+    el.classList.toggle("hidden", cnt === 0);
+  });
+
   document.querySelectorAll(".scope-pill").forEach((b) => {
+    if (!b.dataset.scope) return;
     b.classList.toggle("active", b.dataset.scope === state.filter.scope);
   });
+}
+
+function renderActiveFilterChips() {
+  const strip = document.getElementById("activeFilterChips");
+  if (!strip) return;
+  const f = state.filter;
+  const chips = [];
+  if (f.date_from || f.date_to) {
+    chips.push({ label: `Date: ${f.date_from || "start"} → ${f.date_to || "end"}`, kind: "date" });
+  }
+  if (f.party_mode && f.party_mode !== "ALL") {
+    chips.push({ label: `Category: ${getCatMeta(f.party_mode).label}`, kind: "party_mode" });
+  }
+  if (f.exclude_self) {
+    chips.push({ label: `Excl: ${getCatMeta("SELF_OWN").label}`, kind: "exclude_self", excl: true });
+  }
+  (f.include_categories || []).forEach((code) => {
+    chips.push({ label: `Incl: ${getCatMeta(code).label}`, kind: "inc_cat", value: code });
+  });
+  (f.exclude_categories || []).forEach((code) => {
+    chips.push({ label: `Excl: ${getCatMeta(code).label}`, kind: "exc_cat", value: code, excl: true });
+  });
+  if (f.amount_op && (f.amount_val !== "" || f.amount_max !== "")) {
+    const opMap = { eq: "=", gte: "≥", lte: "≤", gt: ">", lt: "<", between: "between" };
+    const fld = { withdrawal: "Withdrawal", deposit: "Deposit" }[f.amount_field] || "Amount";
+    const lbl = f.amount_op === "between"
+      ? `${fld}: ₹${f.amount_val || "0"} – ₹${f.amount_max || "∞"}`
+      : `${fld} ${opMap[f.amount_op] || f.amount_op} ₹${f.amount_val}`;
+    chips.push({ label: lbl, kind: "amount" });
+  }
+  if (f.party_name) {
+    chips.push({ label: `Party: "${f.party_name}"`, kind: "party_name" });
+  }
+  if (!chips.length) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+  strip.classList.remove("hidden");
+  strip.innerHTML = `<span class="hint" style="font-weight:700">Active Filters:</span>` +
+    chips.map((c, idx) => `<span class="filter-chip ${c.excl ? "filter-chip-excl" : ""}">${esc(c.label)}<button type="button" data-rmchip="${idx}" title="Remove filter">✕</button></span>`).join("") +
+    `<button type="button" class="btn btn-ghost btn-xs" id="btnChipsClearAll">Clear All</button>`;
+  strip.querySelectorAll("[data-rmchip]").forEach((btn) => {
+    btn.onclick = () => {
+      const c = chips[Number(btn.dataset.rmchip)];
+      if (!c) return;
+      if (c.kind === "date") { f.date_from = ""; f.date_to = ""; }
+      else if (c.kind === "party_mode") { f.party_mode = ""; state.partyFilter = "ALL"; state.ycFilter = "ALL"; }
+      else if (c.kind === "exclude_self") { f.exclude_self = false; }
+      else if (c.kind === "inc_cat") { f.include_categories = f.include_categories.filter((x) => x !== c.value); }
+      else if (c.kind === "exc_cat") { f.exclude_categories = f.exclude_categories.filter((x) => x !== c.value); }
+      else if (c.kind === "amount") { f.amount_op = ""; f.amount_val = ""; f.amount_max = ""; }
+      else if (c.kind === "party_name") { f.party_name = ""; }
+      resetPages();
+      fetchState();
+    };
+  });
+  const clrAll = document.getElementById("btnChipsClearAll");
+  if (clrAll) {
+    clrAll.onclick = () => {
+      state.filter = defaultFilterState();
+      state.partyFilter = "ALL";
+      state.partyStatusFilter = "";
+      state.ycFilter = "ALL";
+      state.txnFilter = "ALL";
+      const s = document.getElementById("inpSearch");
+      if (s) s.value = "";
+      resetPages();
+      fetchState();
+    };
+  }
 }
 
 function updateTxnFilterPills(mismatchCount, editedCount, duplicateCount) {
@@ -311,6 +507,8 @@ function updateTxnFilterPills(mismatchCount, editedCount, duplicateCount) {
 function renderAll() {
   if (!state.data) return;
   syncFilterControls();
+  syncCategoryDropdowns();
+  renderActiveFilterChips();
 
   const d = state.data;
   if (d.app_version) {
@@ -347,22 +545,33 @@ function renderAll() {
   }
 
   const k = d.kpis;
+  const scopeTot = d.scope_transaction_total;
+  const txnNote = (scopeTot && scopeTot !== k.txn_count)
+    ? `${k.txn_count} of ${scopeTot} transactions`
+    : `${k.txn_count} transactions`;
   document.getElementById("kpiDeposits").textContent = fmtINR(k.total_deposits);
   document.getElementById("kpiWithdrawals").textContent = fmtINR(k.total_withdrawals);
-  document.getElementById("kpiTxns").textContent = `${k.txn_count} transactions`;
+  document.getElementById("kpiTxns").textContent = txnNote;
   document.getElementById("kpiNet").textContent = `Net: ${fmtINR(k.net_flow)}`;
   document.getElementById("kpiHomeBranchName").textContent = d.cash_summary.home_branch;
   document.getElementById("kpiCashHome").textContent = fmtINR(k.cash_home_total);
   document.getElementById("kpiCashHomeCount").textContent = `${d.cash_summary.home_count} deposits`;
   document.getElementById("kpiCashOther").textContent = fmtINR(k.cash_other_total);
   document.getElementById("kpiCashOtherCount").textContent = `${d.cash_summary.other_count} deposits`;
-  document.getElementById("kpiParties").textContent = k.third_party_count;
-  document.getElementById("kpiUnbalanced").textContent = `${k.third_party_unbalanced_count} with net difference`;
+  const allPartiesShown = (d.party_tallies || []).length;
+  const unbalShown = (d.party_tallies || []).filter((p) => p.status !== "Tallied").length;
+  document.getElementById("kpiParties").textContent = allPartiesShown;
+  document.getElementById("kpiUnbalanced").textContent = `${unbalShown} with net difference`;
 
   updateTxnFilterPills(d.mismatch_total, d.edited_total, d.suppressed_duplicate_total);
   renderAccountSplitStrip(k);
   renderAuditStrip();
   renderActiveTab();
+
+  const cm = document.getElementById("categoryModal");
+  if (cm && !cm.classList.contains("hidden")) {
+    renderCategoryManager("modalCategoryManagerHost");
+  }
 
   if (state.drawerParty) {
     const updated = d.party_tallies.find((p) => p.party_name === state.drawerParty);
@@ -458,8 +667,8 @@ window.jumpToAudit = function (kind) {
   if (kind === "cash") {
     switchTab("cash-deposits");
   } else if (kind === "remarks") {
-    state.partyFilter = "NEEDS_REMARK";
-    document.querySelectorAll("[data-pfilter]").forEach((x) => x.classList.toggle("active", x.dataset.pfilter === "NEEDS_REMARK"));
+    state.partyStatusFilter = "NEEDS_REMARK";
+    document.querySelectorAll("[data-pstatus]").forEach((x) => x.classList.toggle("active", x.dataset.pstatus === "NEEDS_REMARK"));
     switchTab("party-tally");
     renderPartyTally();
   } else if (kind === "mismatches") {
@@ -488,8 +697,66 @@ window.jumpToMismatchFilter = function (sourceFile = "") {
   }
 };
 
+function renderPartyCategoryPills() {
+  const host = document.getElementById("partyCategoryPills");
+  const ycHost = document.getElementById("ycCategoryPills");
+  const cats = getAllCategories().filter((c) => c.include_in_party_tally !== false || c.txn_count > 0);
+  const activeMode = (state.filter.party_mode || "ALL").toUpperCase();
+
+  if (host) {
+    const pills = [
+      `<button type="button" class="pill party-cat-pill ${activeMode === "ALL" ? "active" : ""}" data-pmode="ALL">All Parties</button>`,
+      ...cats.map((c) => {
+        const isAct = activeMode === c.code;
+        const isExcl = c.is_excluded && !isAct;
+        return `<button type="button" class="pill party-cat-pill ${isAct ? "active" : ""} ${isExcl ? "excluded-cat" : ""}" data-pmode="${esc(c.code)}" title="${esc(c.label)} (${c.txn_count} txns · In ${fmtINR(c.total_deposits)} / Out ${fmtINR(c.total_withdrawals)})"><span class="cat-dot" style="background:${esc(c.color || "#64748b")}"></span>${esc(c.label)}</button>`;
+      }),
+    ];
+    host.innerHTML = pills.join("");
+    host.querySelectorAll("[data-pmode]").forEach((b) => {
+      b.onclick = () => {
+        const mode = b.dataset.pmode;
+        state.filter.party_mode = mode === "ALL" ? "" : mode;
+        state.partyFilter = mode;
+        state.ycFilter = mode;
+        state.partyPage = 1;
+        state.yearlyPage = 1;
+        fetchState();
+      };
+    });
+  }
+
+  if (ycHost) {
+    const pills = [
+      `<button type="button" class="pill party-cat-pill ${activeMode === "ALL" ? "active" : ""}" data-ycmode="ALL">All Parties</button>`,
+      ...cats.map((c) => {
+        const isAct = activeMode === c.code;
+        return `<button type="button" class="pill party-cat-pill ${isAct ? "active" : ""}" data-ycmode="${esc(c.code)}"><span class="cat-dot" style="background:${esc(c.color || "#64748b")}"></span>${esc(c.label)}</button>`;
+      }),
+    ];
+    ycHost.innerHTML = pills.join("");
+    ycHost.querySelectorAll("[data-ycmode]").forEach((b) => {
+      b.onclick = () => {
+        const mode = b.dataset.ycmode;
+        state.filter.party_mode = mode === "ALL" ? "" : mode;
+        state.partyFilter = mode;
+        state.ycFilter = mode;
+        state.partyPage = 1;
+        state.yearlyPage = 1;
+        fetchState();
+      };
+    });
+  }
+
+  document.querySelectorAll("[data-pstatus]").forEach((b) => {
+    b.classList.toggle("active", state.partyStatusFilter === b.dataset.pstatus);
+  });
+}
+
 function renderPartyTally() {
   const d = state.data;
+  renderPartyCategoryPills();
+
   const banner = document.getElementById("suggestionsBanner");
   const sugs = d.merge_suggestions || [];
   if (sugs.length) {
@@ -527,15 +794,13 @@ function renderPartyTally() {
   }
 
   let rows = d.party_tallies.slice();
-  if (state.partyFilter === "THIRD_PARTY") rows = rows.filter((r) => r.entity_group === "THIRD_PARTY");
-  else if (state.partyFilter === "SELF_OWN") rows = rows.filter((r) => r.entity_group === "SELF_OWN");
-  else if (state.partyFilter === "UNBALANCED") rows = rows.filter((r) => r.entity_group === "THIRD_PARTY" && r.status !== "Tallied");
-  else if (state.partyFilter === "NEEDS_REMARK") rows = rows.filter((r) => r.entity_group === "THIRD_PARTY" && r.abs_net_difference >= 100000 && !(r.remark || "").trim());
-  else if (state.partyFilter === "TALLIED") rows = rows.filter((r) => r.entity_group === "THIRD_PARTY" && r.status === "Tallied");
+  if (state.partyStatusFilter === "UNBALANCED") rows = rows.filter((r) => r.status !== "Tallied");
+  else if (state.partyStatusFilter === "NEEDS_REMARK") rows = rows.filter((r) => r.abs_net_difference >= 100000 && !(r.remark || "").trim());
+  else if (state.partyStatusFilter === "TALLIED") rows = rows.filter((r) => r.status === "Tallied");
 
   const pq = (state.partyQuickSearch || "").trim().toLowerCase();
   if (pq) {
-    rows = rows.filter((r) => r.party_name.toLowerCase().includes(pq) || (r.remark || "").toLowerCase().includes(pq));
+    rows = rows.filter((r) => r.party_name.toLowerCase().includes(pq) || (r.remark || "").toLowerCase().includes(pq) || (r.entity_group_label || "").toLowerCase().includes(pq));
   }
 
   const sk = state.partySort.key;
@@ -547,10 +812,29 @@ function renderPartyTally() {
   });
 
   const body = document.getElementById("partyTallyBody");
+  const foot = document.getElementById("partyTallyFoot");
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="9" class="hint" style="text-align:center;padding:24px">No parties match this filter.</td></tr>`;
+    body.innerHTML = `<tr><td colspan="10" class="hint" style="text-align:center;padding:24px">No parties match this filter.</td></tr>`;
+    if (foot) foot.innerHTML = "";
     renderPager("partyTallyPager", { page: 1, totalPages: 1, total: 0, pageSize: 100 });
+    updateMergeButton();
     return;
+  }
+
+  const sumD = rows.reduce((acc, r) => acc + Number(r.total_deposits || 0), 0);
+  const sumW = rows.reduce((acc, r) => acc + Number(r.total_withdrawals || 0), 0);
+  const sumTx = rows.reduce((acc, r) => acc + Number(r.txn_count || 0), 0);
+  if (foot) {
+    foot.innerHTML = `<tr class="table-totals-row">
+      <td></td>
+      <td colspan="2">Total (${rows.length} parties shown)</td>
+      <td class="num text-green">${fmtINR(sumD)}</td>
+      <td class="num text-red">${fmtINR(sumW)}</td>
+      <td class="num">${fmtINR(sumD - sumW)}</td>
+      <td colspan="2"></td>
+      <td class="num">${sumTx}</td>
+      <td></td>
+    </tr>`;
   }
 
   const pageSize = 100;
@@ -563,6 +847,7 @@ function renderPartyTally() {
     const statusCls = p.status === "Tallied" ? "status-tallied" : (p.status === "Net Received" ? "status-received" : "status-paid");
     const chans = p.channel_breakdown.map((c) => `<span class="tag">${esc(c.channel)} (${c.count})</span>`).join("");
     const checked = state.selectedParties.has(p.party_name) ? "checked" : "";
+    const meta = getCatMeta(p.entity_group);
     return `
       <tr class="clickable" data-party="${esc(p.party_name)}">
         <td>
@@ -570,7 +855,15 @@ function renderPartyTally() {
         </td>
         <td>
           <strong>${esc(p.party_name)}</strong>
-          ${p.entity_group === "SELF_OWN" ? '<span class="tag">Self/Contra</span>' : ""}
+          <button type="button" class="party-rename-btn" data-rename-party="${esc(p.party_name)}" title="Rename party">✎</button>
+        </td>
+        <td>
+          <div class="inline-cat-wrap">
+            <span class="cat-dot" style="background:${esc(meta.color || "#64748b")}"></span>
+            <select class="inline-cat-select party-cat-sel" data-party="${esc(p.party_name)}" data-prev-cat="${esc(p.entity_group)}" title="Change category for all transactions of this party">
+              ${buildCategoryOptionsHtml(p.entity_group)}
+            </select>
+          </div>
         </td>
         <td class="num text-green">${fmtINR(p.total_deposits)}</td>
         <td class="num text-red">${fmtINR(p.total_withdrawals)}</td>
@@ -602,9 +895,14 @@ function renderPartyTally() {
 
 function updateMergeButton() {
   const btn = document.getElementById("btnMergeSelected");
+  const blk = document.getElementById("btnBulkAssignCat");
   const clr = document.getElementById("btnClearPartySelection");
   const n = state.selectedParties.size;
   btn.classList.toggle("hidden", n < 1);
+  if (blk) {
+    blk.classList.toggle("hidden", n < 1);
+    blk.textContent = `Assign Category (${n})`;
+  }
   if (clr) clr.classList.toggle("hidden", n < 1);
   btn.textContent = n === 1 ? "Rename / Merge Into... (1)" : `Merge Selected Parties (${n})`;
 }
@@ -640,10 +938,10 @@ function openManualMergeModal(partiesArr) {
 }
 
 function renderYearlyComparison() {
+  renderPartyCategoryPills();
   const yc = state.data.yearly_comparison;
   const fys = yc.fys;
-  let rows = yc.party_rows;
-  if (state.ycFilter !== "ALL") rows = rows.filter((r) => r.entity_group === state.ycFilter);
+  const rows = yc.party_rows.slice();
 
   const pageSize = 100;
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
@@ -900,9 +1198,12 @@ async function renderAllTxns() {
         </td>
         <td>
           <div>${esc(t.account_label || t.source_file)}</div>
-          <div style="margin-top:2px">
+          <div class="inline-cat-wrap" style="margin-top:3px">
+            <span class="cat-dot" style="background:${esc(getCatMeta(t.entity_group).color || "#64748b")}"></span>
+            <select class="inline-cat-select txn-cat-sel" data-txn-id="${esc(t.txn_id)}" data-prev-cat="${esc(t.entity_group)}" title="Change category for this transaction">
+              ${buildCategoryOptionsHtml(t.entity_group)}
+            </select>
             <span class="tag">${esc(t.channel)}</span>
-            <span class="tag">${esc(t.entity_group_label)}</span>
           </div>
         </td>
         <td>
@@ -934,6 +1235,22 @@ async function renderAllTxns() {
     `;
   }).join("") || `<tr><td colspan="8" class="hint" style="text-align:center;padding:24px">${emptyMsg}</td></tr>`;
 
+  const foot = document.getElementById("allTxnsFoot");
+  if (foot) {
+    const ft = data.filtered_totals;
+    if (ft && ft.count > 0) {
+      foot.innerHTML = `<tr class="table-totals-row">
+        <td colspan="4">Filtered Total (${ft.count.toLocaleString("en-IN")} transactions)</td>
+        <td class="num text-red">${fmtINR(ft.withdrawals)}</td>
+        <td class="num text-green">${fmtINR(ft.deposits)}</td>
+        <td class="num">Net: ${fmtINR(ft.net)}</td>
+        <td></td>
+      </tr>`;
+    } else {
+      foot.innerHTML = "";
+    }
+  }
+
   renderPager("allTxnsPager", {
     page: data.page,
     totalPages: data.total_pages,
@@ -948,14 +1265,17 @@ async function renderAllTxns() {
 async function renderSelfCharges() {
   const so = state.data.self_and_other;
   document.getElementById("selfOtherCards").innerHTML = so.summary.map((s) => `
-    <div class="kpi-card">
-      <div class="kpi-label">${esc(s.label)}</div>
+    <div class="kpi-card ${s.is_excluded ? "kpi-card-excluded" : ""}">
+      <div class="kpi-label" style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <span style="display:inline-flex;align-items:center;gap:5px"><span class="cat-dot" style="background:${esc(getCatMeta(s.entity_group).color || "#64748b")}"></span>${esc(s.label)}</span>
+        ${s.is_excluded ? `<span class="tag badge-excl">Excluded</span>` : ""}
+      </div>
       <div class="kpi-value">${s.count} txns</div>
       <div class="kpi-sub">In: ${fmtINR(s.deposits)} | Out: ${fmtINR(s.withdrawals)}</div>
     </div>
   `).join("");
 
-  const groups = "SELF_OWN,BANK_CHARGES,INTEREST_INCOME,EXPORT_BILLS,ATM_POS,CTS_REVERSAL";
+  const groups = so.summary.map((s) => s.entity_group).join(",");
   const data = await fetchPagedTransactions({ entity_groups: groups, page: state.selfPage, page_size: 100 });
   if (!data) return;
   state.selfPage = data.page;
@@ -966,7 +1286,14 @@ async function renderSelfCharges() {
       <tr>
         <td>${esc(t.date_display)}</td>
         <td>${esc(t.account_label || t.source_file)}</td>
-        <td><span class="tag">${esc(t.entity_group_label)}</span><span class="tag">${esc(t.channel)}</span></td>
+        <td>
+          <div class="inline-cat-wrap">
+            <span class="cat-dot" style="background:${esc(getCatMeta(t.entity_group).color || "#64748b")}"></span>
+            <select class="inline-cat-select txn-cat-sel" data-txn-id="${esc(t.txn_id)}" data-prev-cat="${esc(t.entity_group)}" title="Change category for this transaction">
+              ${buildCategoryOptionsHtml(t.entity_group)}
+            </select>
+          </div>
+        </td>
         <td><strong>${esc(t.party_name)}</strong> ${t.is_contra ? '<span class="tag status-received">Contra</span>' : ""}</td>
         <td><div>${esc(t.particulars)}</div>${refTxt ? `<span class="cell-sub">Ref/Chq: ${esc(refTxt)}</span>` : ""}</td>
         <td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td>
@@ -1112,6 +1439,8 @@ function renderRulesAndFiles() {
       <td><button class="btn btn-secondary btn-xs" data-undo-idx="${idx}">Undo</button></td>
     </tr>
   `).join("") || `<tr><td colspan="3" class="hint">No alias rules saved yet.</td></tr>`;
+
+  renderCategoryManager("rulesCategoryManagerHost");
 }
 
 async function openPartyDrawer(partyName, page = 1) {
@@ -1129,6 +1458,11 @@ async function openPartyDrawer(partyName, page = 1) {
 
   document.getElementById("drawerPartyName").textContent = p.party_name;
   document.getElementById("drawerCategory").textContent = p.entity_group_label;
+  const dSel = document.getElementById("drawerCategorySelect");
+  if (dSel) {
+    dSel.innerHTML = buildCategoryOptionsHtml(p.entity_group);
+    dSel.value = p.entity_group;
+  }
   document.getElementById("drawerIn").textContent = fmtINR(p.total_deposits);
   document.getElementById("drawerOut").textContent = fmtINR(p.total_withdrawals);
   document.getElementById("drawerNet").textContent = `${fmtINR(p.net_difference)} (${p.status})`;
@@ -1232,7 +1566,10 @@ async function selectClientById(cid, { onCancelRevertEl = null } = {}) {
     state.txnFilter = "ALL";
     resetPages();
     closePartyDrawer();
-    state.filter = { scope: "all", fy: "", file: "", month: "", date_from: "", date_to: "", bank: "", account_type: "", account_no: "", channel: "", search: "" };
+    state.filter = defaultFilterState();
+    state.partyFilter = "ALL";
+    state.partyStatusFilter = "";
+    state.ycFilter = "ALL";
     const inpSearch = document.getElementById("inpSearch");
     if (inpSearch) inpSearch.value = "";
 
@@ -1539,7 +1876,9 @@ window.openEditTxn = function (txnId) {
   }
 
   document.getElementById("editTxnParty").value = t.party_name;
-  document.getElementById("editTxnGroup").value = t.entity_group;
+  const grpSel = document.getElementById("editTxnGroup");
+  grpSel.innerHTML = buildCategoryOptionsHtml(t.entity_group);
+  grpSel.value = t.entity_group;
   document.getElementById("editTxnRemark").value = t.remark || "";
   document.getElementById("editTxnApplyAll").checked = false;
   document.getElementById("btnResetTxnOverride").classList.toggle("hidden", t.is_manual_row || !t.is_manually_edited);
@@ -2340,7 +2679,13 @@ document.addEventListener("DOMContentLoaded", () => {
   // Delegated listeners for Party Tally table & Yearly Comparison party click
   const partyTallyBody = document.getElementById("partyTallyBody");
   partyTallyBody.addEventListener("click", (e) => {
-    if (e.target.closest("input, button")) return;
+    const renBtn = e.target.closest("[data-rename-party]");
+    if (renBtn) {
+      e.stopPropagation();
+      quickRenameParty(renBtn.dataset.renameParty);
+      return;
+    }
+    if (e.target.closest("input, button, select")) return;
     const tr = e.target.closest("tr.clickable");
     if (tr && tr.dataset.party) openPartyDrawer(tr.dataset.party);
   });
@@ -2351,8 +2696,27 @@ document.addEventListener("DOMContentLoaded", () => {
       updateMergeButton();
     } else if (e.target.classList.contains("remark-input")) {
       savePartyRemark(e.target.dataset.party, e.target.value);
+    } else if (e.target.classList.contains("party-cat-sel")) {
+      assignPartyCategory([e.target.dataset.party], e.target.value, e.target.dataset.prevCat || "");
     }
   });
+
+  const allTxnsBody = document.getElementById("allTxnsBody");
+  if (allTxnsBody) {
+    allTxnsBody.addEventListener("change", (e) => {
+      if (e.target.classList.contains("txn-cat-sel")) {
+        assignTxnCategory(e.target.dataset.txnId, e.target.value, e.target.dataset.prevCat || "");
+      }
+    });
+  }
+  const selfOtherBody = document.getElementById("selfOtherBody");
+  if (selfOtherBody) {
+    selfOtherBody.addEventListener("change", (e) => {
+      if (e.target.classList.contains("txn-cat-sel")) {
+        assignTxnCategory(e.target.dataset.txnId, e.target.value, e.target.dataset.prevCat || "");
+      }
+    });
+  }
 
   document.getElementById("yearlyPartyWrap").addEventListener("click", (e) => {
     const tr = e.target.closest("tr.clickable");
@@ -2529,28 +2893,84 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("btnResetFilters").addEventListener("click", () => {
-    state.filter = { scope: "all", fy: "", file: "", month: "", date_from: "", date_to: "", bank: "", account_type: "", account_no: "", channel: "", search: "" };
+    state.filter = defaultFilterState();
+    state.partyFilter = "ALL";
+    state.partyStatusFilter = "";
+    state.ycFilter = "ALL";
     state.txnFilter = "ALL";
     document.getElementById("inpSearch").value = "";
     resetPages();
     fetchState();
   });
 
-  // Party Tally filters & sorting
-  document.querySelectorAll("[data-pfilter]").forEach((b) => {
-    b.addEventListener("click", () => {
-      state.partyFilter = b.dataset.pfilter;
-      state.partyPage = 1;
-      document.querySelectorAll("[data-pfilter]").forEach((x) => x.classList.toggle("active", x === b));
-      renderPartyTally();
+  const chkExclSelf = document.getElementById("chkExcludeSelf");
+  if (chkExclSelf) {
+    chkExclSelf.addEventListener("change", (e) => {
+      state.filter.exclude_self = Boolean(e.target.checked);
+      resetPages();
+      fetchState();
     });
+  }
+
+  // Inline Date Range pickers (Party Tally & All Transactions)
+  const syncInlineDate = (field, val) => {
+    state.filter[field] = val || "";
+    resetPages();
+    fetchState();
+  };
+  ["inpPartyDateFrom", "inpTxnDateFrom"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", (e) => syncInlineDate("date_from", e.target.value));
   });
-  document.querySelectorAll("[data-ycfilter]").forEach((b) => {
+  ["inpPartyDateTo", "inpTxnDateTo"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", (e) => syncInlineDate("date_to", e.target.value));
+  });
+  ["btnClearPartyDates", "btnClearTxnDates"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("click", () => { state.filter.date_from = ""; state.filter.date_to = ""; resetPages(); fetchState(); });
+  });
+
+  // Modal triggers
+  ["btnOpenFilterModal", "btnPartyOpenFilter", "btnTxnsOpenFilter"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("click", openFilterModal);
+  });
+  ["btnOpenCategoryModal", "btnPartyManageCats", "btnTxnsManageCats"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("click", openCategoryModal);
+  });
+  document.querySelectorAll(".btn-quick-new-cat").forEach((b) => {
+    b.addEventListener("click", openCategoryModal);
+  });
+  const btnBulkCat = document.getElementById("btnBulkAssignCat");
+  if (btnBulkCat) btnBulkCat.addEventListener("click", openBulkCategoryModal);
+  const btnConfirmBulk = document.getElementById("btnConfirmBulkCat");
+  if (btnConfirmBulk) {
+    btnConfirmBulk.addEventListener("click", async () => {
+      const cat = document.getElementById("selBulkCategory").value;
+      const parties = Array.from(state.selectedParties);
+      if (!parties.length || !cat) return;
+      document.getElementById("bulkCategoryModal").classList.add("hidden");
+      await assignPartyCategory(parties, cat);
+    });
+  }
+  const drawerCatSel = document.getElementById("drawerCategorySelect");
+  if (drawerCatSel) {
+    drawerCatSel.addEventListener("change", (e) => {
+      if (!state.drawerParty) return;
+      const prev = (state.drawerPartyData && state.drawerPartyData.entity_group) || "";
+      assignPartyCategory([state.drawerParty], e.target.value, prev);
+    });
+  }
+
+  // Party Tally status filter pills (toggle on/off)
+  document.querySelectorAll("[data-pstatus]").forEach((b) => {
     b.addEventListener("click", () => {
-      state.ycFilter = b.dataset.ycfilter;
-      state.yearlyPage = 1;
-      document.querySelectorAll("[data-ycfilter]").forEach((x) => x.classList.toggle("active", x === b));
-      renderYearlyComparison();
+      state.partyStatusFilter = state.partyStatusFilter === b.dataset.pstatus ? "" : b.dataset.pstatus;
+      state.partyPage = 1;
+      document.querySelectorAll("[data-pstatus]").forEach((x) => x.classList.toggle("active", state.partyStatusFilter === x.dataset.pstatus));
+      renderPartyTally();
     });
   });
   document.querySelectorAll("th.sortable").forEach((th) => {
@@ -3049,7 +3469,9 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Keyboard shortcuts: Esc closes drawer/modals, '/' focuses Search
+  bindFilterModalControls();
+
+  // Keyboard shortcuts: Esc closes drawer/modals, '/' focuses Search, 'f' opens Filters modal
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       document.querySelectorAll(".modal:not(.hidden)").forEach((m) => {
@@ -3070,8 +3492,609 @@ document.addEventListener("DOMContentLoaded", () => {
     } else if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
       e.preventDefault();
       document.getElementById("inpSearch").focus();
+    } else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
+      e.preventDefault();
+      openFilterModal();
     }
   });
 
   fetchState();
 });
+
+// =========================================================================
+// CATEGORY MANAGER (SHARED BETWEEN RULES & IMPORT TAB AND MODAL)
+// =========================================================================
+function openCategoryModal() {
+  renderCategoryManager("modalCategoryManagerHost");
+  document.getElementById("categoryModal").classList.remove("hidden");
+}
+
+function renderCategoryManager(hostId) {
+  const host = document.getElementById(hostId);
+  if (!host || !state.data) return;
+
+  const cats = getAllCategories();
+  const presets = (state.data && state.data.starter_category_presets) || [];
+  const existingLabels = new Set(cats.map((c) => c.label.toLowerCase()));
+  const availPresets = presets.filter((p) => !existingLabels.has(String(p.label || "").toLowerCase()));
+  const q = (state.catMgrSearch || "").trim().toLowerCase();
+  const filteredCats = q
+    ? cats.filter((c) => c.label.toLowerCase().includes(q) || c.code.toLowerCase().includes(q))
+    : cats;
+
+  host.innerHTML = `
+    <div class="cat-mgr-create">
+      <input type="text" class="control cat-new-label" placeholder="New category name (e.g. Family, Fixed Deposit, Business)..." style="flex:1;min-width:220px" />
+      <input type="color" class="cat-color-input cat-new-color" value="#059669" title="Category badge color" />
+      <label class="file-toggle" style="margin:0"><input type="checkbox" class="cat-new-tally" checked /><span>Show in Party Tally</span></label>
+      <button type="button" class="btn btn-primary btn-sm cat-btn-create">+ Add Category</button>
+    </div>
+    ${availPresets.length ? `
+      <div class="cat-mgr-presets">
+        <span class="hint" style="font-weight:600">Quick add:</span>
+        ${availPresets.map((p) => `<button type="button" class="cat-preset-chip" data-preset-label="${esc(p.label)}" data-preset-color="${esc(p.color)}"><span class="cat-dot" style="background:${esc(p.color)}"></span>+ ${esc(p.label)}</button>`).join("")}
+      </div>
+    ` : ""}
+    <div class="cat-mgr-search-row">
+      <input type="search" class="control control-sm cat-mgr-search" value="${esc(state.catMgrSearch)}" placeholder="Search categories to rename or toggle in Party Tally..." style="min-width:260px;flex:1" />
+      <div style="display:flex;gap:6px;align-items:center">
+        <button type="button" class="btn btn-ghost btn-xs cat-toggle-all" data-val="1">Check All</button>
+        <button type="button" class="btn btn-ghost btn-xs cat-toggle-all" data-val="0">Uncheck All</button>
+        <span class="hint">${filteredCats.length} / ${cats.length} shown</span>
+      </div>
+    </div>
+    <div class="table-wrap" style="max-height:360px;overflow-y:auto">
+      <table class="data-table">
+        <colgroup>
+          <col style="width:7%" />
+          <col style="width:27%" />
+          <col style="width:12%" />
+          <col style="width:10%" />
+          <col style="width:11%" />
+          <col style="width:11%" />
+          <col style="width:10%" />
+          <col style="width:12%" />
+        </colgroup>
+        <thead>
+          <tr>
+            <th>Color</th>
+            <th>Category Name (Editable)</th>
+            <th>Type</th>
+            <th class="num">Txns</th>
+            <th class="num">In (₹)</th>
+            <th class="num">Out (₹)</th>
+            <th style="text-align:center">In Tally</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filteredCats.map((c) => `
+            <tr data-cat-code="${esc(c.code)}">
+              <td><input type="color" class="cat-color-input cat-row-color" value="${esc(c.color || "#64748b")}" title="Change color" /></td>
+              <td><input type="text" class="control control-sm cat-row-label" value="${esc(c.label)}" style="width:100%" /></td>
+              <td><span class="tag">${c.is_builtin ? "Built-in" : "Custom"}</span></td>
+              <td class="num">${c.txn_count || 0}</td>
+              <td class="num text-green">${fmtINR(c.total_deposits || 0)}</td>
+              <td class="num text-red">${fmtINR(c.total_withdrawals || 0)}</td>
+              <td style="text-align:center"><input type="checkbox" class="cat-row-tally" ${c.include_in_party_tally !== false ? "checked" : ""} title="Show in Party Tally & Yearly Comparison" /></td>
+              <td>
+                <div style="display:flex;gap:4px">
+                  <button type="button" class="btn btn-secondary btn-xs cat-row-save">Save</button>
+                  ${c.is_builtin ? "" : `<button type="button" class="btn btn-danger btn-xs cat-row-del" title="Delete custom category">Del</button>`}
+                </div>
+              </td>
+            </tr>
+          `).join("") || `<tr><td colspan="8" class="hint" style="text-align:center;padding:16px">No categories match your search.</td></tr>`}
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  const searchInp = host.querySelector(".cat-mgr-search");
+  if (searchInp) {
+    searchInp.addEventListener("input", (e) => {
+      state.catMgrSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderCategoryManager(hostId);
+      const nextInp = host.querySelector(".cat-mgr-search");
+      if (nextInp) {
+        nextInp.focus();
+        try { nextInp.setSelectionRange(pos, pos); } catch (_) {}
+      }
+    });
+  }
+
+  const createBtn = host.querySelector(".cat-btn-create");
+  const newLabelInp = host.querySelector(".cat-new-label");
+  const createHandler = async () => {
+    const label = (newLabelInp.value || "").trim();
+    const color = host.querySelector(".cat-new-color").value || "#4f46e5";
+    const includeInTally = Boolean(host.querySelector(".cat-new-tally").checked);
+    if (!label) { showToast("Enter a category name"); return; }
+    await createCategoryApi(label, color, includeInTally);
+  };
+  if (createBtn) createBtn.onclick = createHandler;
+  if (newLabelInp) {
+    newLabelInp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); createHandler(); }
+    });
+  }
+
+  host.querySelectorAll("[data-preset-label]").forEach((btn) => {
+    btn.onclick = () => createCategoryApi(btn.dataset.presetLabel, btn.dataset.presetColor, true);
+  });
+
+  host.querySelectorAll(".cat-toggle-all").forEach((btn) => {
+    btn.onclick = async () => {
+      const val = btn.dataset.val === "1";
+      for (const c of filteredCats) {
+        if (Boolean(c.include_in_party_tally) !== val) {
+          await updateCategoryApi(c.code, { include_in_party_tally: val }, { silent: true });
+        }
+      }
+      showToast(val ? "Enabled shown categories in Party Tally" : "Hidden shown categories from Party Tally");
+      fetchState();
+    };
+  });
+
+  host.querySelectorAll("tr[data-cat-code]").forEach((tr) => {
+    const code = tr.dataset.catCode;
+    const lblInp = tr.querySelector(".cat-row-label");
+    const clrInp = tr.querySelector(".cat-row-color");
+    const tallyChk = tr.querySelector(".cat-row-tally");
+    const saveBtn = tr.querySelector(".cat-row-save");
+    const delBtn = tr.querySelector(".cat-row-del");
+
+    const doSave = async () => {
+      const lbl = (lblInp.value || "").trim();
+      if (!lbl) { showToast("Category name cannot be empty"); return; }
+      await updateCategoryApi(code, { label: lbl, color: clrInp.value, include_in_party_tally: tallyChk.checked });
+    };
+    if (saveBtn) saveBtn.onclick = doSave;
+    if (lblInp) lblInp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); doSave(); } });
+    if (tallyChk) tallyChk.onchange = () => updateCategoryApi(code, { include_in_party_tally: tallyChk.checked });
+    if (clrInp) clrInp.onchange = () => updateCategoryApi(code, { color: clrInp.value });
+    if (delBtn) {
+      delBtn.onclick = async () => {
+        const ok = await askConfirm(
+          "Delete Custom Category",
+          `Delete "${lblInp.value}"? Any parties or transactions using it will be reassigned to Third Party.`,
+          "Delete",
+          "btn-danger-solid"
+        );
+        if (!ok) return;
+        await deleteCategoryApi(code, "THIRD_PARTY");
+      };
+    }
+  });
+}
+
+async function createCategoryApi(label, color, includeInTally = true) {
+  try {
+    const res = await fetch("/api/categories?" + buildFilterQuery() + "&include_state=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label, color, include_in_party_tally: includeInTally }),
+    });
+    const out = await res.json();
+    if (!res.ok) { showToast(out.error || "Could not create category"); return; }
+    showToast(`Added category "${label}"`);
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+    renderCategoryManager("rulesCategoryManagerHost");
+    renderCategoryManager("modalCategoryManagerHost");
+  } catch (err) {
+    showToast("Failed to create category");
+  }
+}
+
+async function updateCategoryApi(code, patch, { silent = false } = {}) {
+  try {
+    const res = await fetch(`/api/categories/${encodeURIComponent(code)}?` + buildFilterQuery() + "&include_state=1", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    const out = await res.json();
+    if (!res.ok) { showToast(out.error || "Update failed"); return; }
+    if (!silent) {
+      showToast(`Updated "${out.category.label}"`);
+      if (out.state) applyStatePayload(out.state);
+      else await fetchState();
+      renderCategoryManager("rulesCategoryManagerHost");
+      renderCategoryManager("modalCategoryManagerHost");
+    }
+  } catch (err) {
+    if (!silent) showToast("Failed to update category");
+  }
+}
+
+async function deleteCategoryApi(code, reassignTo = "THIRD_PARTY") {
+  try {
+    const qs = new URLSearchParams({ reassign_to: reassignTo, include_state: "1" }).toString() + "&" + buildFilterQuery();
+    const res = await fetch(`/api/categories/${encodeURIComponent(code)}?` + qs, { method: "DELETE" });
+    const out = await res.json();
+    if (!res.ok) { showToast(out.error || "Delete failed"); return; }
+    // Remove deleted code from active filters if selected
+    if (state.filter.party_mode === code) state.filter.party_mode = "";
+    state.filter.include_categories = (state.filter.include_categories || []).filter((x) => x !== code);
+    state.filter.exclude_categories = (state.filter.exclude_categories || []).filter((x) => x !== code);
+    showToast("Category deleted");
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+    renderCategoryManager("rulesCategoryManagerHost");
+    renderCategoryManager("modalCategoryManagerHost");
+  } catch (err) {
+    showToast("Failed to delete category");
+  }
+}
+
+// =========================================================================
+// INLINE PARTY / TXN CATEGORY ASSIGNMENT, BULK ASSIGN & QUICK RENAME
+// =========================================================================
+function openBulkCategoryModal() {
+  const arr = Array.from(state.selectedParties);
+  if (!arr.length) return;
+  document.getElementById("bulkCatCountLabel").textContent = `Assigning category to ${arr.length} selected party(s).`;
+  document.getElementById("bulkCatPartiesList").innerHTML = arr.map((p) => `<span class="tag">${esc(p)}</span>`).join("");
+  document.getElementById("selBulkCategory").innerHTML = buildCategoryOptionsHtml("THIRD_PARTY");
+  document.getElementById("bulkCategoryModal").classList.remove("hidden");
+}
+
+async function assignPartyCategory(parties, categoryCode, prevCode = "") {
+  const list = (parties || []).filter(Boolean);
+  if (!list.length) return;
+  try {
+    const res = await fetch("/api/party/category?" + buildFilterQuery() + "&include_state=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ parties: list, category_code: categoryCode }),
+    });
+    const out = await res.json();
+    if (!res.ok) { showToast(out.error || "Failed to assign category"); return; }
+    const catLbl = getCatMeta(categoryCode).label;
+    const prevMap = out.previous || {};
+    showToast(
+      list.length === 1 ? `Moved ${list[0]} → ${catLbl}` : `Assigned ${list.length} parties → ${catLbl}`,
+      async () => {
+        for (const p of list) {
+          await fetch("/api/party/category?" + buildFilterQuery(), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ party: p, category_code: prevMap[p] !== undefined ? prevMap[p] : prevCode }),
+          });
+        }
+        await fetchState();
+      }
+    );
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+  } catch (err) {
+    showToast("Failed to assign category");
+  }
+}
+
+async function assignTxnCategory(txnId, categoryCode, prevCode = "") {
+  const t = state.txnById.get(txnId);
+  try {
+    const body = {
+      txn_id: txnId,
+      party_name: (t && t.party_name) || "",
+      entity_group: categoryCode,
+      remark: (t && t.remark) || "",
+    };
+    const res = await fetch("/api/transaction/override?" + buildFilterQuery() + "&include_state=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const out = await res.json();
+    if (!res.ok) { showToast(out.error || "Failed to update transaction category"); return; }
+    const catLbl = getCatMeta(categoryCode).label;
+    showToast(`Transaction moved → ${catLbl}`, async () => {
+      await fetch("/api/transaction/override?" + buildFilterQuery(), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...body, entity_group: prevCode }),
+      });
+      await fetchState();
+    });
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+  } catch (err) {
+    showToast("Failed to update transaction category");
+  }
+}
+
+async function quickRenameParty(oldName) {
+  const next = window.prompt(`Rename party "${oldName}" to:`, oldName);
+  if (next === null) return;
+  const trimmed = next.trim().toUpperCase();
+  if (!trimmed || trimmed === oldName.toUpperCase()) return;
+  try {
+    const res = await fetch("/api/party/rename?" + buildFilterQuery() + "&include_state=1", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ old_name: oldName, new_name: trimmed }),
+    });
+    const out = await res.json();
+    if (!res.ok) { showToast(out.error || "Rename failed"); return; }
+    showToast(`Renamed → ${trimmed}`);
+    state.selectedParties.delete(oldName);
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+  } catch (err) {
+    showToast("Failed to rename party");
+  }
+}
+
+// =========================================================================
+// ADVANCED FILTER MODAL & SAVED FILTER VIEWS
+// =========================================================================
+function _presetStorageKey() {
+  const cid = (state.data && state.data.active_client_id) || "default";
+  return `ledgerlens_filter_views_${cid}`;
+}
+
+function loadFilterPresets() {
+  try {
+    const raw = localStorage.getItem(_presetStorageKey());
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveFilterPresets(arr) {
+  try { localStorage.setItem(_presetStorageKey(), JSON.stringify(arr)); } catch (_) {}
+}
+
+function openFilterModal() {
+  if (!state.data) return;
+  const f = state.filter;
+  document.getElementById("fmDateFrom").value = f.date_from || "";
+  document.getElementById("fmDateTo").value = f.date_to || "";
+  document.getElementById("fmAmountField").value = f.amount_field || "any";
+  document.getElementById("fmAmountOp").value = f.amount_op || "";
+  document.getElementById("fmAmountVal").value = f.amount_val || "";
+  document.getElementById("fmAmountMax").value = f.amount_max || "";
+  document.getElementById("fmAmountMax").classList.toggle("hidden", f.amount_op !== "between");
+  document.getElementById("fmPartyName").value = f.party_name || "";
+  document.getElementById("fmSearch").value = f.search || "";
+
+  if (f.include_categories && f.include_categories.length) {
+    state.fmMode = "include";
+    state.fmSelectedCats = new Set(f.include_categories);
+  } else {
+    state.fmMode = "exclude";
+    const s = new Set(f.exclude_categories || []);
+    if (f.exclude_self) s.add("SELF_OWN");
+    state.fmSelectedCats = s;
+  }
+  state.fmCatSearch = "";
+  const cs = document.getElementById("inpFmCatSearch");
+  if (cs) cs.value = "";
+  syncFmModeButtons();
+  renderFmCategories();
+  renderFmSavedPresets();
+  document.getElementById("filterModal").classList.remove("hidden");
+}
+
+function syncFmModeButtons() {
+  const bExc = document.getElementById("btnFmModeExclude");
+  const bInc = document.getElementById("btnFmModeInclude");
+  if (bExc) bExc.classList.toggle("active", state.fmMode === "exclude");
+  if (bInc) bInc.classList.toggle("active", state.fmMode === "include");
+}
+
+function renderFmCategories() {
+  const grid = document.getElementById("fmCatGrid");
+  if (!grid) return;
+  const q = (state.fmCatSearch || "").trim().toLowerCase();
+  const cats = getAllCategories().filter((c) => !q || c.label.toLowerCase().includes(q) || c.code.toLowerCase().includes(q));
+  const isExcl = state.fmMode === "exclude";
+
+  grid.innerHTML = cats.map((c) => {
+    const checked = state.fmSelectedCats.has(c.code) ? "checked" : "";
+    const vol = (c.total_deposits || 0) + (c.total_withdrawals || 0);
+    return `
+      <label class="fm-cat-item ${isExcl ? "fm-cat-item-excl" : ""}" title="${esc(c.label)}: In ${fmtINR(c.total_deposits || 0)} | Out ${fmtINR(c.total_withdrawals || 0)}">
+        <span class="fm-cat-item-left">
+          <input type="checkbox" class="fm-cat-chk" value="${esc(c.code)}" ${checked} />
+          <span class="cat-dot" style="background:${esc(c.color || "#64748b")}"></span>
+          <span>${esc(c.label)}</span>
+        </span>
+        <span class="fm-cat-item-stats">${c.txn_count || 0} · ${fmtINR(vol)}</span>
+      </label>
+    `;
+  }).join("") || `<div class="hint">No categories match your search.</div>`;
+
+  grid.querySelectorAll(".fm-cat-chk").forEach((chk) => {
+    chk.onchange = () => {
+      if (chk.checked) state.fmSelectedCats.add(chk.value);
+      else state.fmSelectedCats.delete(chk.value);
+    };
+  });
+}
+
+function renderFmSavedPresets() {
+  const host = document.getElementById("fmSavedPresets");
+  if (!host) return;
+  const presets = loadFilterPresets();
+  if (!presets.length) {
+    host.innerHTML = `<span class="hint">No saved views yet. Configure filters above and click Save View for 1-click recall.</span>`;
+    return;
+  }
+  host.innerHTML = presets.map((p, idx) => `
+    <span class="fm-preset-pill">
+      <button type="button" data-apply-preset="${idx}">${esc(p.name)}</button>
+      <button type="button" class="fm-preset-del" data-del-preset="${idx}" title="Delete view">✕</button>
+    </span>
+  `).join("");
+  host.querySelectorAll("[data-apply-preset]").forEach((b) => {
+    b.onclick = () => {
+      const p = presets[Number(b.dataset.applyPreset)];
+      if (!p || !p.filter) return;
+      state.filter = { ...defaultFilterState(), ...p.filter };
+      state.partyFilter = state.filter.party_mode || "ALL";
+      state.ycFilter = state.filter.party_mode || "ALL";
+      const sInp = document.getElementById("inpSearch");
+      if (sInp) sInp.value = state.filter.search || "";
+      document.getElementById("filterModal").classList.add("hidden");
+      resetPages();
+      fetchState();
+      showToast(`Applied view "${p.name}"`);
+    };
+  });
+  host.querySelectorAll("[data-del-preset]").forEach((b) => {
+    b.onclick = () => {
+      const arr = loadFilterPresets();
+      arr.splice(Number(b.dataset.delPreset), 1);
+      saveFilterPresets(arr);
+      renderFmSavedPresets();
+    };
+  });
+}
+
+function _buildFilterFromModal() {
+  const f = { ...state.filter };
+  f.date_from = document.getElementById("fmDateFrom").value || "";
+  f.date_to = document.getElementById("fmDateTo").value || "";
+  f.amount_field = document.getElementById("fmAmountField").value || "any";
+  f.amount_op = document.getElementById("fmAmountOp").value || "";
+  f.amount_val = document.getElementById("fmAmountVal").value.trim();
+  f.amount_max = document.getElementById("fmAmountMax").value.trim();
+  f.party_name = document.getElementById("fmPartyName").value.trim();
+  f.search = document.getElementById("fmSearch").value.trim();
+
+  const sel = Array.from(state.fmSelectedCats);
+  if (state.fmMode === "include") {
+    f.include_categories = sel;
+    f.exclude_categories = [];
+    f.exclude_self = false;
+  } else {
+    f.include_categories = [];
+    f.exclude_self = sel.includes("SELF_OWN");
+    f.exclude_categories = sel.filter((x) => x !== "SELF_OWN");
+  }
+  return f;
+}
+
+function applyDatePreset(kind) {
+  const today = new Date();
+  const iso = (d) => d.toISOString().slice(0, 10);
+  const fromEl = document.getElementById("fmDateFrom");
+  const toEl = document.getElementById("fmDateTo");
+  if (kind === "all") { fromEl.value = ""; toEl.value = ""; return; }
+  if (kind === "this_month") {
+    fromEl.value = iso(new Date(today.getFullYear(), today.getMonth(), 1));
+    toEl.value = iso(today);
+    return;
+  }
+  if (kind === "last_90") {
+    const start = new Date(today.getTime() - 90 * 86400000);
+    fromEl.value = iso(start);
+    toEl.value = iso(today);
+    return;
+  }
+  const fyStartYear = today.getMonth() >= 3 ? today.getFullYear() : today.getFullYear() - 1;
+  if (kind === "this_fy") {
+    fromEl.value = `${fyStartYear}-04-01`;
+    toEl.value = `${fyStartYear + 1}-03-31`;
+  } else if (kind === "last_fy") {
+    fromEl.value = `${fyStartYear - 1}-04-01`;
+    toEl.value = `${fyStartYear}-03-31`;
+  }
+}
+
+function bindFilterModalControls() {
+  const opSel = document.getElementById("fmAmountOp");
+  if (opSel) {
+    opSel.addEventListener("change", () => {
+      document.getElementById("fmAmountMax").classList.toggle("hidden", opSel.value !== "between");
+    });
+  }
+  const clrAmt = document.getElementById("btnFmClearAmt");
+  if (clrAmt) {
+    clrAmt.addEventListener("click", () => {
+      document.getElementById("fmAmountOp").value = "";
+      document.getElementById("fmAmountVal").value = "";
+      document.getElementById("fmAmountMax").value = "";
+      document.getElementById("fmAmountMax").classList.add("hidden");
+    });
+  }
+  document.querySelectorAll("[data-datepreset]").forEach((b) => {
+    b.addEventListener("click", () => applyDatePreset(b.dataset.datepreset));
+  });
+  document.querySelectorAll("[data-fmmode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.fmMode = b.dataset.fmmode;
+      syncFmModeButtons();
+      renderFmCategories();
+    });
+  });
+  const catSearch = document.getElementById("inpFmCatSearch");
+  if (catSearch) {
+    catSearch.addEventListener("input", (e) => {
+      state.fmCatSearch = e.target.value;
+      renderFmCategories();
+    });
+  }
+  const btnNoSelf = document.getElementById("btnFmCatPresetNoSelf");
+  if (btnNoSelf) {
+    btnNoSelf.addEventListener("click", () => {
+      state.fmMode = "exclude";
+      state.fmSelectedCats = new Set(["SELF_OWN"]);
+      syncFmModeButtons();
+      renderFmCategories();
+    });
+  }
+  const btnCatClr = document.getElementById("btnFmCatClear");
+  if (btnCatClr) {
+    btnCatClr.addEventListener("click", () => {
+      state.fmSelectedCats.clear();
+      renderFmCategories();
+    });
+  }
+  const btnSave = document.getElementById("btnSaveFilterPreset");
+  if (btnSave) {
+    btnSave.addEventListener("click", () => {
+      const nameInp = document.getElementById("inpSavePresetName");
+      const name = (nameInp.value || "").trim();
+      if (!name) { showToast("Enter a name for this filter view"); return; }
+      const arr = loadFilterPresets();
+      arr.push({ name, filter: _buildFilterFromModal() });
+      saveFilterPresets(arr);
+      nameInp.value = "";
+      renderFmSavedPresets();
+      showToast(`Saved view "${name}"`);
+    });
+  }
+  const btnReset = document.getElementById("btnFmResetAll");
+  if (btnReset) {
+    btnReset.addEventListener("click", () => {
+      state.filter = defaultFilterState();
+      state.partyFilter = "ALL";
+      state.partyStatusFilter = "";
+      state.ycFilter = "ALL";
+      state.txnFilter = "ALL";
+      const sInp = document.getElementById("inpSearch");
+      if (sInp) sInp.value = "";
+      document.getElementById("filterModal").classList.add("hidden");
+      resetPages();
+      fetchState();
+    });
+  }
+  const btnApply = document.getElementById("btnFmApply");
+  if (btnApply) {
+    btnApply.addEventListener("click", () => {
+      state.filter = _buildFilterFromModal();
+      const sInp = document.getElementById("inpSearch");
+      if (sInp) sInp.value = state.filter.search || "";
+      document.getElementById("filterModal").classList.add("hidden");
+      resetPages();
+      fetchState();
+    });
+  }
+}

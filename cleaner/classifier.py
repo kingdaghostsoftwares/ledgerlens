@@ -21,6 +21,116 @@ ENTITY_GROUP_LABELS = {
     "INTEREST_INCOME": "Interest Credit",
 }
 
+DEFAULT_CATEGORY_COLORS = {
+    "THIRD_PARTY": "#2563eb",
+    "SELF_OWN": "#7c3aed",
+    "CASH_HOME_BRANCH": "#0f766e",
+    "CASH_OTHER_BRANCH": "#d97706",
+    "BANK_CHARGES": "#dc2626",
+    "ATM_POS": "#ea580c",
+    "EXPORT_BILLS": "#0284c7",
+    "CTS_REVERSAL": "#64748b",
+    "INTEREST_INCOME": "#16a34a",
+}
+
+STARTER_CATEGORY_PRESETS = [
+    {"label": "Family", "color": "#ec4899"},
+    {"label": "Friends", "color": "#8b5cf6"},
+    {"label": "Business", "color": "#059669"},
+    {"label": "Fixed Deposit (FD)", "color": "#0284c7"},
+    {"label": "Recurring Deposit (RD)", "color": "#0891b2"},
+    {"label": "Salary / Income", "color": "#16a34a"},
+    {"label": "Loans & EMI", "color": "#dc2626"},
+    {"label": "Investments", "color": "#ca8a04"},
+    {"label": "Personal", "color": "#64748b"},
+]
+
+
+def make_category_code(label: str, existing_codes: set[str] | None = None) -> str:
+    """Create a unique uppercase slug code from a user-provided category label."""
+    base = re.sub(r"[^A-Z0-9]+", "_", str(label or "").upper()).strip("_")
+    if not base:
+        base = "CUSTOM_CAT"
+    base = base[:36]
+    used = {c.upper() for c in (existing_codes or set())}
+    if base not in used:
+        return base
+    i = 2
+    while f"{base}_{i}" in used:
+        i += 1
+    return f"{base}_{i}"
+
+
+def get_category_definitions(state: dict | None = None) -> list[dict]:
+    """Return ordered list of built-in and custom category dicts merged with user edits.
+
+    All categories default to include_in_party_tally=True per workspace preference.
+    """
+    saved = (state or {}).get("categories") or {}
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    for idx, (code, default_label) in enumerate(ENTITY_GROUP_LABELS.items()):
+        ov = saved.get(code) if isinstance(saved, dict) else None
+        if isinstance(ov, dict):
+            items.append(
+                {
+                    "code": code,
+                    "label": str(ov.get("label") or default_label).strip() or default_label,
+                    "default_label": default_label,
+                    "color": str(ov.get("color") or DEFAULT_CATEGORY_COLORS.get(code, "#475569")),
+                    "is_builtin": True,
+                    "include_in_party_tally": bool(ov.get("include_in_party_tally", True)),
+                    "sort_order": int(ov.get("sort_order", idx * 10)),
+                }
+            )
+        else:
+            items.append(
+                {
+                    "code": code,
+                    "label": default_label,
+                    "default_label": default_label,
+                    "color": DEFAULT_CATEGORY_COLORS.get(code, "#475569"),
+                    "is_builtin": True,
+                    "include_in_party_tally": True,
+                    "sort_order": idx * 10,
+                }
+            )
+        seen.add(code)
+
+    if isinstance(saved, dict):
+        custom_idx = 0
+        for code, entry in saved.items():
+            c_up = str(code).strip().upper()
+            if not c_up or c_up in seen or not isinstance(entry, dict):
+                continue
+            custom_idx += 1
+            items.append(
+                {
+                    "code": c_up,
+                    "label": str(entry.get("label") or c_up).strip() or c_up,
+                    "default_label": str(entry.get("label") or c_up).strip() or c_up,
+                    "color": str(entry.get("color") or "#4f46e5"),
+                    "is_builtin": False,
+                    "include_in_party_tally": bool(entry.get("include_in_party_tally", True)),
+                    "sort_order": int(entry.get("sort_order", 100 + custom_idx * 10)),
+                }
+            )
+            seen.add(c_up)
+
+    items.sort(key=lambda x: (x["sort_order"], 0 if x["is_builtin"] else 1, x["label"].upper()))
+    return items
+
+
+def get_category_labels(state: dict | None = None) -> dict[str, str]:
+    """Return {category_code: display_label} including renamed built-ins and custom categories."""
+    return {c["code"]: c["label"] for c in get_category_definitions(state)}
+
+
+def get_party_tally_groups(state: dict | None = None) -> set[str]:
+    """Return set of category codes currently enabled for display in Party Tally & Yearly Comparison."""
+    return {c["code"] for c in get_category_definitions(state) if c.get("include_in_party_tally", True)}
+
 
 @dataclass
 class CleanedTransaction:

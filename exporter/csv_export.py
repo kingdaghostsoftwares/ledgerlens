@@ -12,7 +12,7 @@ from cleaner.aggregator import (
     build_yearly_comparison,
     serialize_txn,
 )
-from cleaner.classifier import CleanedTransaction
+from cleaner.classifier import CleanedTransaction, get_category_labels, get_party_tally_groups
 
 
 def _rows_to_csv_bytes(headers: list[str], rows: list[list]) -> bytes:
@@ -34,16 +34,20 @@ def export_csv_dataset(
     """Export the requested dataset ('ledger', 'party_tally', 'cash_deposits', 'monthly_summary', 'yearly_comparison', 'party_detail') as UTF-8 BOM CSV."""
     home_branch = (state.get("home_branch") or "SHILLONG").upper()
     party_remarks = state.get("party_remarks") or {}
+    cat_labels = get_category_labels(state)
+    tally_groups = get_party_tally_groups(state)
 
     if dataset == "party_tally":
-        tallies = [p for p in build_party_tallies(filtered_txns, party_remarks) if p["entity_group"] == "THIRD_PARTY"]
+        tallies = build_party_tallies(
+            filtered_txns, party_remarks, category_labels=cat_labels, party_tally_groups=tally_groups
+        )
         headers = [
-            "Party Name", "Deposits From Party (In)", "Withdrawals To Party (Out)", "Net Difference",
+            "Party Name", "Category", "Deposits From Party (In)", "Withdrawals To Party (Out)", "Net Difference",
             "Tally Status", "Txn Count", "Channels", "First Date", "Last Date", "Reason / Remarks",
         ]
         rows = [
             [
-                p["party_name"], f"{p['total_deposits']:.2f}", f"{p['total_withdrawals']:.2f}",
+                p["party_name"], p["entity_group_label"], f"{p['total_deposits']:.2f}", f"{p['total_withdrawals']:.2f}",
                 f"{p['net_difference']:.2f}", p["status"], p["txn_count"],
                 ", ".join(f"{c['channel']} ({c['count']})" for c in p["channel_breakdown"]),
                 p["first_date"], p["last_date"], p["remark"],
@@ -82,7 +86,9 @@ def export_csv_dataset(
         return "Monthly_Summary.csv", _rows_to_csv_bytes(headers, rows)
 
     if dataset == "yearly_comparison":
-        yc = build_yearly_comparison(all_txns, party_remarks, home_branch)
+        yc = build_yearly_comparison(
+            all_txns, party_remarks, home_branch, category_labels=cat_labels, party_tally_groups=tally_groups
+        )
         fys = yc["fys"]
         headers = ["Party Name", "Category"]
         for fy in fys:
@@ -100,7 +106,9 @@ def export_csv_dataset(
         return "Yearly_Comparison.csv", _rows_to_csv_bytes(headers, rows)
 
     if dataset == "party_detail":
-        tallies = build_party_tallies(filtered_txns, party_remarks)
+        tallies = build_party_tallies(
+            filtered_txns, party_remarks, category_labels=cat_labels, party_tally_groups=tally_groups
+        )
         match = next((p for p in tallies if p["party_name"] == party_name), None)
         if not match:
             return "Party_Empty.csv", _rows_to_csv_bytes(["Message"], [["Party not found in active filter scope."]])
@@ -139,7 +147,7 @@ def export_csv_dataset(
     ]
     rows = []
     for t in filtered_txns:
-        st = serialize_txn(t)
+        st = serialize_txn(t, category_labels=cat_labels)
         rows.append([
             st["date_display"], st["fy"], st["month_label"], st["source_file"], st["channel"],
             st["entity_group_label"], st["party_name"], st["raw_party"], st["sub_tag"],

@@ -70,8 +70,16 @@
     <select id="selAccount" class="control"><option value="">All Accounts</option></select>
     <select id="selChannel" class="control"><option value="">All Channels</option></select>
     <input type="search" id="inpSearch" class="control search-box" placeholder="Search party, narration, RRN, cheque... (/)" />
-    <button id="btnResetFilters" class="btn btn-secondary">Reset</button>
+    <label class="filter-toggle-pill" title="Quickly exclude Self / Own Account transfers from header totals, tables, and exports">
+      <input type="checkbox" id="chkExcludeSelf" />
+      <span>Exclude Self / Own</span>
+    </label>
+    <button id="btnOpenFilterModal" class="btn btn-secondary" title="Open Advanced Filter Modal (F)">Filters <span id="filterActiveCount" class="filter-badge-count hidden">0</span></button>
+    <button id="btnOpenCategoryModal" class="btn btn-secondary" title="Create, rename, or manage categories">Categories</button>
+    <button id="btnResetFilters" class="btn btn-ghost">Reset</button>
   </section>
+
+  <section id="activeFilterChips" class="active-filter-chips hidden"></section>
 
   <section class="kpi-strip">
     <div class="kpi-card kpi-green">
@@ -95,7 +103,7 @@
       <div id="kpiCashOtherCount" class="kpi-sub">0 deposits</div>
     </div>
     <div class="kpi-card kpi-blue">
-      <div class="kpi-label">Third Parties</div>
+      <div class="kpi-label">Parties Shown</div>
       <div id="kpiParties" class="kpi-value">0</div>
       <div id="kpiUnbalanced" class="kpi-sub">0 with net difference</div>
     </div>
@@ -123,19 +131,35 @@
     <section id="tab-party-tally" class="tab-panel active">
       <div id="suggestionsBanner" class="suggestions-banner hidden"></div>
 
-      <div class="panel-toolbar">
-        <div class="filter-pills">
-          <button class="pill active" data-pfilter="THIRD_PARTY">Third Parties</button>
-          <button class="pill" data-pfilter="SELF_OWN">Self / Own Account</button>
-          <button class="pill" data-pfilter="ALL">All Parties</button>
-          <button class="pill" data-pfilter="UNBALANCED">Unbalanced Only</button>
-          <button class="pill" data-pfilter="NEEDS_REMARK">Needs Remarks</button>
-          <button class="pill" data-pfilter="TALLIED">Tallied (Diff = 0)</button>
+      <div class="panel-toolbar panel-toolbar-stacked">
+        <div class="toolbar-row">
+          <div id="partyCategoryPills" class="filter-pills">
+            <button class="pill active" data-pfilter="THIRD_PARTY">Third Parties</button>
+            <button class="pill" data-pfilter="SELF_OWN">Self / Own Account</button>
+            <button class="pill" data-pfilter="ALL">All Parties</button>
+          </div>
+          <div class="filter-pills">
+            <button class="pill" data-pstatus="UNBALANCED">Unbalanced Only</button>
+            <button class="pill" data-pstatus="NEEDS_REMARK">Needs Remarks</button>
+            <button class="pill" data-pstatus="TALLIED">Tallied (Diff = 0)</button>
+          </div>
         </div>
-        <div class="toolbar-right">
-          <input type="search" id="inpPartyQuickSearch" class="control control-sm" style="min-width:195px" placeholder="Filter parties to merge..." />
-          <button id="btnClearPartySelection" class="btn btn-secondary btn-sm hidden">Clear</button>
-          <button id="btnMergeSelected" class="btn btn-primary btn-sm hidden">Merge Selected Parties (0)</button>
+        <div class="toolbar-row toolbar-row-filters">
+          <div class="inline-date-group" title="Filter header totals and tables by date range">
+            <span class="inline-date-label">Date</span>
+            <input type="date" id="inpPartyDateFrom" class="control control-sm" aria-label="Date from" />
+            <span class="inline-date-sep">to</span>
+            <input type="date" id="inpPartyDateTo" class="control control-sm" aria-label="Date to" />
+            <button type="button" id="btnClearPartyDates" class="btn btn-ghost btn-xs hidden" title="Clear date filter">✕</button>
+          </div>
+          <div class="toolbar-right">
+            <input type="search" id="inpPartyQuickSearch" class="control control-sm" style="min-width:190px" placeholder="Filter parties to merge..." />
+            <button type="button" id="btnPartyOpenFilter" class="btn btn-secondary btn-sm">Filters <span class="filter-badge-count hidden" id="partyFilterCount">0</span></button>
+            <button type="button" id="btnPartyManageCats" class="btn btn-secondary btn-sm">+ Categories</button>
+            <button id="btnClearPartySelection" class="btn btn-ghost btn-sm hidden">Clear</button>
+            <button id="btnBulkAssignCat" class="btn btn-secondary btn-sm hidden">Assign Category (0)</button>
+            <button id="btnMergeSelected" class="btn btn-primary btn-sm hidden">Merge Selected Parties (0)</button>
+          </div>
         </div>
       </div>
 
@@ -143,19 +167,21 @@
         <table class="data-table">
           <colgroup>
             <col style="width:3%" />
-            <col style="width:22%" />
-            <col style="width:11%" />
-            <col style="width:11%" />
-            <col style="width:11%" />
+            <col style="width:18%" />
+            <col style="width:13%" />
+            <col style="width:10%" />
+            <col style="width:10%" />
+            <col style="width:9.5%" />
+            <col style="width:9.5%" />
             <col style="width:9%" />
-            <col style="width:12%" />
-            <col style="width:5%" />
-            <col style="width:16%" />
+            <col style="width:4%" />
+            <col style="width:14%" />
           </colgroup>
           <thead>
             <tr>
               <th><input type="checkbox" id="chkAllParties" title="Select all" /></th>
               <th class="sortable" data-sort="party_name">Party Name</th>
+              <th>Category</th>
               <th class="num sortable" data-sort="total_deposits">Deposits (In)</th>
               <th class="num sortable" data-sort="total_withdrawals">Withdrawals (Out)</th>
               <th class="num sortable" data-sort="net_difference">Net Difference</th>
@@ -166,6 +192,7 @@
             </tr>
           </thead>
           <tbody id="partyTallyBody"></tbody>
+          <tfoot id="partyTallyFoot"></tfoot>
         </table>
       </div>
       <div id="partyTallyPager" class="pager"></div>
@@ -174,7 +201,7 @@
     <!-- TAB 2: YEARLY COMPARISON -->
     <section id="tab-yearly-comparison" class="tab-panel">
       <div class="panel-toolbar">
-        <div class="filter-pills">
+        <div id="ycCategoryPills" class="filter-pills">
           <button class="pill active" data-ycfilter="THIRD_PARTY">Third Parties</button>
           <button class="pill" data-ycfilter="SELF_OWN">Self / Own Account</button>
           <button class="pill" data-ycfilter="ALL">All Parties</button>
@@ -358,25 +385,38 @@
 
     <!-- TAB 5: ALL TRANSACTIONS -->
     <section id="tab-all-txns" class="tab-panel">
-      <div class="panel-toolbar">
-        <div class="filter-pills">
-          <button class="pill active" data-txnfilter="ALL">All Transactions</button>
-          <button class="pill" data-txnfilter="MISMATCH" id="pillTxnMismatch">Mismatches Only (0)</button>
-          <button class="pill" data-txnfilter="EDITED" id="pillTxnEdited">Manually Edited (0)</button>
-          <button class="pill" data-txnfilter="DUPLICATES" id="pillTxnDuplicates">Suppressed Duplicates (0)</button>
+      <div class="panel-toolbar panel-toolbar-stacked">
+        <div class="toolbar-row">
+          <div class="filter-pills">
+            <button class="pill active" data-txnfilter="ALL">All Transactions</button>
+            <button class="pill" data-txnfilter="MISMATCH" id="pillTxnMismatch">Mismatches Only (0)</button>
+            <button class="pill" data-txnfilter="EDITED" id="pillTxnEdited">Manually Edited (0)</button>
+            <button class="pill" data-txnfilter="DUPLICATES" id="pillTxnDuplicates">Suppressed Duplicates (0)</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" id="btnTxnsOpenFilter" class="btn btn-secondary btn-sm">Filters <span class="filter-badge-count hidden" id="txnsFilterCount">0</span></button>
+            <button type="button" id="btnTxnsManageCats" class="btn btn-secondary btn-sm">+ Categories</button>
+            <button id="btnOpenAddTxn" class="btn btn-primary btn-sm">+ Add Row / Txn</button>
+          </div>
         </div>
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-          <span class="hint">Click <strong>Edit</strong> on any row to fix particulars, amount, type, party, category, or remarks.</span>
-          <button id="btnOpenAddTxn" class="btn btn-primary btn-sm">+ Add Row / Txn</button>
+        <div class="toolbar-row toolbar-row-filters">
+          <div class="inline-date-group">
+            <span class="inline-date-label">Date</span>
+            <input type="date" id="inpTxnDateFrom" class="control control-sm" aria-label="Transactions date from" />
+            <span class="inline-date-sep">to</span>
+            <input type="date" id="inpTxnDateTo" class="control control-sm" aria-label="Transactions date to" />
+            <button type="button" id="btnClearTxnDates" class="btn btn-ghost btn-xs hidden" title="Clear date filter">✕</button>
+          </div>
+          <span class="hint">Change any row's category directly inline, or click <strong>Edit</strong> to fix particulars, amount, type, party, or remarks.</span>
         </div>
       </div>
       <div class="table-wrap">
         <table class="data-table">
           <colgroup>
             <col style="width:9%" />
-            <col style="width:14%" />
-            <col style="width:21%" />
-            <col style="width:23%" />
+            <col style="width:16%" />
+            <col style="width:20%" />
+            <col style="width:22%" />
             <col style="width:9%" />
             <col style="width:9%" />
             <col style="width:10%" />
@@ -385,7 +425,7 @@
           <thead>
             <tr>
               <th>Date / FY</th>
-              <th>Account &amp; Mode</th>
+              <th>Account &amp; Category</th>
               <th>Clean Party &amp; Remarks</th>
               <th>Raw Particulars &amp; Ref</th>
               <th class="num">Withdrawal</th>
@@ -395,6 +435,7 @@
             </tr>
           </thead>
           <tbody id="allTxnsBody"></tbody>
+          <tfoot id="allTxnsFoot"></tfoot>
         </table>
       </div>
       <div id="allTxnsPager" class="pager"></div>
@@ -494,6 +535,13 @@
           </div>
         </div>
       </div>
+      <div class="card" style="margin-top:16px">
+        <div class="card-header-row">
+          <h3>Custom &amp; Built-in Categories (Create, Rename, Toggle in Party Tally, Delete)</h3>
+          <span class="hint">All categories are enabled in Party Tally by default — search and uncheck any you want to hide.</span>
+        </div>
+        <div id="rulesCategoryManagerHost"></div>
+      </div>
     </section>
   </main>
 
@@ -501,9 +549,12 @@
   <div id="partyModal" class="modal hidden">
     <div class="modal-card party-modal-card">
       <div class="party-modal-header">
-        <div>
+        <div style="display:flex;flex-direction:column;gap:4px">
           <h2 id="drawerPartyName">PARTY NAME</h2>
-          <span id="drawerCategory" class="tag">Third Party</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="drawerCategorySelect" class="control control-sm" title="Change category for this party"></select>
+            <span id="drawerCategory" class="tag hidden">Third Party</span>
+          </div>
         </div>
         <div style="display:flex;align-items:center;gap:8px">
           <button id="btnMergeSingleParty" class="btn btn-sm btn-topbar" title="Merge this party into another or rename">Merge / Rename</button>
@@ -739,17 +790,12 @@
         <label for="editTxnParty"><strong>Clean Party Name:</strong></label>
         <input type="text" id="editTxnParty" class="control" style="width:100%;margin:4px 0 10px" />
 
-        <label for="editTxnGroup"><strong>Category:</strong></label>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px">
+          <label for="editTxnGroup"><strong>Category:</strong></label>
+          <button type="button" class="btn btn-ghost btn-xs btn-quick-new-cat">+ New Category</button>
+        </div>
         <select id="editTxnGroup" class="control" style="width:100%;margin:4px 0 10px">
           <option value="THIRD_PARTY">Third Party</option>
-          <option value="SELF_OWN">Self / Own Account</option>
-          <option value="CASH_HOME_BRANCH">Cash Deposit (Home Branch)</option>
-          <option value="CASH_OTHER_BRANCH">Cash Deposit (Other Branch)</option>
-          <option value="BANK_CHARGES">Bank Charges &amp; Fees</option>
-          <option value="INTEREST_INCOME">Interest Credit</option>
-          <option value="ATM_POS">ATM / POS Card</option>
-          <option value="EXPORT_BILLS">Export / Bill Realization</option>
-          <option value="CTS_REVERSAL">CTS Cheque / Reversal</option>
         </select>
 
         <label for="editTxnRemark"><strong>Remarks:</strong></label>
@@ -846,18 +892,12 @@
             <input type="text" id="addTxnParty" class="control" style="width:100%;margin-top:4px" placeholder="Leave blank to auto-detect" />
           </div>
           <div>
-            <label for="addTxnGroup"><strong>Category:</strong></label>
+            <div style="display:flex;align-items:center;justify-content:space-between">
+              <label for="addTxnGroup"><strong>Category:</strong></label>
+              <button type="button" class="btn btn-ghost btn-xs btn-quick-new-cat">+ New</button>
+            </div>
             <select id="addTxnGroup" class="control" style="width:100%;margin-top:4px">
               <option value="">Auto-detect from Particulars</option>
-              <option value="THIRD_PARTY">Third Party</option>
-              <option value="SELF_OWN">Self / Own Account</option>
-              <option value="CASH_HOME_BRANCH">Cash Deposit (Home Branch)</option>
-              <option value="CASH_OTHER_BRANCH">Cash Deposit (Other Branch)</option>
-              <option value="BANK_CHARGES">Bank Charges &amp; Fees</option>
-              <option value="INTEREST_INCOME">Interest Credit</option>
-              <option value="ATM_POS">ATM / POS Card</option>
-              <option value="EXPORT_BILLS">Export / Bill Realization</option>
-              <option value="CTS_REVERSAL">CTS Cheque / Reversal</option>
             </select>
           </div>
         </div>
@@ -1003,6 +1043,157 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary modal-close">Cancel</button>
           <button type="button" id="btnSaveManualStmt" class="btn btn-primary">Save Statement</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- DEDICATED MANAGE CATEGORIES MODAL -->
+  <div id="categoryModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>Manage Categories</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="hint" style="margin-top:0">Create custom categories (Family, Friends, Business, FD, RD, etc.), rename built-in categories, choose colors, or search &amp; toggle which appear in Party Tally.</p>
+        <div id="modalCategoryManagerHost"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-primary modal-close">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BULK ASSIGN CATEGORY MODAL -->
+  <div id="bulkCategoryModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="modal-head">
+        <h3>Assign Category to Selected Parties</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-top:0" id="bulkCatCountLabel">Assigning category to 0 selected party(s).</p>
+        <div id="bulkCatPartiesList" class="merge-chips" style="max-height:140px;overflow-y:auto"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px">
+          <label for="selBulkCategory"><strong>Category:</strong></label>
+          <button type="button" class="btn btn-ghost btn-xs btn-quick-new-cat">+ New Category</button>
+        </div>
+        <select id="selBulkCategory" class="control" style="width:100%;margin-top:4px"></select>
+        <p class="hint" style="margin-top:6px">Future statement imports matching these party names will automatically use this category. Individual transaction overrides still take priority.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary modal-close">Cancel</button>
+          <button type="button" id="btnConfirmBulkCat" class="btn btn-primary">Apply Category</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADVANCED FILTER MODAL -->
+  <div id="filterModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <h3>Filter Transactions &amp; Header Totals</h3>
+        <button class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="fm-section">
+          <div class="fm-section-head">
+            <strong>Date Range</strong>
+            <div class="fm-presets">
+              <button type="button" class="btn btn-ghost btn-xs" data-datepreset="all">All Dates</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-datepreset="this_fy">This FY</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-datepreset="last_fy">Last FY</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-datepreset="this_month">This Month</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-datepreset="last_90">Last 90 Days</button>
+            </div>
+          </div>
+          <div class="edit-grid-2">
+            <div>
+              <label for="fmDateFrom" class="hint">From Date</label>
+              <input type="date" id="fmDateFrom" class="control" style="width:100%;margin-top:3px" />
+            </div>
+            <div>
+              <label for="fmDateTo" class="hint">To Date</label>
+              <input type="date" id="fmDateTo" class="control" style="width:100%;margin-top:3px" />
+            </div>
+          </div>
+        </div>
+
+        <div class="fm-section">
+          <div class="fm-section-head">
+            <strong>Amount Filter</strong>
+            <button type="button" id="btnFmClearAmt" class="btn btn-ghost btn-xs">Clear Amount</button>
+          </div>
+          <div class="fm-amt-grid">
+            <select id="fmAmountField" class="control">
+              <option value="any">Any (Withdrawal or Deposit)</option>
+              <option value="withdrawal">Withdrawal (Out) Only</option>
+              <option value="deposit">Deposit (In) Only</option>
+            </select>
+            <select id="fmAmountOp" class="control">
+              <option value="">No amount filter</option>
+              <option value="eq">= Equal to</option>
+              <option value="gte">≥ Greater than or equal</option>
+              <option value="lte">≤ Less than or equal</option>
+              <option value="gt">&gt; Greater than</option>
+              <option value="lt">&lt; Less than</option>
+              <option value="between">Between (Min – Max)</option>
+            </select>
+            <input type="number" id="fmAmountVal" step="0.01" min="0" class="control" placeholder="Amount (₹)" />
+            <input type="number" id="fmAmountMax" step="0.01" min="0" class="control hidden" placeholder="Max (₹)" />
+          </div>
+        </div>
+
+        <div class="fm-section">
+          <div class="fm-section-head">
+            <strong>Categories</strong>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <div class="scope-pills">
+                <button type="button" class="scope-pill active" id="btnFmModeExclude" data-fmmode="exclude">Exclude Selected</button>
+                <button type="button" class="scope-pill" id="btnFmModeInclude" data-fmmode="include">Include Only Selected</button>
+              </div>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnFmCatPresetNoSelf">Excl. Self</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnFmCatClear">Clear</button>
+            </div>
+          </div>
+          <input type="search" id="inpFmCatSearch" class="control control-sm" style="width:100%;margin-bottom:8px" placeholder="Search categories (e.g. Family, Friends, FD, Bank Charges)..." />
+          <div id="fmCatGrid" class="filter-cat-grid"></div>
+        </div>
+
+        <div class="fm-section">
+          <div class="fm-section-head">
+            <strong>Additional Filters</strong>
+          </div>
+          <div class="edit-grid-2">
+            <div>
+              <label for="fmPartyName" class="hint">Party Name Contains</label>
+              <input type="text" id="fmPartyName" class="control" style="width:100%;margin-top:3px" placeholder="e.g. EXPORT, RAHUL..." />
+            </div>
+            <div>
+              <label for="fmSearch" class="hint">Text Search (Narration, Ref, Note)</label>
+              <input type="text" id="fmSearch" class="control" style="width:100%;margin-top:3px" placeholder="Any keyword..." />
+            </div>
+          </div>
+        </div>
+
+        <div class="fm-section" style="border-bottom:none;margin-bottom:0;padding-bottom:0">
+          <div class="fm-section-head">
+            <strong>Saved Filter Views</strong>
+            <div style="display:flex;gap:6px;align-items:center">
+              <input type="text" id="inpSavePresetName" class="control control-sm" placeholder="View name (e.g. Business Only)" style="width:200px" />
+              <button type="button" id="btnSaveFilterPreset" class="btn btn-secondary btn-sm">Save View</button>
+            </div>
+          </div>
+          <div id="fmSavedPresets" class="fm-saved-presets"></div>
+        </div>
+
+        <div class="modal-actions" style="justify-content:space-between">
+          <button type="button" id="btnFmResetAll" class="btn btn-danger">Reset All Filters</button>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-secondary modal-close">Cancel</button>
+            <button type="button" id="btnFmApply" class="btn btn-primary">Apply Filters (Updates Header)</button>
+          </div>
         </div>
       </div>
     </div>

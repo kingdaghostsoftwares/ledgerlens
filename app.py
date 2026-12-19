@@ -47,7 +47,16 @@ from cleaner.aggregator import (
     get_filter_options,
     serialize_txn,
 )
-from cleaner.classifier import CleanedTransaction, classify_transaction
+from cleaner.classifier import (
+    ENTITY_GROUP_LABELS,
+    STARTER_CATEGORY_PRESETS,
+    CleanedTransaction,
+    classify_transaction,
+    get_category_definitions,
+    get_category_labels,
+    get_party_tally_groups,
+    make_category_code,
+)
 from cleaner.dedup import analyze_overlaps_and_deduplicate
 from cleaner.normalizer import (
     apply_workspace_rules,
@@ -984,6 +993,19 @@ class ActiveWorkspace:
         return self._filter_options_cache
 
 
+def _parse_csv_codes(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).split(","):
+        code = part.strip().upper()
+        if code and code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out
+
+
 def _extract_filter_params(q) -> dict:
     return {
         "scope": (q.get("scope") or "all").strip(),
@@ -997,6 +1019,55 @@ def _extract_filter_params(q) -> dict:
         "account_no": (q.get("account_no") or "").strip(),
         "account_type": (q.get("account_type") or "").strip(),
         "search": (q.get("search") or "").strip(),
+        "exclude_self": str(q.get("exclude_self") or "").strip().lower() in ("1", "true", "yes"),
+        "party_mode": (q.get("party_mode") or "").strip().upper(),
+        "include_categories": _parse_csv_codes(q.get("include_categories")),
+        "exclude_categories": _parse_csv_codes(q.get("exclude_categories")),
+        "amount_field": (q.get("amount_field") or "any").strip().lower(),
+        "amount_op": (q.get("amount_op") or "").strip().lower(),
+        "amount_val": (q.get("amount_val") or "").strip(),
+        "amount_max": (q.get("amount_max") or "").strip(),
+        "party_name": (q.get("party_name") or "").strip(),
+    }
+
+
+def _scope_only_params(params: dict) -> dict:
+    """Return copy of filter params keeping time/bank/account/channel but stripping category/amount/self exclusions."""
+    return {
+        "scope": params.get("scope", "all"),
+        "fy": params.get("fy", ""),
+        "source_file": params.get("source_file", ""),
+        "month": params.get("month", ""),
+        "date_from": params.get("date_from", ""),
+        "date_to": params.get("date_to", ""),
+        "channel": params.get("channel", ""),
+        "bank": params.get("bank", ""),
+        "account_no": params.get("account_no", ""),
+        "account_type": params.get("account_type", ""),
+        "search": "",
+    }
+
+
+def _non_date_filter_params(params: dict) -> dict:
+    """Return filter params suitable for Yearly Comparison (keeps bank/acct/channel/category/amount/self, strips scope/fy/month)."""
+    return {
+        "scope": "all",
+        "date_from": params.get("date_from", ""),
+        "date_to": params.get("date_to", ""),
+        "channel": params.get("channel", ""),
+        "bank": params.get("bank", ""),
+        "account_no": params.get("account_no", ""),
+        "account_type": params.get("account_type", ""),
+        "search": params.get("search", ""),
+        "exclude_self": params.get("exclude_self", False),
+        "party_mode": params.get("party_mode", ""),
+        "include_categories": params.get("include_categories", []),
+        "exclude_categories": params.get("exclude_categories", []),
+        "amount_field": params.get("amount_field", "any"),
+        "amount_op": params.get("amount_op", ""),
+        "amount_val": params.get("amount_val", ""),
+        "amount_max": params.get("amount_max", ""),
+        "party_name": params.get("party_name", ""),
     }
 
 
@@ -1355,21 +1426,92 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
 
     all_txns = ws.get_cleaned_transactions()
     all_with_dups = ws.get_cleaned_transactions(include_duplicates=True)
+    scope_params = _scope_only_params(params)
+    scope_txns = filter_transactions(all_txns, **scope_params)
     filtered_txns = filter_transactions(all_txns, **params)
     suppressed_duplicate_total = sum(1 for t in filter_transactions(all_with_dups, **params) if t.is_duplicate)
-    filter_desc = describe_filter(**params)
+
+    cat_defs = get_category_definitions(ws.state)
+    cat_labels = {c["code"]: c["label"] for c in cat_defs}
+    tally_groups = {c["code"] for c in cat_defs if c.get("include_in_party_tally", True)}
+
+    eff_exc = set(params.get("exclude_categories") or ())
+    if params.get("exclude_self"):
+        eff_exc.add("SELF_OWN")
+    eff_inc = set(params.get("include_categories") or ())
+    pm = (params.get("party_mode") or "").strip().upper()
+    if pm and pm != "ALL":
+        eff_inc = (eff_inc & {pm}) if eff_inc else {pm}
+
+    filter_desc = describe_filter(**params, category_labels=cat_labels)
     home_branch = (ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG").upper()
     party_remarks = ws.state.get("party_remarks") or {}
     acct_homes = ws.profile.get("account_home_branches") or {}
 
+    # Live per-category statistics over scope_txns (before category/amount exclusions)
+    cat_stats: dict[str, dict] = {}
+    for t in scope_txns:
+        st_b = cat_stats.setdefault(
+            t.entity_group,
+            {"count": 0, "deposits": Decimal("0.00"), "withdrawals": Decimal("0.00"), "parties": set()},
+        )
+        st_b["count"] += 1
+        st_b["deposits"] += t.deposit
+        st_b["withdrawals"] += t.withdrawal
+        if t.party_name:
+            st_b["parties"].add(t.party_name)
+
+    categories_payload = []
+    for c in cat_defs:
+        code = c["code"]
+        b = cat_stats.get(code)
+        d_val = float(b["deposits"].quantize(Decimal("0.01"))) if b else 0.0
+        w_val = float(b["withdrawals"].quantize(Decimal("0.01"))) if b else 0.0
+        categories_payload.append(
+            {
+                **c,
+                "txn_count": b["count"] if b else 0,
+                "party_count": len(b["parties"]) if b else 0,
+                "total_deposits": d_val,
+                "total_withdrawals": w_val,
+                "net": round(d_val - w_val, 2),
+                "is_excluded": (code in eff_exc) or (bool(eff_inc) and code not in eff_inc),
+                "is_included": code in eff_inc,
+            }
+        )
+
     party_tallies = build_party_tallies(
-        filtered_txns, party_remarks, include_transactions=False, include_period_breakdowns=False
+        filtered_txns,
+        party_remarks,
+        include_transactions=False,
+        include_period_breakdowns=False,
+        category_labels=cat_labels,
+        party_tally_groups=tally_groups,
     )
     cash_summary = build_cash_summary(filtered_txns, home_branch, include_transactions=False)
-    monthly_summary = build_monthly_summary(filtered_txns)
-    yearly_comparison = build_yearly_comparison(all_txns, party_remarks, home_branch)
-    self_other = build_self_and_other(filtered_txns, include_transactions=False)
-    kpis = build_kpis(filtered_txns, party_tallies, cash_summary)
+    monthly_summary = build_monthly_summary(filtered_txns, balance_txns=scope_txns)
+    yc_txns = filter_transactions(all_txns, **_non_date_filter_params(params))
+    yearly_comparison = build_yearly_comparison(
+        yc_txns,
+        party_remarks,
+        home_branch,
+        category_labels=cat_labels,
+        party_tally_groups=tally_groups,
+    )
+    self_other = build_self_and_other(
+        scope_txns,
+        include_transactions=False,
+        category_labels=cat_labels,
+        excluded_codes=eff_exc,
+        included_codes=eff_inc,
+    )
+    kpis = build_kpis(
+        filtered_txns,
+        party_tallies,
+        cash_summary,
+        balance_txns=scope_txns,
+        category_labels=cat_labels,
+    )
     suggestions = ws.get_merge_suggestions()
     excluded_set = set(ws.state.get("excluded_files") or [])
     stmt_modes = ws.state.get("statement_modes") or {}
@@ -1391,7 +1533,14 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
     all_tallies = (
         party_tallies
         if len(filtered_txns) == len(all_txns)
-        else build_party_tallies(all_txns, party_remarks, include_transactions=False, include_period_breakdowns=False)
+        else build_party_tallies(
+            all_txns,
+            party_remarks,
+            include_transactions=False,
+            include_period_breakdowns=False,
+            category_labels=cat_labels,
+            party_tally_groups=tally_groups,
+        )
     )
     audit_alerts = build_audit_alerts(
         all_txns,
@@ -1423,6 +1572,10 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
         "filter_options": ws.get_filter_options_cached(),
         "active_filter": params,
         "filter_description": filter_desc,
+        "categories": categories_payload,
+        "starter_category_presets": STARTER_CATEGORY_PRESETS,
+        "party_categories": ws.state.get("party_categories") or {},
+        "party_tally_groups": sorted(tally_groups),
         "kpis": kpis,
         "party_tallies": party_tallies,
         "cash_summary": cash_summary,
@@ -1431,6 +1584,7 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
         "self_and_other": self_other,
         "transactions": [],
         "transaction_total": len(filtered_txns),
+        "scope_transaction_total": len(scope_txns),
         "mismatch_total": mismatch_total,
         "edited_total": edited_total,
         "suppressed_duplicate_total": suppressed_duplicate_total,
@@ -1606,9 +1760,17 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             groups_raw = (request.query.get("entity_groups") or "").strip()
             allowed_groups = {g.strip().upper() for g in groups_raw.split(",") if g.strip()} if groups_raw else set()
             cash_scope = (request.query.get("cash_scope") or "").strip().upper()
+            cat_labels = get_category_labels(ws.state)
+            sub_params = dict(params)
+            if allowed_groups:
+                # When Self & Charges tab explicitly asks for specific entity_groups, ignore exclude/include filters
+                sub_params["exclude_self"] = False
+                sub_params["exclude_categories"] = []
+                sub_params["include_categories"] = []
+                sub_params["party_mode"] = ""
 
             def _apply_sub_filters(txns_list):
-                res = filter_transactions(txns_list, **params)
+                res = filter_transactions(txns_list, **sub_params)
                 if allowed_groups:
                     res = [t for t in res if t.entity_group in allowed_groups]
                 if cash_scope == "HOME_BRANCH":
@@ -1637,6 +1799,9 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             elif edited_only:
                 rows = [t for t in rows if t.is_manually_edited]
 
+            tot_d = sum((t.deposit for t in rows), Decimal("0.00"))
+            tot_w = sum((t.withdrawal for t in rows), Decimal("0.00"))
+
             page_size = _clamp_int(request.query.get("page_size"), 100, 10, 500)
             total = len(rows)
             total_pages = max(1, math.ceil(total / page_size))
@@ -1652,10 +1817,16 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     "mismatch_count": mismatch_count,
                     "edited_count": edited_count,
                     "suppressed_duplicate_count": suppressed_duplicate_count,
+                    "filtered_totals": {
+                        "count": total,
+                        "deposits": float(tot_d.quantize(Decimal("0.01"))),
+                        "withdrawals": float(tot_w.quantize(Decimal("0.01"))),
+                        "net": float((tot_d - tot_w).quantize(Decimal("0.01"))),
+                    },
                     "page": page,
                     "page_size": page_size,
                     "total_pages": total_pages,
-                    "items": [serialize_txn(t) for t in rows[start:end]],
+                    "items": [serialize_txn(t, category_labels=cat_labels) for t in rows[start:end]],
                 },
                 ensure_ascii=False,
             )
@@ -1669,15 +1840,26 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
             filtered = filter_transactions(all_txns, **params)
+            cat_labels = get_category_labels(ws.state)
+            tally_groups = get_party_tally_groups(ws.state)
             party_rows = [
                 t for t in filtered
-                if t.party_name == party and t.entity_group in ("THIRD_PARTY", "SELF_OWN")
+                if t.party_name == party and t.entity_group in tally_groups
             ]
+            if not party_rows:
+                # Fallback if viewing a party whose category was just toggled off from Party Tally
+                party_rows = [t for t in filtered if t.party_name == party]
             if not party_rows:
                 return HTTPResponse(status=404, body=json.dumps({"error": "Party not found in active filter scope"}))
 
             party_remarks = ws.state.get("party_remarks") or {}
-            summary = build_party_tallies(party_rows, party_remarks, include_transactions=False)[0]
+            summary = build_party_tallies(
+                party_rows,
+                party_remarks,
+                include_transactions=False,
+                category_labels=cat_labels,
+                party_tally_groups={t.entity_group for t in party_rows},
+            )[0]
 
             page_size = _clamp_int(request.query.get("page_size"), 100, 10, 500)
             total = len(party_rows)
@@ -1691,7 +1873,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             for idx, r in enumerate(party_rows):
                 running_net += r.deposit - r.withdrawal
                 if start <= idx < end:
-                    item = serialize_txn(r)
+                    item = serialize_txn(r, category_labels=cat_labels)
                     item["running_party_net"] = float(running_net.quantize(Decimal("0.01")))
                     page_items.append(item)
 
@@ -1981,6 +2163,16 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             deleted = [k for k in prev_keys if k not in aliases]
             if ws.store is not None:
                 ws.store.upsert_aliases(updates, delete_keys=deleted)
+            # Carry over party category rule if canonical doesn't already have one
+            pcats = ws.state.setdefault("party_categories", {})
+            if canonical not in pcats:
+                for src in sources:
+                    if src != canonical and src in pcats:
+                        pcats[canonical] = pcats[src]
+                        if ws.store is not None:
+                            ws.store.set_party_category(canonical, pcats[src])
+                        break
+            ws.invalidate_cache(full=False)
             ws.apply_alias_only_update(sources, canonical)
             res: dict = {"ok": True, "canonical": canonical}
             if include_state:
@@ -2002,7 +2194,8 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 aliases = ws.state.setdefault("aliases", {})
                 prev_keys = set(aliases.keys())
                 all_changed: dict[str, str] = {}
-                for group in ("THIRD_PARTY", "SELF_OWN"):
+                merge_groups = sorted(set(get_party_tally_groups(ws.state)) | {"THIRD_PARTY", "SELF_OWN"})
+                for group in merge_groups:
                     grp_sugs = [s for s in sugs if s["entity_group"] == group]
                     if not grp_sugs:
                         continue
@@ -2089,6 +2282,210 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             if ws.store is not None:
                 ws.store.set_party_remark(party, remark)
         return {"ok": True}
+
+    @app.post("/api/categories")
+    def api_create_category():
+        data = request.json or {}
+        label = str(data.get("label") or "").strip()
+        if not label:
+            return HTTPResponse(status=400, body=json.dumps({"error": "Category name is required"}))
+        color = str(data.get("color") or "#4f46e5").strip() or "#4f46e5"
+        include_in_tally = bool(data.get("include_in_party_tally", True))
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            cats = ws.state.setdefault("categories", {})
+            existing = {c["code"] for c in get_category_definitions(ws.state)}
+            # Reject exact duplicate label
+            for c in get_category_definitions(ws.state):
+                if c["label"].strip().lower() == label.lower():
+                    return HTTPResponse(status=409, body=json.dumps({"error": f"Category '{c['label']}' already exists"}))
+            code = make_category_code(label, existing)
+            sort_order = 100 + (len(cats) + 1) * 10
+            cats[code] = {
+                "code": code,
+                "label": label,
+                "color": color,
+                "is_builtin": False,
+                "include_in_party_tally": include_in_tally,
+                "sort_order": sort_order,
+            }
+            if ws.store is not None:
+                ws.store.upsert_category(
+                    code=code,
+                    label=label,
+                    color=color,
+                    is_builtin=False,
+                    include_in_party_tally=include_in_tally,
+                    sort_order=sort_order,
+                )
+            ws.invalidate_cache(full=False)
+            res: dict = {"ok": True, "category": cats[code]}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.put("/api/categories/<code>")
+    def api_update_category(code):
+        code_u = str(code or "").strip().upper()
+        data = request.json or {}
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            all_defs = {c["code"]: c for c in get_category_definitions(ws.state)}
+            if code_u not in all_defs:
+                return HTTPResponse(status=404, body=json.dumps({"error": f"Category '{code_u}' not found"}))
+            cur = all_defs[code_u]
+            new_label = str(data.get("label") if "label" in data else cur["label"]).strip()
+            if not new_label:
+                return HTTPResponse(status=400, body=json.dumps({"error": "Category name cannot be empty"}))
+            new_color = str(data.get("color") if "color" in data else cur["color"]).strip() or cur["color"]
+            new_tally = bool(data["include_in_party_tally"]) if "include_in_party_tally" in data else bool(cur["include_in_party_tally"])
+            is_builtin = bool(cur["is_builtin"])
+            sort_order = int(cur.get("sort_order", 100))
+
+            cats = ws.state.setdefault("categories", {})
+            cats[code_u] = {
+                "code": code_u,
+                "label": new_label,
+                "color": new_color,
+                "is_builtin": is_builtin,
+                "include_in_party_tally": new_tally,
+                "sort_order": sort_order,
+            }
+            if ws.store is not None:
+                ws.store.upsert_category(
+                    code=code_u,
+                    label=new_label,
+                    color=new_color,
+                    is_builtin=is_builtin,
+                    include_in_party_tally=new_tally,
+                    sort_order=sort_order,
+                )
+            ws.invalidate_cache(full=False)
+            res: dict = {"ok": True, "category": cats[code_u]}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.delete("/api/categories/<code>")
+    def api_delete_category(code):
+        code_u = str(code or "").strip().upper()
+        reassign_to = str(request.query.get("reassign_to") or "THIRD_PARTY").strip().upper()
+        if code_u in ENTITY_GROUP_LABELS:
+            return HTTPResponse(status=400, body=json.dumps({"error": "Built-in categories cannot be deleted; you can rename them instead."}))
+        if reassign_to == code_u:
+            reassign_to = "THIRD_PARTY"
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            cats = ws.state.get("categories") or {}
+            if code_u not in cats:
+                return HTTPResponse(status=404, body=json.dumps({"error": f"Custom category '{code_u}' not found"}))
+            cats.pop(code_u, None)
+
+            # Reassign in-memory party_categories, txn_overrides, manual_transactions
+            pcats = ws.state.get("party_categories") or {}
+            for p_name, p_cat in list(pcats.items()):
+                if str(p_cat).strip().upper() == code_u:
+                    pcats[p_name] = reassign_to
+            for ov in (ws.state.get("txn_overrides") or {}).values():
+                if str(ov.get("entity_group") or "").strip().upper() == code_u:
+                    ov["entity_group"] = reassign_to
+            for m in (ws.state.get("manual_transactions") or []):
+                if str(m.get("entity_group") or "").strip().upper() == code_u:
+                    m["entity_group"] = reassign_to
+
+            if ws.store is not None:
+                ws.store.delete_category(code_u, reassign_to=reassign_to)
+            ws.invalidate_cache(full=True)
+            res: dict = {"ok": True, "deleted": code_u, "reassign_to": reassign_to}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.post("/api/party/category")
+    def api_party_category():
+        data = request.json or {}
+        parties_in = data.get("parties")
+        if isinstance(parties_in, list):
+            parties = [str(p).strip().upper() for p in parties_in if str(p).strip()]
+        else:
+            single = str(data.get("party") or "").strip().upper()
+            parties = [single] if single else []
+        if not parties:
+            return HTTPResponse(status=400, body=json.dumps({"error": "party or parties is required"}))
+        category_code = str(data.get("category_code") or "").strip().upper()
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            valid_codes = {c["code"] for c in get_category_definitions(ws.state)}
+            if category_code and category_code not in valid_codes:
+                return HTTPResponse(status=400, body=json.dumps({"error": f"Unknown category '{category_code}'"}))
+            pcats = ws.state.setdefault("party_categories", {})
+            prev_map = {p: pcats.get(p, "") for p in parties}
+            for p in parties:
+                if category_code:
+                    pcats[p] = category_code
+                else:
+                    pcats.pop(p, None)
+            if ws.store is not None:
+                ws.store.bulk_set_party_categories(parties, category_code)
+            ws.invalidate_cache(full=False)
+            res: dict = {"ok": True, "parties": parties, "category_code": category_code, "previous": prev_map}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.post("/api/party/rename")
+    def api_party_rename():
+        data = request.json or {}
+        old_name = str(data.get("old_name") or "").strip().upper()
+        new_name = str(data.get("new_name") or "").strip().upper()
+        if not old_name or not new_name:
+            return HTTPResponse(status=400, body=json.dumps({"error": "old_name and new_name are required"}))
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            if old_name != new_name:
+                aliases = ws.state.setdefault("aliases", {})
+                prev_keys = set(aliases.keys())
+                updates: dict[str, str] = {old_name: new_name}
+                aliases[old_name] = new_name
+                for k, v in list(aliases.items()):
+                    if v == old_name and k != new_name:
+                        aliases[k] = new_name
+                        updates[k] = new_name
+                aliases.pop(new_name, None)
+                deleted = [k for k in prev_keys if k not in aliases]
+                if ws.store is not None:
+                    ws.store.upsert_aliases(updates, delete_keys=deleted)
+
+                # Carry over remark
+                remarks = ws.state.setdefault("party_remarks", {})
+                if old_name in remarks and new_name not in remarks:
+                    remarks[new_name] = remarks[old_name]
+                    if ws.store is not None:
+                        ws.store.set_party_remark(new_name, remarks[old_name])
+
+                # Carry over category rule
+                pcats = ws.state.setdefault("party_categories", {})
+                if old_name in pcats and new_name not in pcats:
+                    pcats[new_name] = pcats.pop(old_name)
+                    if ws.store is not None:
+                        ws.store.rename_party_category_key(old_name, new_name)
+
+                ws.invalidate_cache(full=False)
+                ws.apply_alias_only_update([old_name], new_name)
+            res: dict = {"ok": True, "old_name": old_name, "new_name": new_name}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
 
     @app.post("/api/transaction/override")
     def api_txn_override():
@@ -2580,10 +2977,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
             filtered = filter_transactions(all_txns, **params)
-            filter_desc = describe_filter(**params)
+            yc_all = filter_transactions(all_txns, **_non_date_filter_params(params))
+            cat_labels = get_category_labels(ws.state)
+            filter_desc = describe_filter(**params, category_labels=cat_labels)
             xlsx_bytes = export_full_workbook(
                 filtered_txns=filtered,
-                all_txns=all_txns,
+                all_txns=yc_all,
                 statements=ws.get_effective_statements(),
                 state=ws.state,
                 filter_desc=filter_desc,
@@ -2599,10 +2998,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
             filtered = filter_transactions(all_txns, **params)
-            filter_desc = describe_filter(**params)
+            yc_all = filter_transactions(all_txns, **_non_date_filter_params(params))
+            cat_labels = get_category_labels(ws.state)
+            filter_desc = describe_filter(**params, category_labels=cat_labels)
             pdf_bytes = export_full_pdf(
                 filtered_txns=filtered,
-                all_txns=all_txns,
+                all_txns=yc_all,
                 statements=ws.get_effective_statements(),
                 state=ws.state,
                 client_profile=ws.profile,
@@ -2622,10 +3023,11 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
             filtered = filter_transactions(all_txns, **params)
+            yc_all = filter_transactions(all_txns, **_non_date_filter_params(params))
             fname, csv_bytes = export_csv_dataset(
                 dataset=dataset,
                 filtered_txns=filtered,
-                all_txns=all_txns,
+                all_txns=yc_all,
                 state=ws.state,
                 party_name=party,
                 group_by=group_by,
@@ -2643,7 +3045,9 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
             filtered = filter_transactions(all_txns, **params)
-            filter_desc = describe_filter(**params)
+            cat_labels = get_category_labels(ws.state)
+            tally_groups = get_party_tally_groups(ws.state)
+            filter_desc = describe_filter(**params, category_labels=cat_labels)
             if fmt == "csv":
                 fname, data_bytes = export_csv_dataset(
                     dataset="party_detail",
@@ -2657,7 +3061,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 response.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
                 return data_bytes
 
-            tallies = build_party_tallies(filtered, ws.state.get("party_remarks") or {})
+            tallies = build_party_tallies(
+                filtered,
+                ws.state.get("party_remarks") or {},
+                category_labels=cat_labels,
+                party_tally_groups=tally_groups,
+            )
             match = next((p for p in tallies if p["party_name"] == party), None)
             if not match:
                 return HTTPResponse(status=404, body="Party not found in active filter scope")

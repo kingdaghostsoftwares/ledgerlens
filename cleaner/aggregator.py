@@ -70,6 +70,38 @@ def annotate_cts_pairs(txns: list[CleanedTransaction]) -> list[CleanedTransactio
     return txns
 
 
+def _parse_dec_filter(val: object) -> Decimal | None:
+    if val is None:
+        return None
+    s = str(val).strip().replace(",", "")
+    if not s:
+        return None
+    try:
+        return Decimal(s)
+    except Exception:
+        return None
+
+
+def _matches_amount_op(val: Decimal, op: str, target: Decimal | None, max_val: Decimal | None) -> bool:
+    if op == "eq" and target is not None:
+        return val == target
+    if op == "gte" and target is not None:
+        return val >= target
+    if op == "lte" and target is not None:
+        return val <= target
+    if op == "gt" and target is not None:
+        return val > target
+    if op == "lt" and target is not None:
+        return val < target
+    if op == "between":
+        if target is not None and val < target:
+            return False
+        if max_val is not None and val > max_val:
+            return False
+        return target is not None or max_val is not None
+    return True
+
+
 def filter_transactions(
     txns: list[CleanedTransaction],
     scope: str = "all",
@@ -84,16 +116,49 @@ def filter_transactions(
     account_no: str = "",
     account_type: str = "",
     search: str = "",
+    exclude_self: bool = False,
+    party_mode: str = "",
+    include_categories: set[str] | list[str] | tuple[str, ...] | None = None,
+    exclude_categories: set[str] | list[str] | tuple[str, ...] | None = None,
+    amount_field: str = "any",
+    amount_op: str = "",
+    amount_val: object = "",
+    amount_max: object = "",
+    party_name: str = "",
 ) -> list[CleanedTransaction]:
-    """Filter transactions by time/scope, bank, account, account type, channel, entity group, and text search."""
+    """Filter transactions by time/scope, inline date range, bank, account, channel, categories, amount, and search."""
     d_from: date | None = None
     d_to: date | None = None
-    if scope == "range":
-        if date_from:
+    if date_from:
+        try:
             d_from = datetime.strptime(date_from, "%Y-%m-%d").date()
-        if date_to:
+        except ValueError:
+            d_from = None
+    if date_to:
+        try:
             d_to = datetime.strptime(date_to, "%Y-%m-%d").date()
+        except ValueError:
+            d_to = None
 
+    inc_cats = {str(c).strip().upper() for c in (include_categories or ()) if str(c).strip()}
+    exc_cats = {str(c).strip().upper() for c in (exclude_categories or ()) if str(c).strip()}
+    if exclude_self:
+        exc_cats.add("SELF_OWN")
+
+    pm = (party_mode or "").strip().upper()
+    if pm and pm not in ("ALL", ""):
+        inc_cats = (inc_cats & {pm}) if inc_cats else {pm}
+
+    af = (amount_field or "any").strip().lower()
+    aop = (amount_op or "").strip().lower()
+    aval = _parse_dec_filter(amount_val)
+    amax = _parse_dec_filter(amount_max)
+    has_amt_filter = bool(aop) and (
+        (aop == "between" and (aval is not None or amax is not None))
+        or (aop != "between" and aval is not None)
+    )
+
+    p_q = (party_name or "").strip().lower()
     q = search.strip().lower()
     out: list[CleanedTransaction] = []
     for t in txns:
@@ -103,11 +168,11 @@ def filter_transactions(
             continue
         elif scope == "month" and month and t.month_key != month:
             continue
-        elif scope == "range":
-            if d_from and t.date < d_from:
-                continue
-            if d_to and t.date > d_to:
-                continue
+
+        if d_from and t.date < d_from:
+            continue
+        if d_to and t.date > d_to:
+            continue
 
         if bank and t.bank_name != bank:
             continue
@@ -119,6 +184,27 @@ def filter_transactions(
             continue
         if entity_group and t.entity_group != entity_group:
             continue
+        if inc_cats and t.entity_group not in inc_cats:
+            continue
+        if exc_cats and t.entity_group in exc_cats:
+            continue
+
+        if has_amt_filter:
+            if af == "withdrawal":
+                if t.withdrawal <= Decimal("0.00") or not _matches_amount_op(t.withdrawal, aop, aval, amax):
+                    continue
+            elif af == "deposit":
+                if t.deposit <= Decimal("0.00") or not _matches_amount_op(t.deposit, aop, aval, amax):
+                    continue
+            else:
+                ok_w = t.withdrawal > Decimal("0.00") and _matches_amount_op(t.withdrawal, aop, aval, amax)
+                ok_d = t.deposit > Decimal("0.00") and _matches_amount_op(t.deposit, aop, aval, amax)
+                if not (ok_w or ok_d):
+                    continue
+
+        if p_q and p_q not in (t.party_name or "").lower() and p_q not in (t.raw_party or "").lower():
+            continue
+
         if q:
             hay = f"{t.party_name} {t.raw_party} {t.particulars} {t.channel} {t.chq_no} {t.reference_no} {t.cash_branch} {t.remark} {t.account_label}".lower()
             if q not in hay:
@@ -127,6 +213,16 @@ def filter_transactions(
 
     out.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
     return out
+
+
+_AMOUNT_OP_LABELS = {
+    "eq": "=",
+    "gte": "≥",
+    "lte": "≤",
+    "gt": ">",
+    "lt": "<",
+    "between": "between",
+}
 
 
 def describe_filter(
@@ -141,8 +237,19 @@ def describe_filter(
     account_no: str = "",
     account_type: str = "",
     search: str = "",
+    exclude_self: bool = False,
+    party_mode: str = "",
+    include_categories: set[str] | list[str] | tuple[str, ...] | None = None,
+    exclude_categories: set[str] | list[str] | tuple[str, ...] | None = None,
+    amount_field: str = "any",
+    amount_op: str = "",
+    amount_val: object = "",
+    amount_max: object = "",
+    party_name: str = "",
+    category_labels: dict[str, str] | None = None,
 ) -> str:
     """Return a human-readable label for the active filter scope."""
+    labels = category_labels or ENTITY_GROUP_LABELS
     parts = []
     if scope == "fy" and fy:
         parts.append(f"Financial Year: {fy}")
@@ -154,10 +261,11 @@ def describe_filter(
         except ValueError:
             lbl = month
         parts.append(f"Month: {lbl}")
-    elif scope == "range" and (date_from or date_to):
-        parts.append(f"Range: {date_from or '...'} to {date_to or '...'}")
     else:
         parts.append("All Years Combined")
+
+    if date_from or date_to:
+        parts.append(f"Dates: {date_from or '...'} to {date_to or '...'}")
 
     if bank:
         parts.append(f"Bank: {bank}")
@@ -167,6 +275,33 @@ def describe_filter(
         parts.append(f"A/C: ..{account_no[-4:]}")
     if channel:
         parts.append(f"Channel: {channel}")
+
+    pm = (party_mode or "").strip().upper()
+    if pm and pm != "ALL":
+        parts.append(f"Category: {labels.get(pm, pm)}")
+
+    inc_cats = [str(c).strip().upper() for c in (include_categories or ()) if str(c).strip()]
+    if inc_cats:
+        parts.append("Incl: " + ", ".join(labels.get(c, c) for c in inc_cats))
+
+    exc_cats = [str(c).strip().upper() for c in (exclude_categories or ()) if str(c).strip()]
+    if exclude_self and "SELF_OWN" not in exc_cats:
+        exc_cats.insert(0, "SELF_OWN")
+    if exc_cats:
+        parts.append("Excl: " + ", ".join(labels.get(c, c) for c in exc_cats))
+
+    aop = (amount_op or "").strip().lower()
+    aval = _parse_dec_filter(amount_val)
+    amax = _parse_dec_filter(amount_max)
+    if aop and ((aop == "between" and (aval is not None or amax is not None)) or (aop != "between" and aval is not None)):
+        f_lbl = {"withdrawal": "Withdrawal", "deposit": "Deposit"}.get((amount_field or "any").lower(), "Amount")
+        if aop == "between":
+            parts.append(f"{f_lbl}: {aval if aval is not None else 0}–{amax if amax is not None else '∞'}")
+        else:
+            parts.append(f"{f_lbl} {_AMOUNT_OP_LABELS.get(aop, aop)} ₹{aval}")
+
+    if party_name:
+        parts.append(f"Party: '{party_name}'")
     if search:
         parts.append(f"Search: '{search}'")
     return " | ".join(parts)
@@ -215,7 +350,8 @@ def _tally_status(net: Decimal) -> str:
     return "Net Received" if net > Decimal("0.00") else "Net Paid"
 
 
-def serialize_txn(t: CleanedTransaction) -> dict:
+def serialize_txn(t: CleanedTransaction, category_labels: dict[str, str] | None = None) -> dict:
+    labels = category_labels or ENTITY_GROUP_LABELS
     return {
         "txn_id": t.txn_id,
         "date": t.date.isoformat(),
@@ -234,7 +370,7 @@ def serialize_txn(t: CleanedTransaction) -> dict:
         "balance_type": t.balance_type,
         "channel": t.channel,
         "entity_group": t.entity_group,
-        "entity_group_label": ENTITY_GROUP_LABELS.get(t.entity_group, t.entity_group),
+        "entity_group_label": labels.get(t.entity_group, t.entity_group),
         "raw_party": t.raw_party,
         "party_name": t.party_name,
         "sub_tag": t.sub_tag,
@@ -269,18 +405,27 @@ def serialize_txn(t: CleanedTransaction) -> dict:
     }
 
 
+def _default_tally_group_match(entity_group: str, allowed_groups: set[str] | None) -> bool:
+    if allowed_groups is not None:
+        return entity_group in allowed_groups
+    return entity_group in ("THIRD_PARTY", "SELF_OWN") or entity_group not in ENTITY_GROUP_LABELS
+
+
 def build_party_tallies(
     txns: list[CleanedTransaction],
     party_remarks: dict[str, str] | None = None,
     include_transactions: bool = True,
     include_period_breakdowns: bool = True,
+    category_labels: dict[str, str] | None = None,
+    party_tally_groups: set[str] | None = None,
 ) -> list[dict]:
     """Aggregate Deposits, Withdrawals, Net Difference, Channel/Monthly/Yearly breakdowns per Party."""
     remarks = party_remarks or {}
+    labels = category_labels or ENTITY_GROUP_LABELS
     grouped: dict[tuple[str, str], list[CleanedTransaction]] = defaultdict(list)
 
     for t in txns:
-        if t.entity_group in ("THIRD_PARTY", "SELF_OWN"):
+        if _default_tally_group_match(t.entity_group, party_tally_groups):
             grouped[(t.party_name, t.entity_group)].append(t)
 
     tallies: list[dict] = []
@@ -299,7 +444,7 @@ def build_party_tallies(
         for r in rows:
             if include_transactions:
                 running_net += r.deposit - r.withdrawal
-                item = serialize_txn(r)
+                item = serialize_txn(r, category_labels=labels)
                 item["running_party_net"] = _d2f(running_net)
                 ledger.append(item)
 
@@ -381,7 +526,7 @@ def build_party_tallies(
             {
                 "party_name": party_name,
                 "entity_group": group,
-                "entity_group_label": ENTITY_GROUP_LABELS.get(group, group),
+                "entity_group_label": labels.get(group, group),
                 "total_deposits": _d2f(tot_d),
                 "total_withdrawals": _d2f(tot_w),
                 "net_difference": _d2f(net),
@@ -472,11 +617,18 @@ def build_cash_summary(
     }
 
 
-def build_monthly_summary(txns: list[CleanedTransaction]) -> list[dict]:
+def build_monthly_summary(
+    txns: list[CleanedTransaction],
+    balance_txns: list[CleanedTransaction] | None = None,
+) -> list[dict]:
     """Compute month-by-month Deposits, Withdrawals, Net Flow, Cash Deposits, and Month-End Balance."""
     by_month: dict[str, list[CleanedTransaction]] = defaultdict(list)
     for t in txns:
         by_month[t.month_key].append(t)
+
+    bal_by_month: dict[str, list[CleanedTransaction]] = defaultdict(list)
+    for t in (balance_txns if balance_txns is not None else txns):
+        bal_by_month[t.month_key].append(t)
 
     rows: list[dict] = []
     for m_key in sorted(by_month.keys()):
@@ -486,6 +638,8 @@ def build_monthly_summary(txns: list[CleanedTransaction]) -> list[dict]:
         cash_home = sum((t.deposit for t in m_txns if t.entity_group == "CASH_HOME_BRANCH"), Decimal("0.00"))
         cash_other = sum((t.deposit for t in m_txns if t.entity_group == "CASH_OTHER_BRANCH"), Decimal("0.00"))
         last = m_txns[-1]
+        bal_candidates = sorted(bal_by_month.get(m_key, m_txns), key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
+        last_bal_txn = next((r for r in reversed(bal_candidates) if r.balance is not None), last)
         rows.append(
             {
                 "month_key": m_key,
@@ -498,8 +652,8 @@ def build_monthly_summary(txns: list[CleanedTransaction]) -> list[dict]:
                 "cash_home_deposits": _d2f(cash_home),
                 "cash_other_deposits": _d2f(cash_other),
                 "cash_total_deposits": _d2f(cash_home + cash_other),
-                "month_end_balance": _d2f(last.balance),
-                "month_end_balance_type": last.balance_type,
+                "month_end_balance": _d2f(last_bal_txn.balance),
+                "month_end_balance_type": last_bal_txn.balance_type,
             }
         )
     return rows
@@ -509,15 +663,18 @@ def build_yearly_comparison(
     all_txns: list[CleanedTransaction],
     party_remarks: dict[str, str] | None = None,
     home_branch: str = "SHILLONG",
+    category_labels: dict[str, str] | None = None,
+    party_tally_groups: set[str] | None = None,
 ) -> dict:
     """Build side-by-side Financial Year comparison matrices for Parties and Cash Deposits."""
     remarks = party_remarks or {}
+    labels = category_labels or ENTITY_GROUP_LABELS
     fys = sorted({t.fy for t in all_txns})
 
-    # 1. Party Side-by-Side Matrix (Third Party + Self/Own)
+    # 1. Party Side-by-Side Matrix (all enabled party tally categories)
     party_buckets: dict[tuple[str, str], dict[str, dict]] = defaultdict(dict)
     for t in all_txns:
-        if t.entity_group not in ("THIRD_PARTY", "SELF_OWN"):
+        if not _default_tally_group_match(t.entity_group, party_tally_groups):
             continue
         key = (t.party_name, t.entity_group)
         fy_b = party_buckets[key].setdefault(
@@ -550,7 +707,7 @@ def build_yearly_comparison(
             {
                 "party_name": party_name,
                 "entity_group": group,
-                "entity_group_label": ENTITY_GROUP_LABELS.get(group, group),
+                "entity_group_label": labels.get(group, group),
                 "by_fy": by_fy,
                 "combined": {
                     "deposits": _d2f(tot_d),
@@ -606,27 +763,42 @@ def build_yearly_comparison(
     }
 
 
-def build_self_and_other(txns: list[CleanedTransaction], include_transactions: bool = True) -> dict:
-    """Summarize non-third-party categories (Self/Own, Bank Charges, Interest, Export Bills, ATM/POS, CTS)."""
-    groups = ["SELF_OWN", "BANK_CHARGES", "INTEREST_INCOME", "EXPORT_BILLS", "ATM_POS", "CTS_REVERSAL"]
+def build_self_and_other(
+    txns: list[CleanedTransaction],
+    include_transactions: bool = True,
+    category_labels: dict[str, str] | None = None,
+    excluded_codes: set[str] | None = None,
+    included_codes: set[str] | None = None,
+) -> dict:
+    """Summarize non-third-party and custom categories (Self/Own, Custom, Bank Charges, Interest, Export Bills, ATM/POS, CTS)."""
+    labels = category_labels or ENTITY_GROUP_LABELS
+    exc_set = {c.upper() for c in (excluded_codes or set())}
+    inc_set = {c.upper() for c in (included_codes or set())}
+    base_groups = ["SELF_OWN", "BANK_CHARGES", "INTEREST_INCOME", "EXPORT_BILLS", "ATM_POS", "CTS_REVERSAL"]
+    custom_groups = [c for c in labels.keys() if c not in ENTITY_GROUP_LABELS]
+    groups = base_groups + custom_groups
+
     summary = []
     buckets: dict[str, list[dict]] = {}
     for g in groups:
         rows = [t for t in txns if t.entity_group == g]
         d = sum((r.deposit for r in rows), Decimal("0.00"))
         w = sum((r.withdrawal for r in rows), Decimal("0.00"))
+        is_excluded = (g in exc_set) or (bool(inc_set) and g not in inc_set)
         summary.append(
             {
                 "entity_group": g,
-                "label": ENTITY_GROUP_LABELS.get(g, g),
+                "label": labels.get(g, g),
                 "count": len(rows),
                 "deposits": _d2f(d),
                 "withdrawals": _d2f(w),
                 "net": _d2f(d - w),
+                "is_custom": g not in ENTITY_GROUP_LABELS,
+                "is_excluded": is_excluded,
             }
         )
         if include_transactions:
-            buckets[g] = [serialize_txn(r) for r in rows]
+            buckets[g] = [serialize_txn(r, category_labels=labels) for r in rows]
 
     return {"summary": summary, "buckets": buckets}
 
@@ -634,27 +806,45 @@ def build_self_and_other(txns: list[CleanedTransaction], include_transactions: b
 CREDIT_ACCOUNT_TYPES = {"CC", "OD", "LOAN"}
 
 
-def build_kpis(txns: list[CleanedTransaction], party_tallies: list[dict], cash_summary: dict) -> dict:
+def build_kpis(
+    txns: list[CleanedTransaction],
+    party_tallies: list[dict],
+    cash_summary: dict,
+    balance_txns: list[CleanedTransaction] | None = None,
+    category_labels: dict[str, str] | None = None,
+) -> dict:
     """Build top-level KPIs, Bank vs CC/OD/Loan split, and entity-group / channel reconciliation totals."""
+    labels = category_labels or ENTITY_GROUP_LABELS
     tot_d = sum((t.deposit for t in txns), Decimal("0.00"))
     tot_w = sum((t.withdrawal for t in txns), Decimal("0.00"))
     third_parties = [p for p in party_tallies if p["entity_group"] == "THIRD_PARTY"]
     unbalanced = [p for p in third_parties if p["status"] != "Tallied"]
 
+    bal_src = balance_txns if balance_txns is not None else txns
     acct_buckets: dict[str, list[CleanedTransaction]] = defaultdict(list)
     for t in txns:
         akey = t.account_no or t.account_label or t.source_file
         acct_buckets[akey].append(t)
 
+    bal_acct_buckets: dict[str, list[CleanedTransaction]] = defaultdict(list)
+    for t in bal_src:
+        akey = t.account_no or t.account_label or t.source_file
+        bal_acct_buckets[akey].append(t)
+
+    all_acct_keys = set(acct_buckets.keys()) | set(bal_acct_buckets.keys())
     account_summaries: list[dict] = []
-    for akey, rows in acct_buckets.items():
+    for akey in all_acct_keys:
+        rows = acct_buckets.get(akey, [])
+        bal_rows = bal_acct_buckets.get(akey, rows)
         rows_sorted = sorted(rows, key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
+        bal_sorted = sorted(bal_rows, key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
+        ref_rows = rows_sorted or bal_sorted
         ad = sum((r.deposit for r in rows_sorted), Decimal("0.00"))
         aw = sum((r.withdrawal for r in rows_sorted), Decimal("0.00"))
-        atype = next((r.account_type for r in rows_sorted if r.account_type and r.account_type != "UNKNOWN"), "UNKNOWN")
-        alabel = next((r.account_label for r in rows_sorted if r.account_label), "") or akey
+        atype = next((r.account_type for r in ref_rows if r.account_type and r.account_type != "UNKNOWN"), "UNKNOWN")
+        alabel = next((r.account_label for r in ref_rows if r.account_label), "") or akey
         is_credit = atype.upper() in CREDIT_ACCOUNT_TYPES
-        last_with_bal = next((r for r in reversed(rows_sorted) if r.balance is not None), None)
+        last_with_bal = next((r for r in reversed(bal_sorted) if r.balance is not None), None)
         cbal = last_with_bal.balance if last_with_bal is not None else None
         cbtype = (
             ("Dr" if cbal < Decimal("0.00") else "Cr")
@@ -663,7 +853,7 @@ def build_kpis(txns: list[CleanedTransaction], party_tallies: list[dict], cash_s
         )
         account_summaries.append(
             {
-                "account_no": next((r.account_no for r in rows_sorted if r.account_no), ""),
+                "account_no": next((r.account_no for r in ref_rows if r.account_no), ""),
                 "account_label": alabel,
                 "account_type": atype,
                 "is_credit_facility": is_credit,
@@ -698,7 +888,11 @@ def build_kpis(txns: list[CleanedTransaction], party_tallies: list[dict], cash_s
     credit_accounts = _summarize_group(True)
 
     entity_breakdown = []
-    for code, label in ENTITY_GROUP_LABELS.items():
+    present_codes = list(labels.keys())
+    for t in txns:
+        if t.entity_group not in present_codes:
+            present_codes.append(t.entity_group)
+    for code in present_codes:
         rows = [t for t in txns if t.entity_group == code]
         if not rows:
             continue
@@ -707,7 +901,7 @@ def build_kpis(txns: list[CleanedTransaction], party_tallies: list[dict], cash_s
         entity_breakdown.append(
             {
                 "code": code,
-                "label": label,
+                "label": labels.get(code, code),
                 "count": len(rows),
                 "deposits": _d2f(ed),
                 "withdrawals": _d2f(ew),

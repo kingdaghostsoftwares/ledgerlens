@@ -142,12 +142,20 @@ def export_full_workbook(
     home_branch = (state.get("home_branch") or "SHILLONG").upper()
     party_remarks = state.get("party_remarks") or {}
 
-    party_tallies = build_party_tallies(filtered_txns, party_remarks)
+    from cleaner.classifier import get_category_labels, get_party_tally_groups
+    cat_labels = get_category_labels(state)
+    tally_groups = get_party_tally_groups(state)
+
+    party_tallies = build_party_tallies(
+        filtered_txns, party_remarks, category_labels=cat_labels, party_tally_groups=tally_groups
+    )
     cash_summary = build_cash_summary(filtered_txns, home_branch)
     monthly_rows = build_monthly_summary(filtered_txns)
-    yearly_comp = build_yearly_comparison(all_txns, party_remarks, home_branch)
-    self_other = build_self_and_other(filtered_txns)
-    kpis = build_kpis(filtered_txns, party_tallies, cash_summary)
+    yearly_comp = build_yearly_comparison(
+        all_txns, party_remarks, home_branch, category_labels=cat_labels, party_tally_groups=tally_groups
+    )
+    self_other = build_self_and_other(filtered_txns, category_labels=cat_labels)
+    kpis = build_kpis(filtered_txns, party_tallies, cash_summary, category_labels=cat_labels)
 
     wb = openpyxl.Workbook()
 
