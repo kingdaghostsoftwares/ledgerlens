@@ -78,6 +78,7 @@ from parsers.models import (
 )
 from parsers.ocr_engine import file_sha256, release_ocr_engine, set_ocr_progress_callback
 from version import get_version
+from workspace.backup import export_backup, import_backup, inspect_backup
 from workspace.client_manager import ClientManager
 from workspace.store import WorkspaceStore
 from workspace.vault import PasswordVault
@@ -3144,6 +3145,115 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             response.content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             response.headers["Content-Disposition"] = f'attachment; filename="{safe_name}_Statement.xlsx"'
             return xlsx_bytes
+
+    # --- Portable Backup & Restore (Overwrite) ---
+    @app.post("/api/backup/export")
+    def api_backup_export():
+        data = request.json or {}
+        scope = str(data.get("scope") or "all").strip().lower()
+        client_id = str(data.get("client_id") or "").strip()
+        include_vault = bool(data.get("include_vault"))
+        passphrase = str(data.get("passphrase") or "")
+        bundle_linked = data.get("bundle_linked_folders")
+        if bundle_linked is None:
+            bundle_linked = True
+        else:
+            bundle_linked = bool(bundle_linked)
+
+        with ws.lock:
+            try:
+                fname, zip_bytes = export_backup(
+                    ws.cm,
+                    scope=scope,
+                    client_id=client_id or ws.client_id,
+                    include_vault=include_vault,
+                    passphrase=passphrase,
+                    bundle_linked_folders=bundle_linked,
+                )
+            except ValueError as exc:
+                return HTTPResponse(
+                    status=400,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({"error": str(exc)}, ensure_ascii=False),
+                )
+            except Exception as exc:
+                return HTTPResponse(
+                    status=500,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({"error": f"Failed to export backup: {exc}"}, ensure_ascii=False),
+                )
+        response.content_type = "application/zip"
+        response.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+        return zip_bytes
+
+    @app.post("/api/backup/inspect")
+    def api_backup_inspect():
+        upload = request.files.get("file")
+        if upload is None:
+            return HTTPResponse(
+                status=400,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({"error": "No backup .zip file uploaded"}, ensure_ascii=False),
+            )
+        zip_bytes = upload.file.read()
+        with ws.lock:
+            try:
+                info = inspect_backup(zip_bytes, ws.cm)
+            except ValueError as exc:
+                return HTTPResponse(
+                    status=400,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({"error": str(exc)}, ensure_ascii=False),
+                )
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(info, ensure_ascii=False)
+
+    @app.post("/api/backup/import")
+    def api_backup_import():
+        upload = request.files.get("file")
+        if upload is None:
+            return HTTPResponse(
+                status=400,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps({"error": "No backup .zip file uploaded"}, ensure_ascii=False),
+            )
+        mode = str(request.forms.get("mode") or "overwrite_matching").strip().lower()
+        target_client_id = str(request.forms.get("target_client_id") or "").strip()
+        passphrase = str(request.forms.get("passphrase") or "")
+        skip_vault = str(request.forms.get("skip_vault") or "").strip().lower() in ("1", "true", "yes")
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        zip_bytes = upload.file.read()
+
+        with ws.lock:
+            try:
+                result = import_backup(
+                    zip_bytes,
+                    ws.cm,
+                    mode=mode,
+                    target_client_id=target_client_id,
+                    passphrase=passphrase,
+                    skip_vault=skip_vault,
+                )
+                ws.evict_client_cache()
+                ws.load_active_client(force_reload=True)
+                result["active_client_id"] = ws.client_id
+                if include_state:
+                    result["state"] = _build_state_payload(ws, params)
+            except ValueError as exc:
+                return HTTPResponse(
+                    status=400,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({"error": str(exc)}, ensure_ascii=False),
+                )
+            except Exception as exc:
+                return HTTPResponse(
+                    status=500,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({"error": f"Failed to restore backup: {exc}"}, ensure_ascii=False),
+                )
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(result, ensure_ascii=False)
 
     return app
 

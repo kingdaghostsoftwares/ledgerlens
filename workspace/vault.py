@@ -153,6 +153,29 @@ class PasswordVault:
                 continue
         return out
 
+    def export_entries(self) -> list[dict]:
+        """Decrypt and return [{label, saved_at, password}] in memory for portable backup."""
+        data = self._load_raw()
+        entries = data.get("entries") or []
+        if not entries:
+            return []
+        fernet, _ = self._get_or_create_fernet(data)
+        out: list[dict] = []
+        for e in entries:
+            try:
+                pw = fernet.decrypt(e["cipher"].encode("ascii")).decode("utf-8")
+                if pw:
+                    out.append(
+                        {
+                            "label": str(e.get("label") or "PDF Password"),
+                            "saved_at": str(e.get("saved_at") or ""),
+                            "password": pw,
+                        }
+                    )
+            except Exception:
+                continue
+        return out
+
     def save_password(self, label: str, password: str) -> dict:
         """Encrypt and persist a PDF password under the given label."""
         if not password:

@@ -359,6 +359,10 @@ function syncFilterControls() {
   const hasActiveClient = Boolean(clients.length && state.data.active_client_id);
   document.getElementById("btnEditClient").disabled = !hasActiveClient;
   document.getElementById("btnDeleteClient").disabled = !hasActiveClient;
+  const backupClientLbl = document.getElementById("backupActiveClientLabel");
+  if (backupClientLbl) {
+    backupClientLbl.textContent = (state.data.client_profile && state.data.client_profile.name) || "None selected";
+  }
 
   selFy.innerHTML = opts.fys.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
   if (state.filter.fy) selFy.value = state.filter.fy;
@@ -2686,6 +2690,7 @@ function openMappingModal(file, info) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  initBackupControls();
   document.querySelectorAll(".tab").forEach((b) => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
@@ -4240,6 +4245,257 @@ function bindFilterModalControls() {
       document.getElementById("filterModal").classList.add("hidden");
       resetPages();
       fetchState();
+    });
+  }
+}
+
+// --- Portable Workspace Backup & Restore (Overwrite) ---
+function initBackupControls() {
+  const menuLink = document.getElementById("menuBackupRestore");
+  if (menuLink) {
+    menuLink.addEventListener("click", (e) => {
+      e.preventDefault();
+      const dd = document.getElementById("exportDropdown");
+      if (dd) dd.classList.add("hidden");
+      switchTab("rules-import");
+      const card = document.getElementById("backupRestoreCard");
+      if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  const chkVault = document.getElementById("chkBackupIncludeVault");
+  const passWrap = document.getElementById("backupExportPassWrap");
+  const inpExportPass = document.getElementById("inpBackupExportPass");
+  const btnExport = document.getElementById("btnExportBackup");
+  const exportStatus = document.getElementById("backupExportStatus");
+
+  if (chkVault && passWrap) {
+    chkVault.addEventListener("change", () => {
+      passWrap.classList.toggle("hidden", !chkVault.checked);
+      if (chkVault.checked && inpExportPass) inpExportPass.focus();
+    });
+  }
+
+  if (btnExport) {
+    btnExport.addEventListener("click", async () => {
+      const scopeEl = document.querySelector('input[name="backupExportScope"]:checked');
+      const scope = scopeEl ? scopeEl.value : "all";
+      const includeVault = Boolean(chkVault && chkVault.checked);
+      const passphrase = inpExportPass ? inpExportPass.value : "";
+
+      if (includeVault && !passphrase) {
+        if (exportStatus) exportStatus.textContent = "Enter a passphrase to encrypt the password vault.";
+        if (inpExportPass) inpExportPass.focus();
+        return;
+      }
+
+      btnExport.disabled = true;
+      if (exportStatus) exportStatus.textContent = "Creating backup...";
+      try {
+        const resp = await fetch("/api/backup/export", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scope,
+            client_id: (state.data && state.data.active_client_id) || "",
+            include_vault: includeVault,
+            passphrase,
+            bundle_linked_folders: true,
+          }),
+        });
+        if (!resp.ok) {
+          let errMsg = "Export failed";
+          try {
+            const errJson = await resp.json();
+            if (errJson && errJson.error) errMsg = errJson.error;
+          } catch (_) {}
+          if (exportStatus) exportStatus.textContent = errMsg;
+          showToast(errMsg);
+          return;
+        }
+        const blob = await resp.blob();
+        const cd = resp.headers.get("Content-Disposition") || "";
+        const m = cd.match(/filename="([^"]+)"/);
+        const filename = m ? m[1] : "LedgerLens_Backup.zip";
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        if (exportStatus) exportStatus.textContent = `Downloaded ${filename}`;
+        showToast(`Backup exported: ${filename}`);
+      } catch (err) {
+        const msg = `Export error: ${err.message || err}`;
+        if (exportStatus) exportStatus.textContent = msg;
+        showToast(msg);
+      } finally {
+        btnExport.disabled = false;
+      }
+    });
+  }
+
+  const btnChoose = document.getElementById("btnChooseBackupFile");
+  const inpFile = document.getElementById("inpBackupFile");
+  const lblFileName = document.getElementById("backupSelectedFileName");
+  const inspectBox = document.getElementById("backupInspectBox");
+  const inspectSummary = document.getElementById("backupInspectSummary");
+  const selMode = document.getElementById("selBackupImportMode");
+  const optOverwriteActive = document.getElementById("optBackupOverwriteActive");
+  const optCreateNew = document.getElementById("optBackupCreateNew");
+  const vaultWrap = document.getElementById("backupImportVaultWrap");
+  const inpImportPass = document.getElementById("inpBackupImportPass");
+  const chkSkipVault = document.getElementById("chkBackupSkipVault");
+  const btnRestore = document.getElementById("btnRestoreBackup");
+  const btnCancel = document.getElementById("btnCancelBackupRestore");
+  const importStatus = document.getElementById("backupImportStatus");
+
+  let pendingBackupFile = null;
+  let pendingInspect = null;
+
+  function resetRestoreUi() {
+    pendingBackupFile = null;
+    pendingInspect = null;
+    if (inpFile) inpFile.value = "";
+    if (lblFileName) lblFileName.textContent = "No file selected";
+    if (inspectBox) inspectBox.classList.add("hidden");
+    if (inspectSummary) inspectSummary.innerHTML = "";
+    if (inpImportPass) inpImportPass.value = "";
+    if (chkSkipVault) chkSkipVault.checked = false;
+  }
+
+  if (btnChoose && inpFile) {
+    btnChoose.addEventListener("click", () => inpFile.click());
+  }
+  if (btnCancel) {
+    btnCancel.addEventListener("click", () => {
+      resetRestoreUi();
+      if (importStatus) importStatus.textContent = "";
+    });
+  }
+  if (chkSkipVault && inpImportPass) {
+    chkSkipVault.addEventListener("change", () => {
+      inpImportPass.disabled = chkSkipVault.checked;
+    });
+  }
+
+  if (inpFile) {
+    inpFile.addEventListener("change", async () => {
+      const file = inpFile.files && inpFile.files[0];
+      if (!file) return;
+      pendingBackupFile = file;
+      pendingInspect = null;
+      if (lblFileName) lblFileName.textContent = file.name;
+      if (importStatus) importStatus.textContent = "Inspecting backup archive...";
+      if (inspectBox) inspectBox.classList.add("hidden");
+
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const resp = await fetch("/api/backup/inspect", { method: "POST", body: fd });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+          const msg = data.error || "Invalid backup file";
+          if (importStatus) importStatus.textContent = msg;
+          showToast(msg);
+          return;
+        }
+        pendingInspect = data;
+        const clients = data.clients || [];
+        const isSingle = clients.length === 1;
+        if (optOverwriteActive) optOverwriteActive.classList.toggle("hidden", !isSingle);
+        if (optCreateNew) optCreateNew.classList.toggle("hidden", !isSingle);
+        if (selMode) selMode.value = "overwrite_matching";
+
+        if (vaultWrap) vaultWrap.classList.toggle("hidden", !data.has_vault);
+        if (chkSkipVault) chkSkipVault.checked = false;
+        if (inpImportPass) {
+          inpImportPass.value = "";
+          inpImportPass.disabled = false;
+        }
+
+        const rowsHtml = clients.map((c) => {
+          const badge = c.will_overwrite
+            ? `<span style="color:#b45309;font-weight:600">WILL OVERWRITE</span>`
+            : `<span style="color:#15803d;font-weight:600">NEW</span>`;
+          return `<li><strong>${esc(c.name)}</strong> (${esc(c.id)}) — ${Number(c.statement_count || 0)} statements, ${Number(c.file_count || 0)} files · ${badge}</li>`;
+        }).join("");
+        const keptNote = (data.unrelated_local_ids && data.unrelated_local_ids.length)
+          ? `<div class="hint" style="margin-top:4px">${data.unrelated_local_ids.length} other local client(s) will be kept unless you choose "Replace entire workspace".</div>`
+          : "";
+        if (inspectSummary) {
+          inspectSummary.innerHTML =
+            `<div><strong>Exported:</strong> ${esc(data.exported_at || "Unknown")} (${esc(data.scope || "all")})</div>` +
+            `<ul style="margin:6px 0 4px 18px;padding:0">${rowsHtml}</ul>${keptNote}`;
+        }
+        if (inspectBox) inspectBox.classList.remove("hidden");
+        if (importStatus) importStatus.textContent = "";
+      } catch (err) {
+        const msg = `Inspect error: ${err.message || err}`;
+        if (importStatus) importStatus.textContent = msg;
+        showToast(msg);
+      }
+    });
+  }
+
+  if (btnRestore) {
+    btnRestore.addEventListener("click", async () => {
+      if (!pendingBackupFile || !pendingInspect) return;
+      const mode = selMode ? selMode.value : "overwrite_matching";
+      const skipVault = Boolean(chkSkipVault && chkSkipVault.checked);
+      const passphrase = inpImportPass ? inpImportPass.value : "";
+
+      if (pendingInspect.has_vault && !skipVault && !passphrase) {
+        if (importStatus) importStatus.textContent = "Enter the backup passphrase or check 'Skip restoring saved PDF passwords'.";
+        if (inpImportPass) inpImportPass.focus();
+        return;
+      }
+
+      const overwriteCount = (pendingInspect.will_overwrite_ids || []).length;
+      const confirmMsg = mode === "overwrite_all"
+        ? "This will REPLACE your entire local workspace with the backup (removing local clients not in the backup). Continue?"
+        : overwriteCount > 0
+          ? `This will OVERWRITE ${overwriteCount} existing local client(s) with the backup data (unrelated clients will be kept). Continue?`
+          : "Import this backup into your workspace?";
+      if (!window.confirm(confirmMsg)) return;
+
+      btnRestore.disabled = true;
+      if (importStatus) importStatus.textContent = "Restoring backup...";
+      try {
+        const fd = new FormData();
+        fd.append("file", pendingBackupFile);
+        fd.append("mode", mode);
+        fd.append("target_client_id", (state.data && state.data.active_client_id) || "");
+        fd.append("passphrase", passphrase);
+        fd.append("skip_vault", skipVault ? "1" : "0");
+
+        const resp = await fetch("/api/backup/import?include_state=1", { method: "POST", body: fd });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+          const msg = data.error || "Restore failed";
+          if (importStatus) importStatus.textContent = msg;
+          showToast(msg);
+          return;
+        }
+        resetRestoreUi();
+        const ov = (data.overwritten_clients || []).length;
+        const imp = (data.imported_clients || []).length;
+        const msg = `Restored ${imp} client(s)${ov ? ` (${ov} overwritten)` : ""}.`;
+        if (importStatus) importStatus.textContent = msg;
+        showToast(msg);
+        state.clientsSignature = "";
+        closePartyDrawer();
+        if (data.state) applyStatePayload(data.state);
+        else fetchState();
+      } catch (err) {
+        const msg = `Restore error: ${err.message || err}`;
+        if (importStatus) importStatus.textContent = msg;
+        showToast(msg);
+      } finally {
+        btnRestore.disabled = false;
+      }
     });
   }
 }

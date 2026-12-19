@@ -40,6 +40,8 @@
           <a data-csv="monthly_summary" href="#" class="dropdown-item dl-csv">🗓️ Monthly Summary (.csv)</a>
           <a data-csv="cash_deposits" href="#" class="dropdown-item dl-csv">🏦 Cash Deposits Segregated (.csv)</a>
           <a data-csv="ledger" href="#" class="dropdown-item dl-csv">📑 Cleaned Master Ledger (.csv)</a>
+          <div class="dropdown-sep"></div>
+          <a id="menuBackupRestore" href="#" class="dropdown-item">💾 Backup / Restore Workspace (.zip)</a>
         </div>
       </div>
     </div>
@@ -541,6 +543,73 @@
           <span class="hint">All categories are enabled in Party Tally by default — search and uncheck any you want to hide.</span>
         </div>
         <div id="rulesCategoryManagerHost"></div>
+      </div>
+
+      <div id="backupRestoreCard" class="card" style="margin-top:16px">
+        <div class="card-header-row">
+          <h3>Backup &amp; Move Data Between Systems (.zip)</h3>
+          <span class="hint">Exports statements (including linked folders), overrides, manual entries, aliases, remarks, and categories into one portable archive.</span>
+        </div>
+        <div class="two-col" style="margin-top:12px">
+          <div style="border:1px solid var(--border, #e2e8f0);border-radius:8px;padding:14px">
+            <h4 style="margin:0 0 8px 0">Export Backup</h4>
+            <p class="hint" style="margin:0 0 10px 0">Choose whether to export every client workspace or only the currently active client.</p>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="radio" name="backupExportScope" value="all" checked />
+                <span><strong>All Clients</strong> (Full workspace)</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="radio" name="backupExportScope" value="client" />
+                <span><strong>Active Client Only</strong> (<span id="backupActiveClientLabel">Current client</span>)</span>
+              </label>
+            </div>
+            <label class="file-toggle" style="margin-bottom:8px;display:flex;align-items:center;gap:8px">
+              <input type="checkbox" id="chkBackupIncludeVault" />
+              <span>Include saved PDF password vault (encrypted with passphrase)</span>
+            </label>
+            <div id="backupExportPassWrap" class="hidden" style="margin-bottom:10px">
+              <input type="password" id="inpBackupExportPass" class="control" style="width:100%" placeholder="Enter backup passphrase (needed when restoring passwords)" autocomplete="new-password" />
+            </div>
+            <button type="button" id="btnExportBackup" class="btn btn-primary">Download Backup (.zip)</button>
+            <span id="backupExportStatus" class="hint" style="margin-left:8px"></span>
+          </div>
+
+          <div style="border:1px solid var(--border, #e2e8f0);border-radius:8px;padding:14px">
+            <h4 style="margin:0 0 8px 0">Restore / Overwrite From Backup</h4>
+            <p class="hint" style="margin:0 0 10px 0">Inspect a backup `.zip` before restoring. By default, matching client IDs are overwritten while unrelated local clients are kept.</p>
+            <input type="file" id="inpBackupFile" accept=".zip" hidden />
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+              <button type="button" id="btnChooseBackupFile" class="btn btn-secondary">Choose Backup File (.zip)</button>
+              <span id="backupSelectedFileName" class="hint">No file selected</span>
+            </div>
+            <div id="backupInspectBox" class="hidden" style="border:1px solid var(--border, #cbd5e1);border-radius:6px;padding:10px;margin-bottom:10px;background:var(--surface-alt, #f8fafc)">
+              <div id="backupInspectSummary" style="font-size:13px;margin-bottom:8px"></div>
+              <div style="margin-bottom:8px">
+                <label for="selBackupImportMode" style="display:block;font-size:12px;font-weight:600;margin-bottom:4px">Overwrite Mode</label>
+                <select id="selBackupImportMode" class="control control-sm" style="width:100%">
+                  <option value="overwrite_matching" selected>Overwrite matching client IDs (keep unrelated clients)</option>
+                  <option value="overwrite_all">Replace entire workspace (remove clients not in backup)</option>
+                  <option value="overwrite_client" class="hidden" id="optBackupOverwriteActive">Overwrite currently active client with this backup</option>
+                  <option value="create_new" class="hidden" id="optBackupCreateNew">Import as a new client (keep existing clients)</option>
+                </select>
+              </div>
+              <div id="backupImportVaultWrap" class="hidden" style="margin-bottom:8px">
+                <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px">PDF Password Vault Passphrase</label>
+                <input type="password" id="inpBackupImportPass" class="control control-sm" style="width:100%;margin-bottom:6px" placeholder="Enter passphrase used during export" autocomplete="off" />
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+                  <input type="checkbox" id="chkBackupSkipVault" />
+                  <span>Skip restoring saved PDF passwords</span>
+                </label>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center">
+                <button type="button" id="btnRestoreBackup" class="btn btn-primary">Restore &amp; Overwrite</button>
+                <button type="button" id="btnCancelBackupRestore" class="btn btn-ghost btn-sm">Cancel</button>
+              </div>
+            </div>
+            <div id="backupImportStatus" class="hint"></div>
+          </div>
+        </div>
       </div>
     </section>
   </main>
