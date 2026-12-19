@@ -289,15 +289,15 @@ def export_full_pdf(
         )
     )
 
-    # 3. Third-Party Tally
+    # 3. Party Tally (All Filtered Categories)
     story.append(Spacer(1, 8))
-    story.append(Paragraph("3. Third-Party Tally &amp; Reconciliation Summary", st["sec"]))
-    third = [p for p in party_tallies if p["entity_group"] == "THIRD_PARTY"]
+    story.append(Paragraph("3. Party Tally &amp; Reconciliation Summary", st["sec"]))
     p_rows = []
-    for p in third:
+    for p in party_tallies:
         ch_str = ", ".join(f"{c['channel']}({c['count']})" for c in p["channel_breakdown"])
         p_rows.append([
             p["party_name"],
+            p["entity_group_label"],
             _fmt_inr(p["total_deposits"]),
             _fmt_inr(p["total_withdrawals"]),
             _fmt_inr(p["net_difference"]),
@@ -306,26 +306,27 @@ def export_full_pdf(
             ch_str,
             p["remark"] or "",
         ])
-    if third:
-        tot_in = sum(p["total_deposits"] for p in third)
-        tot_out = sum(p["total_withdrawals"] for p in third)
+    if party_tallies:
+        tot_in = sum(p["total_deposits"] for p in party_tallies)
+        tot_out = sum(p["total_withdrawals"] for p in party_tallies)
         p_rows.append([
-            f"TOTAL ({len(third)} Third Parties)",
+            f"TOTAL ({len(party_tallies)} Parties)",
+            "",
             _fmt_inr(tot_in),
             _fmt_inr(tot_out),
             _fmt_inr(tot_in - tot_out),
             "",
-            sum(p["txn_count"] for p in third),
+            sum(p["txn_count"] for p in party_tallies),
             "",
             "",
         ])
     story.append(
         _make_table(
-            ["Party Name", "Deposits (In)", "Withdrawals (Out)", "Net Diff", "Status", "Txns", "Channels", "Reason / Remarks"],
-            p_rows or [["No third-party transactions in active scope.", "", "", "", "", "", "", ""]],
-            [avail_w * w for w in (0.18, 0.11, 0.11, 0.11, 0.09, 0.05, 0.17, 0.18)],
-            {1, 2, 3, 5},
-            has_total_row=bool(third),
+            ["Party Name", "Category", "Deposits (In)", "Withdrawals (Out)", "Net Diff", "Status", "Txns", "Channels", "Reason / Remarks"],
+            p_rows or [["No matching party transactions in active scope.", "", "", "", "", "", "", "", ""]],
+            [avail_w * w for w in (0.16, 0.11, 0.10, 0.10, 0.10, 0.08, 0.05, 0.14, 0.16)],
+            {2, 3, 4, 6},
+            has_total_row=bool(party_tallies),
             st=st,
         )
     )

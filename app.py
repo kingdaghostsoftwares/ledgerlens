@@ -940,10 +940,17 @@ class ActiveWorkspace:
             self.get_cleaned_transactions()
         aliases = self.state.get("aliases") or {}
         overrides = self.state.get("txn_overrides") or {}
+        manual_explicit_parties = {
+            str(m["txn_id"]): str(m["party_name"]).strip().upper()
+            for m in (self.state.get("manual_transactions") or [])
+            if m.get("txn_id") and str(m.get("party_name") or "").strip()
+        }
         for t in self._cleaned_all_cache or ():
             ov = overrides.get(t.txn_id)
             if ov and ov.get("party_name"):
-                t.party_name = resolve_alias(str(ov["party_name"]).strip().upper(), aliases)
+                t.party_name = str(ov["party_name"]).strip().upper()
+            elif t.is_manual_row and t.txn_id in manual_explicit_parties:
+                t.party_name = manual_explicit_parties[t.txn_id]
             else:
                 t.party_name = resolve_alias(t.raw_party, aliases)
 
@@ -1006,6 +1013,19 @@ def _parse_csv_codes(raw: str | None) -> list[str]:
     return out
 
 
+def _parse_csv_values(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).split(","):
+        val = part.strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
 def _extract_filter_params(q) -> dict:
     return {
         "scope": (q.get("scope") or "all").strip(),
@@ -1017,6 +1037,7 @@ def _extract_filter_params(q) -> dict:
         "channel": (q.get("channel") or "").strip(),
         "bank": (q.get("bank") or "").strip(),
         "account_no": (q.get("account_no") or "").strip(),
+        "account_keys": _parse_csv_values(q.get("account_keys")),
         "account_type": (q.get("account_type") or "").strip(),
         "search": (q.get("search") or "").strip(),
         "exclude_self": str(q.get("exclude_self") or "").strip().lower() in ("1", "true", "yes"),
@@ -1043,6 +1064,7 @@ def _scope_only_params(params: dict) -> dict:
         "channel": params.get("channel", ""),
         "bank": params.get("bank", ""),
         "account_no": params.get("account_no", ""),
+        "account_keys": params.get("account_keys", []),
         "account_type": params.get("account_type", ""),
         "search": "",
     }
@@ -1057,6 +1079,7 @@ def _non_date_filter_params(params: dict) -> dict:
         "channel": params.get("channel", ""),
         "bank": params.get("bank", ""),
         "account_no": params.get("account_no", ""),
+        "account_keys": params.get("account_keys", []),
         "account_type": params.get("account_type", ""),
         "search": params.get("search", ""),
         "exclude_self": params.get("exclude_self", False),
@@ -1512,6 +1535,18 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
         balance_txns=scope_txns,
         category_labels=cat_labels,
     )
+    # Keep all scope accounts visible for clickable multi-select chips in the account split strip
+    if params.get("account_keys") or params.get("account_no"):
+        chip_scope = dict(scope_params)
+        chip_scope["account_keys"] = []
+        chip_scope["account_no"] = ""
+        chip_txns = filter_transactions(all_txns, **chip_scope)
+        chip_kpis = build_kpis(chip_txns, [], {"home_total": 0.0, "other_total": 0.0, "grand_total": 0.0}, category_labels=cat_labels)
+        kpis["available_account_summaries"] = chip_kpis["account_summaries"]
+        kpis["available_has_credit_accounts"] = chip_kpis["has_credit_accounts"]
+    else:
+        kpis["available_account_summaries"] = kpis["account_summaries"]
+        kpis["available_has_credit_accounts"] = kpis["has_credit_accounts"]
     suggestions = ws.get_merge_suggestions()
     excluded_set = set(ws.state.get("excluded_files") or [])
     stmt_modes = ws.state.get("statement_modes") or {}
@@ -1601,6 +1636,48 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
 
 def _wants_state() -> bool:
     return str(request.query.get("include_state") or "").strip().lower() in ("1", "true", "yes")
+
+
+def _apply_safe_alias_mapping(ws: ActiveWorkspace, sources: list[str], canonical: str) -> None:
+    """Map sources -> canonical while flattening alias chains and preventing cycles."""
+    can_u = str(canonical or "").strip().upper()
+    src_list = [str(s).strip().upper() for s in sources if str(s).strip() and str(s).strip().upper() != can_u]
+    if not can_u or not src_list:
+        return
+    src_set = set(src_list)
+    aliases = ws.state.setdefault("aliases", {})
+    prev_keys = set(aliases.keys())
+    updates: dict[str, str] = {}
+    for src in src_list:
+        aliases[src] = can_u
+        updates[src] = can_u
+    for k, v in list(aliases.items()):
+        if v in src_set and k != can_u:
+            aliases[k] = can_u
+            updates[k] = can_u
+    aliases.pop(can_u, None)
+    for k in list(aliases.keys()):
+        if resolve_alias(k, aliases) == k:
+            aliases.pop(k, None)
+    deleted = [k for k in prev_keys if k not in aliases]
+    if ws.store is not None:
+        ws.store.upsert_aliases(updates, delete_keys=deleted)
+
+
+def _rename_override_parties(ws: ActiveWorkspace, old_names: list[str], new_name: str) -> None:
+    """Update explicit txn_overrides and manual_transactions party_name entries on explicit merge/rename."""
+    new_u = str(new_name or "").strip().upper()
+    old_set = {str(n).strip().upper() for n in old_names if str(n).strip() and str(n).strip().upper() != new_u}
+    if not new_u or not old_set:
+        return
+    for ov in (ws.state.get("txn_overrides") or {}).values():
+        if str(ov.get("party_name") or "").strip().upper() in old_set:
+            ov["party_name"] = new_u
+    for m in (ws.state.get("manual_transactions") or []):
+        if str(m.get("party_name") or "").strip().upper() in old_set:
+            m["party_name"] = new_u
+    if ws.store is not None:
+        ws.store.rename_override_party_names(old_set, new_u)
 
 
 def create_app(ws: ActiveWorkspace) -> Bottle:
@@ -2145,24 +2222,8 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
-            aliases = ws.state.setdefault("aliases", {})
-            prev_keys = set(aliases.keys())
-            updates: dict[str, str] = {}
-            for src in sources:
-                if src != canonical:
-                    aliases[src] = canonical
-                    updates[src] = canonical
-            for k, v in list(aliases.items()):
-                if v in sources and v != canonical:
-                    aliases[k] = canonical
-                    updates[k] = canonical
-            aliases.pop(canonical, None)
-            for k in list(aliases.keys()):
-                if resolve_alias(k, aliases) == k:
-                    aliases.pop(k, None)
-            deleted = [k for k in prev_keys if k not in aliases]
-            if ws.store is not None:
-                ws.store.upsert_aliases(updates, delete_keys=deleted)
+            _apply_safe_alias_mapping(ws, sources, canonical)
+            _rename_override_parties(ws, sources, canonical)
             # Carry over party category rule if canonical doesn't already have one
             pcats = ws.state.setdefault("party_categories", {})
             if canonical not in pcats:
@@ -2452,18 +2513,8 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
             if old_name != new_name:
-                aliases = ws.state.setdefault("aliases", {})
-                prev_keys = set(aliases.keys())
-                updates: dict[str, str] = {old_name: new_name}
-                aliases[old_name] = new_name
-                for k, v in list(aliases.items()):
-                    if v == old_name and k != new_name:
-                        aliases[k] = new_name
-                        updates[k] = new_name
-                aliases.pop(new_name, None)
-                deleted = [k for k in prev_keys if k not in aliases]
-                if ws.store is not None:
-                    ws.store.upsert_aliases(updates, delete_keys=deleted)
+                _apply_safe_alias_mapping(ws, [old_name], new_name)
+                _rename_override_parties(ws, [old_name], new_name)
 
                 # Carry over remark
                 remarks = ws.state.setdefault("party_remarks", {})
@@ -2517,6 +2568,9 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 response.content_type = "application/json; charset=utf-8"
                 return json.dumps(res, ensure_ascii=False)
 
+            has_party = "party_name" in data
+            has_group = "entity_group" in data
+            has_remark = "remark" in data
             party_name = str(data.get("party_name") or "").strip().upper()
             entity_group = str(data.get("entity_group") or "").strip()
             remark = str(data.get("remark") or "").strip()
@@ -2557,15 +2611,19 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     else:
                         manual_entry["withdrawal"] = str(amt_dec)
                         manual_entry["deposit"] = "0.00"
-                manual_entry["party_name"] = party_name
-                manual_entry["entity_group"] = entity_group
-                manual_entry["remark"] = remark
-                manual_entry["recalc_balance"] = True if (recalc_balance or manual_entry.get("recalc_balance", True)) else False
-                manual_entry["cascade_balance"] = cascade_balance
-                if apply_all_raw and raw_party and party_name and raw_party != party_name:
-                    ws.state.setdefault("aliases", {})[raw_party] = party_name
-                    if ws.store is not None:
-                        ws.store.upsert_aliases({raw_party: party_name})
+                if has_party:
+                    manual_entry["party_name"] = party_name
+                if has_group:
+                    manual_entry["entity_group"] = entity_group
+                if has_remark:
+                    manual_entry["remark"] = remark
+                if "recalc_balance" in data or txn_type or (amount_raw is not None and str(amount_raw).strip() != ""):
+                    manual_entry["recalc_balance"] = True if (recalc_balance or manual_entry.get("recalc_balance", True)) else False
+                if "cascade_balance" in data:
+                    manual_entry["cascade_balance"] = cascade_balance
+                eff_party = str(manual_entry.get("party_name") or "").strip().upper()
+                if apply_all_raw and raw_party and eff_party and raw_party != eff_party:
+                    _apply_safe_alias_mapping(ws, [raw_party], eff_party)
                 if ws.store is not None:
                     ws.store.upsert_manual_transaction(manual_entry)
                     ws.store.set_txn_override(txn_id, None)
@@ -2577,12 +2635,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 response.content_type = "application/json; charset=utf-8"
                 return json.dumps(res, ensure_ascii=False)
 
-            ov_entry: dict = {
-                "party_name": party_name,
-                "entity_group": entity_group,
-                "remark": remark,
-            }
             prev_ov = (ws.state.get("txn_overrides") or {}).get(txn_id) or {}
+            ov_entry: dict = {
+                "party_name": party_name if has_party else str(prev_ov.get("party_name") or "").strip().upper(),
+                "entity_group": entity_group if has_group else str(prev_ov.get("entity_group") or "").strip(),
+                "remark": remark if has_remark else str(prev_ov.get("remark") or ""),
+            }
             if "particulars" in data:
                 part_val = str(data.get("particulars") or "").strip()
                 orig_p = target_txn.original_particulars if target_txn else ""
@@ -2602,9 +2660,14 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 ov_entry["recalc_balance"] = True
                 if cascade_balance:
                     ov_entry["cascade_balance"] = True
-            elif recalc_balance or cascade_balance:
-                ov_entry["recalc_balance"] = recalc_balance
-                if cascade_balance:
+            else:
+                if prev_ov.get("txn_type"):
+                    ov_entry["txn_type"] = prev_ov["txn_type"]
+                if prev_ov.get("amount"):
+                    ov_entry["amount"] = prev_ov["amount"]
+                if recalc_balance or prev_ov.get("recalc_balance"):
+                    ov_entry["recalc_balance"] = True
+                if cascade_balance or prev_ov.get("cascade_balance"):
                     ov_entry["cascade_balance"] = True
 
             if "opening_balance" in data and target_txn and target_txn.is_first_row_in_statement:
@@ -2621,10 +2684,9 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     if ws.store is not None:
                         ws.store.set_statement_opening_override(target_txn.source_file, str(ob_dec))
 
-            if apply_all_raw and raw_party and party_name and raw_party != party_name:
-                ws.state.setdefault("aliases", {})[raw_party] = party_name
-                if ws.store is not None:
-                    ws.store.upsert_aliases({raw_party: party_name})
+            eff_party = ov_entry["party_name"]
+            if apply_all_raw and raw_party and eff_party and raw_party != eff_party:
+                _apply_safe_alias_mapping(ws, [raw_party], eff_party)
 
             ws.state.setdefault("txn_overrides", {})[txn_id] = ov_entry
             if ws.store is not None:

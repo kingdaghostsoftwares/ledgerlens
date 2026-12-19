@@ -102,6 +102,11 @@ def _matches_amount_op(val: Decimal, op: str, target: Decimal | None, max_val: D
     return True
 
 
+def txn_account_key(t: CleanedTransaction) -> str:
+    """Stable account key matching accounts even when account_no is blank."""
+    return t.account_no or t.account_label or t.source_file
+
+
 def filter_transactions(
     txns: list[CleanedTransaction],
     scope: str = "all",
@@ -114,6 +119,7 @@ def filter_transactions(
     entity_group: str = "",
     bank: str = "",
     account_no: str = "",
+    account_keys: set[str] | list[str] | tuple[str, ...] | None = None,
     account_type: str = "",
     search: str = "",
     exclude_self: bool = False,
@@ -126,7 +132,7 @@ def filter_transactions(
     amount_max: object = "",
     party_name: str = "",
 ) -> list[CleanedTransaction]:
-    """Filter transactions by time/scope, inline date range, bank, account, channel, categories, amount, and search."""
+    """Filter transactions by time/scope, inline date range, bank, account(s), channel, categories, amount, and search."""
     d_from: date | None = None
     d_to: date | None = None
     if date_from:
@@ -140,6 +146,7 @@ def filter_transactions(
         except ValueError:
             d_to = None
 
+    acct_keys_set = {str(k).strip() for k in (account_keys or ()) if str(k).strip()}
     inc_cats = {str(c).strip().upper() for c in (include_categories or ()) if str(c).strip()}
     exc_cats = {str(c).strip().upper() for c in (exclude_categories or ()) if str(c).strip()}
     if exclude_self:
@@ -175,6 +182,8 @@ def filter_transactions(
             continue
 
         if bank and t.bank_name != bank:
+            continue
+        if acct_keys_set and txn_account_key(t) not in acct_keys_set:
             continue
         if account_no and t.account_no != account_no:
             continue
@@ -235,6 +244,7 @@ def describe_filter(
     channel: str = "",
     bank: str = "",
     account_no: str = "",
+    account_keys: set[str] | list[str] | tuple[str, ...] | None = None,
     account_type: str = "",
     search: str = "",
     exclude_self: bool = False,
@@ -271,7 +281,10 @@ def describe_filter(
         parts.append(f"Bank: {bank}")
     if account_type:
         parts.append(f"Type: {account_type}")
-    if account_no:
+    acct_list = [str(k).strip() for k in (account_keys or ()) if str(k).strip()]
+    if acct_list:
+        parts.append(f"Accounts: {len(acct_list)} selected")
+    elif account_no:
         parts.append(f"A/C: ..{account_no[-4:]}")
     if channel:
         parts.append(f"Channel: {channel}")
@@ -317,10 +330,12 @@ def get_filter_options(txns: list[CleanedTransaction]) -> dict:
 
     acct_map: dict[str, dict] = {}
     for t in txns:
-        if t.account_no and t.account_no not in acct_map:
-            acct_map[t.account_no] = {
+        akey = txn_account_key(t)
+        if akey and akey not in acct_map:
+            acct_map[akey] = {
+                "account_key": akey,
                 "account_no": t.account_no,
-                "account_label": t.account_label or t.account_no,
+                "account_label": t.account_label or t.account_no or t.source_file,
                 "bank_name": t.bank_name,
                 "account_type": t.account_type,
             }
@@ -853,6 +868,7 @@ def build_kpis(
         )
         account_summaries.append(
             {
+                "account_key": akey,
                 "account_no": next((r.account_no for r in ref_rows if r.account_no), ""),
                 "account_label": alabel,
                 "account_type": atype,

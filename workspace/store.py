@@ -1163,3 +1163,25 @@ class WorkspaceStore:
                     conn.execute("DELETE FROM party_categories WHERE party_name = ?", (old_u,))
         finally:
             conn.close()
+
+    def rename_override_party_names(self, old_names: Iterable[str], new_name: str) -> int:
+        new_u = str(new_name or "").strip().upper()
+        old_list = sorted({str(n).strip().upper() for n in old_names if str(n).strip() and str(n).strip().upper() != new_u})
+        if not old_list or not new_u:
+            return 0
+        placeholders = ",".join("?" for _ in old_list)
+        now_str = _now_str()
+        conn = self._connect()
+        try:
+            with conn:
+                cur1 = conn.execute(
+                    f"UPDATE txn_overrides SET party_name = ?, updated_at = ? WHERE party_name IN ({placeholders})",
+                    [new_u, now_str, *old_list],
+                )
+                cur2 = conn.execute(
+                    f"UPDATE manual_transactions SET party_name = ?, updated_at = ? WHERE party_name IN ({placeholders})",
+                    [new_u, now_str, *old_list],
+                )
+                return (cur1.rowcount or 0) + (cur2.rowcount or 0)
+        finally:
+            conn.close()

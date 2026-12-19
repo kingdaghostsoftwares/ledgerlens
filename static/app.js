@@ -11,6 +11,7 @@ function defaultFilterState() {
     bank: "",
     account_type: "",
     account_no: "",
+    account_keys: [],
     channel: "",
     search: "",
     exclude_self: false,
@@ -39,6 +40,8 @@ const state = {
   fmMode: "exclude",
   fmSelectedCats: new Set(),
   fmCatSearch: "",
+  fmSelectedAccts: new Set(),
+  fmAcctSearch: "",
   drawerParty: null,
   drawerPartyData: null,
   drawerMode: "txns",
@@ -249,6 +252,7 @@ function countActiveAdvancedFilters() {
   const f = state.filter;
   let n = 0;
   if (f.date_from || f.date_to) n += 1;
+  if (f.account_keys && f.account_keys.length) n += f.account_keys.length;
   if (f.exclude_self) n += 1;
   if (f.party_mode && f.party_mode !== "ALL") n += 1;
   if (f.include_categories && f.include_categories.length) n += f.include_categories.length;
@@ -270,6 +274,7 @@ function buildFilterQuery() {
   if (f.bank) p.set("bank", f.bank);
   if (f.account_type) p.set("account_type", f.account_type);
   if (f.account_no) p.set("account_no", f.account_no);
+  if (f.account_keys && f.account_keys.length) p.set("account_keys", f.account_keys.join(","));
   if (f.channel) p.set("channel", f.channel);
   if (f.search) p.set("search", f.search);
   if (f.exclude_self) p.set("exclude_self", "1");
@@ -429,6 +434,13 @@ function renderActiveFilterChips() {
   if (f.date_from || f.date_to) {
     chips.push({ label: `Date: ${f.date_from || "start"} → ${f.date_to || "end"}`, kind: "date" });
   }
+  if (f.account_keys && f.account_keys.length) {
+    const avail = (state.data && state.data.kpis && state.data.kpis.available_account_summaries) || [];
+    const lblMap = new Map(avail.map((a) => [a.account_key, a.account_label]));
+    f.account_keys.forEach((ak) => {
+      chips.push({ label: `A/C: ${lblMap.get(ak) || ak}`, kind: "acct_key", value: ak });
+    });
+  }
   if (f.party_mode && f.party_mode !== "ALL") {
     chips.push({ label: `Category: ${getCatMeta(f.party_mode).label}`, kind: "party_mode" });
   }
@@ -466,6 +478,7 @@ function renderActiveFilterChips() {
       const c = chips[Number(btn.dataset.rmchip)];
       if (!c) return;
       if (c.kind === "date") { f.date_from = ""; f.date_to = ""; }
+      else if (c.kind === "acct_key") { f.account_keys = (f.account_keys || []).filter((x) => x !== c.value); }
       else if (c.kind === "party_mode") { f.party_mode = ""; state.partyFilter = "ALL"; state.ycFilter = "ALL"; }
       else if (c.kind === "exclude_self") { f.exclude_self = false; }
       else if (c.kind === "inc_cat") { f.include_categories = f.include_categories.filter((x) => x !== c.value); }
@@ -580,30 +593,53 @@ function renderAll() {
   }
 }
 
+function toggleAccountChip(accountKey) {
+  if (!accountKey) return;
+  const cur = new Set(state.filter.account_keys || []);
+  if (cur.has(accountKey)) cur.delete(accountKey);
+  else cur.add(accountKey);
+  state.filter.account_keys = Array.from(cur);
+  if (state.filter.account_keys.length) {
+    state.filter.account_no = "";
+  }
+  resetPages();
+  fetchState();
+}
+
 function renderAccountSplitStrip(k) {
   const strip = document.getElementById("accountSplitStrip");
   if (!strip) return;
-  if (!k || !k.has_credit_accounts) {
+  const availAccts = (k && k.available_account_summaries) || (k && k.account_summaries) || [];
+  const hasCredit = Boolean(k && (k.available_has_credit_accounts || k.has_credit_accounts));
+  if (!k || (!hasCredit && availAccts.length < 2)) {
     strip.classList.add("hidden");
     strip.innerHTML = "";
     return;
   }
   const ba = k.bank_accounts || {};
   const ca = k.credit_accounts || {};
-  const accts = k.account_summaries || [];
-  const bankAccts = accts.filter((a) => !a.is_credit_facility);
-  const creditAccts = accts.filter((a) => a.is_credit_facility);
+  const selSet = new Set(state.filter.account_keys || []);
+  const hasSel = selSet.size > 0;
+  const bankAccts = availAccts.filter((a) => !a.is_credit_facility);
+  const creditAccts = availAccts.filter((a) => a.is_credit_facility);
 
-  const renderChips = (list) => list.map((a) => `
-    <span class="tag" title="In: ${fmtINR(a.deposits)} | Out: ${fmtINR(a.withdrawals)}">${esc(a.account_label)}: ${fmtBalText(a.closing_balance, a.closing_balance_type)}</span>
-  `).join(" ");
+  const renderChips = (list) => list.map((a) => {
+    const key = a.account_key || a.account_no || a.account_label;
+    const isSel = selSet.has(key);
+    const cls = hasSel ? (isSel ? "acct-chip acct-chip-active" : "acct-chip acct-chip-dim") : "acct-chip";
+    return `<button type="button" class="${cls}" data-acct-chip="${esc(key)}" title="Click to toggle ${esc(a.account_label)} (In: ${fmtINR(a.deposits)} | Out: ${fmtINR(a.withdrawals)})">${isSel ? "✓ " : ""}${esc(a.account_label)}: ${fmtBalText(a.closing_balance, a.closing_balance_type)}</button>`;
+  }).join("");
+
+  const clearBtn = hasSel
+    ? `<button type="button" class="acct-chip acct-chip-clear" data-acct-clear="1" title="Show all accounts">Clear (${selSet.size})</button>`
+    : "";
 
   strip.classList.remove("hidden");
   strip.innerHTML = `
-    <div class="split-card">
+    <div class="split-card" style="${hasCredit ? "" : "flex:1 1 100%"}">
       <div class="split-card-head">
         <span class="split-card-title">Bank Accounts (Savings / Current) — ${ba.account_count || 0} acct(s), ${ba.txn_count || 0} txns</span>
-        <span class="hint">Party Tally still includes all accounts</span>
+        <span class="hint">Click accounts to multi-select &amp; filter header/exports</span>
       </div>
       <div class="split-card-metrics">
         <span>In: <strong class="text-green">${fmtINR(ba.deposits || 0)}</strong></span>
@@ -611,8 +647,9 @@ function renderAccountSplitStrip(k) {
         <span>Net: <strong>${fmtINR(ba.net || 0)}</strong></span>
         ${ba.closing_balance !== null && ba.closing_balance !== undefined ? `<span>Closing: <strong>${fmtBalHtml(ba.closing_balance, ba.closing_balance_type)}</strong></span>` : ""}
       </div>
-      ${bankAccts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">${renderChips(bankAccts)}</div>` : ""}
+      ${bankAccts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">${renderChips(bankAccts)}${!hasCredit ? clearBtn : ""}</div>` : ""}
     </div>
+    ${hasCredit ? `
     <div class="split-card split-credit">
       <div class="split-card-head">
         <span class="split-card-title">Credit Facilities (CC / OD / Loan) — ${ca.account_count || 0} acct(s), ${ca.txn_count || 0} txns</span>
@@ -624,9 +661,21 @@ function renderAccountSplitStrip(k) {
         <span>Net Flow: <strong>${fmtINR(ca.net || 0)}</strong></span>
         ${ca.closing_balance !== null && ca.closing_balance !== undefined ? `<span>Outstanding: <strong>${fmtBalHtml(ca.closing_balance, ca.closing_balance_type)}</strong></span>` : ""}
       </div>
-      ${creditAccts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">${renderChips(creditAccts)}</div>` : ""}
-    </div>
+      ${creditAccts.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">${renderChips(creditAccts)}${clearBtn}</div>` : (clearBtn ? `<div style="margin-top:4px">${clearBtn}</div>` : "")}
+    </div>` : ""}
   `;
+
+  strip.querySelectorAll("[data-acct-chip]").forEach((btn) => {
+    btn.onclick = () => toggleAccountChip(btn.dataset.acctChip);
+  });
+  const clrEl = strip.querySelector("[data-acct-clear]");
+  if (clrEl) {
+    clrEl.onclick = () => {
+      state.filter.account_keys = [];
+      resetPages();
+      fetchState();
+    };
+  }
 }
 
 function renderAuditStrip() {
@@ -2883,7 +2932,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("inpTo").addEventListener("change", (e) => { state.filter.date_to = e.target.value; resetPages(); fetchState(); });
   document.getElementById("selBank").addEventListener("change", (e) => { state.filter.bank = e.target.value; resetPages(); fetchState(); });
   document.getElementById("selAcctType").addEventListener("change", (e) => { state.filter.account_type = e.target.value; resetPages(); fetchState(); });
-  document.getElementById("selAccount").addEventListener("change", (e) => { state.filter.account_no = e.target.value; resetPages(); fetchState(); });
+  document.getElementById("selAccount").addEventListener("change", (e) => { state.filter.account_no = e.target.value; state.filter.account_keys = []; resetPages(); fetchState(); });
   document.getElementById("selChannel").addEventListener("change", (e) => { state.filter.channel = e.target.value; resetPages(); fetchState(); });
 
   let searchTimer = null;
@@ -3258,6 +3307,24 @@ document.addEventListener("DOMContentLoaded", () => {
     const partyChanged = partyInput.toUpperCase() !== String(orig.party_name || "").toUpperCase();
     const groupChanged = groupInput !== (orig.entity_group || "");
 
+    const origIsDep = Number(t.deposit) > 0 && Number(t.withdrawal) === 0;
+    const origType = origIsDep ? "DEPOSIT" : "WITHDRAWAL";
+    const origAmt = (origIsDep ? Number(t.deposit) : Number(t.withdrawal)).toFixed(2);
+    const typeVal = document.getElementById("editTxnType").value;
+    const cascadeChecked = document.getElementById("editTxnCascade").checked;
+    const numericChanged = typeVal !== origType || Number(amtRaw).toFixed(2) !== origAmt;
+    let openingChanged = false;
+    let openingVal = "";
+    if (t.is_first_row_in_statement) {
+      openingVal = document.getElementById("editTxnOpening").value.trim();
+      const ovMap = (state.data && state.data.rules && state.data.rules.statement_opening_overrides) || {};
+      const origOpening = ovMap[t.source_file] !== undefined
+        ? String(ovMap[t.source_file]).trim()
+        : (t.prev_balance !== null && t.prev_balance !== undefined ? Number(t.prev_balance).toFixed(2) : "");
+      openingChanged = openingVal !== origOpening;
+    }
+    const shouldRecalc = numericChanged || cascadeChecked || openingChanged || Boolean(t.has_balance_mismatch);
+
     const payload = {
       txn_id: t.txn_id,
       raw_party: t.raw_party,
@@ -3266,11 +3333,13 @@ document.addEventListener("DOMContentLoaded", () => {
       entity_group: (!particularsChanged || groupChanged || (existingOv && existingOv.entity_group)) ? groupInput : "",
       remark: document.getElementById("editTxnRemark").value,
       apply_to_all_raw: document.getElementById("editTxnApplyAll").checked,
-      txn_type: document.getElementById("editTxnType").value,
-      amount: amtRaw,
-      recalc_balance: true,
-      cascade_balance: document.getElementById("editTxnCascade").checked,
     };
+    if (shouldRecalc || t.is_manual_row) {
+      payload.txn_type = typeVal;
+      payload.amount = amtRaw;
+      payload.recalc_balance = true;
+      payload.cascade_balance = cascadeChecked;
+    }
     if (t.is_manual_row) {
       const dateVal = document.getElementById("editTxnDate").value.trim();
       if (!dateVal) return showToast("Date is required");
@@ -3278,20 +3347,34 @@ document.addEventListener("DOMContentLoaded", () => {
       payload.chq_no = document.getElementById("editTxnChq").value.trim();
     }
     if (t.is_first_row_in_statement) {
-      payload.opening_balance = document.getElementById("editTxnOpening").value.trim();
+      payload.opening_balance = openingVal;
     }
+
     const qs = buildFilterQuery() + "&include_state=1";
-    const res = await fetch("/api/transaction/override?" + qs, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const out = await res.json();
-    if (!res.ok) return showToast(out.error || "Failed to save edit");
-    document.getElementById("editTxnModal").classList.add("hidden");
-    showToast("Saved edit — balance recalculated");
-    if (out.state) applyStatePayload(out.state);
-    else fetchState();
+    const saveBtn = document.getElementById("btnSaveTxnOverride");
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const res = await fetch("/api/transaction/override?" + qs, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      let out = {};
+      try {
+        out = await res.json();
+      } catch (_) {
+        out = {};
+      }
+      if (!res.ok) return showToast(out.error || `Failed to save edit (HTTP ${res.status})`);
+      document.getElementById("editTxnModal").classList.add("hidden");
+      showToast(shouldRecalc ? "Saved edit — balance recalculated" : "Saved transaction edit");
+      if (out.state) applyStatePayload(out.state);
+      else fetchState();
+    } catch (err) {
+      showToast("Failed to save edit: " + ((err && err.message) || "network error"));
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
   });
 
   document.getElementById("btnResetTxnOverride").addEventListener("click", async () => {
@@ -3775,13 +3858,10 @@ async function assignPartyCategory(parties, categoryCode, prevCode = "") {
 }
 
 async function assignTxnCategory(txnId, categoryCode, prevCode = "") {
-  const t = state.txnById.get(txnId);
   try {
     const body = {
       txn_id: txnId,
-      party_name: (t && t.party_name) || "",
       entity_group: categoryCode,
-      remark: (t && t.remark) || "",
     };
     const res = await fetch("/api/transaction/override?" + buildFilterQuery() + "&include_state=1", {
       method: "POST",
@@ -3795,7 +3875,7 @@ async function assignTxnCategory(txnId, categoryCode, prevCode = "") {
       await fetch("/api/transaction/override?" + buildFilterQuery(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...body, entity_group: prevCode }),
+        body: JSON.stringify({ txn_id: txnId, entity_group: prevCode }),
       });
       await fetchState();
     });
@@ -3875,10 +3955,46 @@ function openFilterModal() {
   state.fmCatSearch = "";
   const cs = document.getElementById("inpFmCatSearch");
   if (cs) cs.value = "";
+  state.fmSelectedAccts = new Set(f.account_keys || []);
+  state.fmAcctSearch = "";
+  const as = document.getElementById("inpFmAcctSearch");
+  if (as) as.value = "";
   syncFmModeButtons();
   renderFmCategories();
+  renderFmAccounts();
   renderFmSavedPresets();
   document.getElementById("filterModal").classList.remove("hidden");
+}
+
+function renderFmAccounts() {
+  const grid = document.getElementById("fmAcctGrid");
+  if (!grid) return;
+  const k = (state.data && state.data.kpis) || {};
+  const avail = k.available_account_summaries || k.account_summaries || [];
+  const q = (state.fmAcctSearch || "").trim().toLowerCase();
+  const list = avail.filter((a) => !q || (a.account_label || "").toLowerCase().includes(q) || (a.account_no || "").toLowerCase().includes(q));
+
+  grid.innerHTML = list.map((a) => {
+    const key = a.account_key || a.account_no || a.account_label;
+    const checked = state.fmSelectedAccts.has(key) ? "checked" : "";
+    const tag = a.is_credit_facility ? "CC/OD" : (a.account_type || "BANK");
+    return `
+      <label class="fm-cat-item" title="${esc(a.account_label)} (${esc(tag)}) — ${fmtBalText(a.closing_balance, a.closing_balance_type)}">
+        <span class="fm-cat-item-left">
+          <input type="checkbox" class="fm-acct-chk" value="${esc(key)}" ${checked} />
+          <span>${esc(a.account_label)}</span>
+        </span>
+        <span class="fm-cat-item-stats">${esc(tag)} · ${a.count || 0}</span>
+      </label>
+    `;
+  }).join("") || `<div class="hint">No accounts match your search.</div>`;
+
+  grid.querySelectorAll(".fm-acct-chk").forEach((chk) => {
+    chk.onchange = () => {
+      if (chk.checked) state.fmSelectedAccts.add(chk.value);
+      else state.fmSelectedAccts.delete(chk.value);
+    };
+  });
 }
 
 function syncFmModeButtons() {
@@ -3978,6 +4094,9 @@ function _buildFilterFromModal() {
     f.exclude_self = sel.includes("SELF_OWN");
     f.exclude_categories = sel.filter((x) => x !== "SELF_OWN");
   }
+  const selAccts = Array.from(state.fmSelectedAccts || []);
+  f.account_keys = selAccts;
+  if (selAccts.length) f.account_no = "";
   return f;
 }
 
@@ -4039,6 +4158,32 @@ function bindFilterModalControls() {
     catSearch.addEventListener("input", (e) => {
       state.fmCatSearch = e.target.value;
       renderFmCategories();
+    });
+  }
+  const acctSearch = document.getElementById("inpFmAcctSearch");
+  if (acctSearch) {
+    acctSearch.addEventListener("input", (e) => {
+      state.fmAcctSearch = e.target.value;
+      renderFmAccounts();
+    });
+  }
+  const btnAcctAll = document.getElementById("btnFmAcctSelectAll");
+  if (btnAcctAll) {
+    btnAcctAll.addEventListener("click", () => {
+      const k = (state.data && state.data.kpis) || {};
+      const avail = k.available_account_summaries || k.account_summaries || [];
+      const q = (state.fmAcctSearch || "").trim().toLowerCase();
+      avail.filter((a) => !q || (a.account_label || "").toLowerCase().includes(q)).forEach((a) => {
+        state.fmSelectedAccts.add(a.account_key || a.account_no || a.account_label);
+      });
+      renderFmAccounts();
+    });
+  }
+  const btnAcctClr = document.getElementById("btnFmAcctClear");
+  if (btnAcctClr) {
+    btnAcctClr.addEventListener("click", () => {
+      state.fmSelectedAccts.clear();
+      renderFmAccounts();
     });
   }
   const btnNoSelf = document.getElementById("btnFmCatPresetNoSelf");

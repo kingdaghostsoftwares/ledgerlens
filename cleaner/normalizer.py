@@ -375,6 +375,12 @@ def apply_workspace_rules(
     overrides = state.get("txn_overrides") or {}
     party_categories = state.get("party_categories") or {}
 
+    manual_explicit_parties = {
+        str(m["txn_id"]): str(m["party_name"]).strip().upper()
+        for m in (state.get("manual_transactions") or [])
+        if m.get("txn_id") and str(m.get("party_name") or "").strip()
+    }
+
     for t in txns:
         # Dynamic re-evaluation of Home vs Other Branch for cash deposits (per account if configured)
         if t.channel == "CASH DEPOSIT" and t.cash_branch:
@@ -386,22 +392,25 @@ def apply_workspace_rules(
                 t.entity_group = "CASH_OTHER_BRANCH"
                 t.cash_scope = "OTHER_BRANCH"
 
-        # Apply alias mapping
-        t.party_name = resolve_alias(t.raw_party, aliases)
+        # Apply alias mapping (explicit manual-row party names stay verbatim)
+        if t.is_manual_row and t.txn_id in manual_explicit_parties:
+            t.party_name = manual_explicit_parties[t.txn_id]
+        else:
+            t.party_name = resolve_alias(t.raw_party, aliases)
 
         # Apply persistent party-level category rule (auto < party_categories < txn_override)
         pcat = party_categories.get(t.party_name)
         if pcat:
             t.entity_group = str(pcat).strip().upper()
 
-        # Apply per-transaction override if any (highest precedence)
+        # Apply per-transaction override if any (highest precedence — do NOT re-alias explicit edits)
         ov = overrides.get(t.txn_id)
         if ov:
             t.is_manually_edited = True
             if ov.get("particulars"):
                 t.particulars = str(ov["particulars"]).strip()
             if ov.get("party_name"):
-                t.party_name = resolve_alias(str(ov["party_name"]).strip().upper(), aliases)
+                t.party_name = str(ov["party_name"]).strip().upper()
                 if not ov.get("entity_group"):
                     ov_pcat = party_categories.get(t.party_name)
                     if ov_pcat:

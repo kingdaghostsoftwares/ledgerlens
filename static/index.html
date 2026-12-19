@@ -1163,6 +1163,18 @@
 
         <div class="fm-section">
           <div class="fm-section-head">
+            <strong>Accounts (Multi-Select)</strong>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              <button type="button" class="btn btn-ghost btn-xs" id="btnFmAcctSelectAll">Select All</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnFmAcctClear">Clear</button>
+            </div>
+          </div>
+          <input type="search" id="inpFmAcctSearch" class="control control-sm" style="width:100%;margin-bottom:8px" placeholder="Search accounts (e.g. Federal Current, HDFC, SBI OD)..." />
+          <div id="fmAcctGrid" class="filter-cat-grid"></div>
+        </div>
+
+        <div class="fm-section">
+          <div class="fm-section-head">
             <strong>Additional Filters</strong>
           </div>
           <div class="edit-grid-2">

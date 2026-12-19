@@ -303,13 +303,14 @@ def export_full_workbook(
     # SHEET 2: Party_Tally
     # =========================================================================
     ws2 = wb.create_sheet("Party_Tally")
-    ws2["A1"] = "Third-Party Tally & Reconciliation Summary"
+    ws2["A1"] = "Party Tally & Reconciliation Summary"
     ws2["A1"].font = FONT_TITLE
     ws2["A2"] = f"Scope: {filter_desc}"
     ws2["A2"].font = FONT_SUBTITLE
 
     headers_p = [
         "Party Name",
+        "Category",
         "Deposits From Party (In)",
         "Withdrawals To Party (Out)",
         "Net Difference (In - Out)",
@@ -322,18 +323,18 @@ def export_full_workbook(
     ]
     _style_header_row(ws2, 4, headers_p)
     ws2.freeze_panes = "A5"
-    third_parties = [p for p in party_tallies if p["entity_group"] == "THIRD_PARTY"]
     r = 5
-    for idx, p in enumerate(third_parties):
+    for idx, p in enumerate(party_tallies):
         ch_str = ", ".join(f"{c['channel']} ({c['count']})" for c in p["channel_breakdown"])
         _style_data_row(
             ws2,
             r,
             [
                 p["party_name"],
+                p["entity_group_label"],
                 p["total_deposits"],
                 p["total_withdrawals"],
-                f"=B{r}-C{r}",
+                f"=C{r}-D{r}",
                 p["status"],
                 p["txn_count"],
                 ch_str,
@@ -341,30 +342,31 @@ def export_full_workbook(
                 p["last_date"],
                 p["remark"],
             ],
-            {2, 3, 4},
+            {3, 4, 5},
             zebra=(idx % 2 == 1),
         )
-        _style_status_cell(ws2.cell(row=r, column=5), p["status"])
+        _style_status_cell(ws2.cell(row=r, column=6), p["status"])
         r += 1
-    if third_parties:
+    if party_tallies:
         _style_total_row(
             ws2,
             r,
             [
-                "TOTAL (Third Parties)",
-                f"=SUM(B5:B{r-1})",
-                f"=SUM(C5:C{r-1})",
-                f"=B{r}-C{r}",
+                f"TOTAL ({len(party_tallies)} Parties)",
                 "",
-                f"=SUM(F5:F{r-1})",
+                f"=SUM(C5:C{r-1})",
+                f"=SUM(D5:D{r-1})",
+                f"=C{r}-D{r}",
+                "",
+                f"=SUM(G5:G{r-1})",
                 "",
                 "",
                 "",
                 "",
             ],
-            {2, 3, 4},
+            {3, 4, 5},
         )
-        ws2.auto_filter.ref = f"A4:J{r-1}"
+        ws2.auto_filter.ref = f"A4:K{r-1}"
     _auto_fit_columns(ws2)
 
     # =========================================================================
