@@ -1817,16 +1817,33 @@ async function mergeAllSuggestions(btn) {
     btn.disabled = true;
     btn.textContent = "Merging All...";
   }
-  const qs = buildFilterQuery() + "&include_state=1";
-  const res = await fetch("/api/rules/merge-all?" + qs, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ min_score: 84 }),
-  });
-  const out = await res.json();
-  showToast(`Merged ${out.merged_count || 0} party variant(s)`);
-  if (out.state) applyStatePayload(out.state);
-  else await fetchState();
+  const origLabel = `Merge All (${sugs.length})`;
+  try {
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/rules/merge-all?" + qs, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ min_score: 84 }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || out.error) {
+      showToast(out.error || `Merge All failed (HTTP ${res.status})`);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origLabel;
+      }
+      return;
+    }
+    showToast(`Merged ${out.merged_count || 0} party variant(s)`);
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+  } catch (err) {
+    showToast(`Merge All error: ${err.message || err}`);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+    }
+  }
 }
 
 window.promptUnlockExisting = function (fileName) {

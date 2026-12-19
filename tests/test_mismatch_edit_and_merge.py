@@ -430,6 +430,48 @@ class TestMismatchEditAndMerge(unittest.TestCase):
             finally:
                 srv.shutdown()
 
+    def test_merge_all_renames_explicit_override_party_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = app_mod.create_workspace(data_dir=td, clean_start=True)
+            srv = make_server("127.0.0.1", 0, app_mod.create_app(ws))
+            port = srv.server_port
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                _http_json(f"{base}/api/clients", "POST", {"name": "Override Merge Client"})
+                csv_bytes = (
+                    "Date,Particulars,Withdrawal,Deposit,Balance\n"
+                    "01-04-2024,NEFT/CR/100001/FIRST VENDOR CO,,1000.00,1000.00\n"
+                    "02-04-2024,NEFT/CR/100002/SHILLONG AGRO TRADERS,,500.00,1500.00\n"
+                ).encode("utf-8")
+                mapping = {
+                    "header_row_index": 0,
+                    "column_map": {"date": 0, "particulars": 1, "withdrawal": 2, "deposit": 3, "balance": 4},
+                    "bank_name": "Test Bank",
+                    "account_type": "CURRENT",
+                }
+                _upload_multipart(base, "ov_merge.csv", csv_bytes, mapping)
+
+                _, tx_res = _http_json(f"{base}/api/transactions?scope=all")
+                first_txn = tx_res["items"][0]
+                # Explicitly override party_name to an 84-89% variant of SHILLONG AGRO TRADERS
+                _http_json(
+                    f"{base}/api/transaction/override?scope=all&include_state=1",
+                    "POST",
+                    {"txn_id": first_txn["txn_id"], "party_name": "SHILLONG AGRO TRADER LTD", "entity_group": "THIRD_PARTY"},
+                )
+
+                _, st_before = _http_json(f"{base}/api/state?scope=all")
+                self.assertGreaterEqual(len(st_before["merge_suggestions"]), 1)
+
+                # Merge All must clear the suggestion even though one side came from txn_overrides
+                _, ma_res = _http_json(f"{base}/api/rules/merge-all?scope=all&include_state=1", "POST", {"min_score": 84})
+                self.assertTrue(ma_res["ok"])
+                self.assertGreaterEqual(ma_res["merged_count"], 1)
+                self.assertEqual(ma_res["state"]["merge_suggestions"], [])
+            finally:
+                srv.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

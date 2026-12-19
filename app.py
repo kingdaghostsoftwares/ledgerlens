@@ -2270,7 +2270,32 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 deleted = [k for k in prev_keys if k not in aliases]
                 if ws.store is not None and (all_changed or deleted):
                     ws.store.upsert_aliases(all_changed, delete_keys=deleted)
-                merged_count = len(all_changed)
+
+                # Also rename explicit txn_overrides / manual_transactions party names so
+                # merged pairs actually disappear after v1.0.13 stopped re-aliasing overrides.
+                by_canonical: dict[str, set[str]] = {}
+                for src, can in all_changed.items():
+                    if src and can and src != can:
+                        by_canonical.setdefault(can, set()).add(src)
+                for s in sugs:
+                    for side in (s["a"], s["b"]):
+                        resolved = resolve_alias(side, aliases) if side else ""
+                        if side and resolved and resolved != side:
+                            by_canonical.setdefault(resolved, set()).add(side)
+
+                override_renamed = 0
+                if by_canonical:
+                    override_sources = {src for srcs in by_canonical.values() for src in srcs}
+                    for ov in (ws.state.get("txn_overrides") or {}).values():
+                        if str(ov.get("party_name") or "").strip().upper() in override_sources:
+                            override_renamed += 1
+                    for m in (ws.state.get("manual_transactions") or []):
+                        if str(m.get("party_name") or "").strip().upper() in override_sources:
+                            override_renamed += 1
+                    for can, srcs in by_canonical.items():
+                        _rename_override_parties(ws, sorted(srcs), can)
+
+                merged_count = len(all_changed) or override_renamed
                 ws.invalidate_cache(full=False)
                 # Ensure all >= 90 and < 90 suggestions are refreshed cleanly
                 ws.get_cleaned_transactions()
