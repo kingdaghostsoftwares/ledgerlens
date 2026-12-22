@@ -445,6 +445,7 @@
 
     <!-- TAB 6: SELF & CHARGES -->
     <section id="tab-self-charges" class="tab-panel">
+      <div id="contraReconcileCard" class="contra-reconcile-card hidden"></div>
       <div id="selfOtherCards" class="cards-grid"></div>
       <div class="card" style="margin-top:16px">
         <h3>Detailed Non-Third-Party Transactions (Self / Contra, Bank Charges, Interest, Bills, ATM/POS, CTS)</h3>
@@ -496,6 +497,17 @@
               <span>Auto-deduplicate overlapping same-account transactions</span>
             </label>
             <span id="dedupStatusHint" class="hint"></span>
+          </div>
+          <div class="dedup-bar" style="margin-top:6px">
+            <label class="file-toggle" title="Run ≥90% auto-merge once for newly imported statements only (never modifies existing statements)">
+              <input type="checkbox" id="chkAutoMergeOnImport" checked />
+              <span>Auto-merge new statements on import (≥90%)</span>
+            </label>
+            <span id="autoMergeStatusHint" class="hint">New imports only — existing statements stay untouched</span>
+          </div>
+          <div class="dedup-bar" style="margin-top:6px">
+            <button type="button" id="btnPairContraRules" class="btn btn-secondary btn-sm">Auto-Pair Existing Contra Transfers</button>
+            <span class="hint">Scans existing statements and unifies unlocked inter-account self-transfers so they cancel to ₹0.00</span>
           </div>
           <div class="upload-box" id="dropZone">
             <p><strong>Drag &amp; Drop Statements Here (Multi-File Supported)</strong></p>
@@ -1149,10 +1161,45 @@
           <button type="button" class="btn btn-ghost btn-xs btn-quick-new-cat">+ New Category</button>
         </div>
         <select id="selBulkCategory" class="control" style="width:100%;margin-top:4px"></select>
-        <p class="hint" style="margin-top:6px">Future statement imports matching these party names will automatically use this category. Individual transaction overrides still take priority.</p>
+        <p class="hint" style="margin-top:6px">Applies to all existing transactions of the selected parties. Future new statement imports always start in their default category until you move them.</p>
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary modal-close">Cancel</button>
           <button type="button" id="btnConfirmBulkCat" class="btn btn-primary">Apply Category</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SINGLE-ROW VS WHOLE-PARTY CATEGORY SCOPE MODAL -->
+  <div id="txnCatScopeModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="modal-head">
+        <h3>Change Category — Whole Party or Single Transaction?</h3>
+        <button type="button" class="btn btn-sm btn-ghost modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-top:0" id="txnCatScopeMsg"></p>
+        <div class="txn-cat-scope-options">
+          <div class="txn-cat-scope-card">
+            <strong>Option 1 — Keep one category per party (Recommended)</strong>
+            <button type="button" id="btnTxnCatMoveAll" class="btn btn-primary btn-sm"></button>
+          </div>
+          <div class="txn-cat-scope-card">
+            <strong>Option 2 — Separate this transaction with a new party name</strong>
+            <div class="txn-cat-scope-row">
+              <input type="text" id="inpTxnCatSplitName" class="control control-sm" style="flex:1;min-width:180px" placeholder="New party name (e.g. RAHUL-1)" />
+              <button type="button" id="btnTxnCatRenameSingle" class="btn btn-secondary btn-sm">Rename &amp; Move This Row Only</button>
+            </div>
+            <span class="hint">Other transactions of this party will stay unchanged.</span>
+          </div>
+          <div class="txn-cat-scope-card">
+            <strong>Option 3 — Move only this single row</strong>
+            <button type="button" id="btnTxnCatMoveSingleOnly" class="btn btn-ghost btn-sm"></button>
+            <span class="hint">Other transactions of this party will not be affected.</span>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary modal-close">Cancel</button>
         </div>
       </div>
     </div>

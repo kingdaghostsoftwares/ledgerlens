@@ -1071,3 +1071,69 @@ tfoot .table-totals-row td {
   .data-table th, .data-table td { padding: 6px 4px; font-size: 11px; }
   .num { font-size: 10.5px !important; }
 }
+
+/* --- CONTRA RECONCILIATION SUMMARY --- */
+.contra-reconcile-card {
+  background: var(--surface, #fff);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.contra-rec-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 220px;
+}
+.contra-rec-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text, #0f172a);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.contra-rec-nums {
+  font-size: 12px;
+  color: var(--muted, #475569);
+}
+.contra-rec-note {
+  font-size: 11.5px;
+  color: var(--muted, #64748b);
+  flex: 1;
+  min-width: 200px;
+}
+.contra-rec-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.txn-cat-scope-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.txn-cat-scope-card {
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--bg-soft, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.txn-cat-scope-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+

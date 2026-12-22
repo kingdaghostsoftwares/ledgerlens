@@ -1317,6 +1317,40 @@ async function renderAllTxns() {
 
 async function renderSelfCharges() {
   const so = state.data.self_and_other;
+  const cr = so.contra_reconciliation;
+  const contraEl = document.getElementById("contraReconcileCard");
+  if (contraEl) {
+    const stmtCount = (state.data && state.data.statements && state.data.statements.length) || 0;
+    if (cr && (cr.matched_pair_count > 0 || cr.unmatched_self_count > 0 || stmtCount >= 2)) {
+      const netZero = Math.abs(Number(cr.matched_net || 0)) < 0.005;
+      contraEl.innerHTML = `
+        <div class="contra-rec-block">
+          <div class="contra-rec-title">Matched Contra Pairs (${cr.matched_pair_count}) <span class="tag ${netZero ? "status-tallied" : "status-paid"}">${netZero ? "Tallied (₹0.00)" : `Net ${fmtINR(cr.matched_net)}`}</span></div>
+          <div class="contra-rec-nums">In: <strong class="text-green">${fmtINR(cr.matched_deposits)}</strong> · Out: <strong class="text-red">${fmtINR(cr.matched_withdrawals)}</strong></div>
+        </div>
+        <div class="contra-rec-block">
+          <div class="contra-rec-title">Unmatched Self / Own Rows (${cr.unmatched_self_count})</div>
+          <div class="contra-rec-nums">In: <strong class="text-green">${fmtINR(cr.unmatched_self_deposits)}</strong> · Out: <strong class="text-red">${fmtINR(cr.unmatched_self_withdrawals)}</strong> · Net: <strong>${fmtINR(cr.unmatched_self_net)}</strong></div>
+        </div>
+        <div class="contra-rec-note">
+          ${cr.unmatched_self_count > 0
+            ? "Unmatched Self / Own rows usually point to another bank account, FD, or credit card whose statement has not been uploaded yet."
+            : (cr.matched_pair_count > 0
+              ? "Every Self / Own transfer in this view is paired across accounts and cancels to ₹0.00."
+              : "Use Auto-Pair to unify unlocked inter-account self-transfers across already-imported statements.")}
+        </div>
+        <div class="contra-rec-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnPairContraSelf">Auto-Pair Existing Contra Transfers</button>
+        </div>
+      `;
+      const pairBtn = document.getElementById("btnPairContraSelf");
+      if (pairBtn) pairBtn.onclick = () => pairExistingContraTransfers();
+      contraEl.classList.remove("hidden");
+    } else {
+      contraEl.innerHTML = "";
+      contraEl.classList.add("hidden");
+    }
+  }
   document.getElementById("selfOtherCards").innerHTML = so.summary.map((s) => `
     <div class="kpi-card ${s.is_excluded ? "kpi-card-excluded" : ""}">
       <div class="kpi-label" style="display:flex;align-items:center;justify-content:space-between;gap:6px">
@@ -1394,6 +1428,15 @@ function renderRulesAndFiles() {
   const dedupEnabled = d.deduplicate_overlaps !== false;
   const chkDedup = document.getElementById("chkDedupOverlaps");
   if (chkDedup) chkDedup.checked = dedupEnabled;
+  const autoMergeEnabled = d.auto_merge_on_import !== false;
+  const chkAutoMerge = document.getElementById("chkAutoMergeOnImport");
+  if (chkAutoMerge) chkAutoMerge.checked = autoMergeEnabled;
+  const autoMergeHint = document.getElementById("autoMergeStatusHint");
+  if (autoMergeHint) {
+    autoMergeHint.textContent = autoMergeEnabled
+      ? "New imports only — existing statements stay untouched"
+      : "Off — ≥90% pairs will appear in Suggestions for manual review";
+  }
   const dedupHint = document.getElementById("dedupStatusHint");
   if (dedupHint) {
     const osum = d.overlap_summary || {};
@@ -2541,7 +2584,8 @@ async function uploadPdfWithOptionalPassword(file, password = "", savePassword =
     visible: true,
   });
   const autoNote = data.auto_merged_count ? ` • Auto-merged ${data.auto_merged_count} ≥90% variants` : "";
-  showToast(`Imported ${file.name}${autoNote}`);
+  const contraNote = data.contra_matched_pairs ? ` • Matched ${data.contra_matched_pairs} self-transfer (Contra) pair(s) → Self / Own Account` : "";
+  showToast(`Imported ${file.name}${autoNote}${contraNote}`);
   return true;
 }
 
@@ -2776,7 +2820,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (allTxnsBody) {
     allTxnsBody.addEventListener("change", (e) => {
       if (e.target.classList.contains("txn-cat-sel")) {
-        assignTxnCategory(e.target.dataset.txnId, e.target.value, e.target.dataset.prevCat || "");
+        assignTxnCategory(e.target.dataset.txnId, e.target.value, e.target.dataset.prevCat || "", e.target);
       }
     });
   }
@@ -2784,7 +2828,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (selfOtherBody) {
     selfOtherBody.addEventListener("change", (e) => {
       if (e.target.classList.contains("txn-cat-sel")) {
-        assignTxnCategory(e.target.dataset.txnId, e.target.value, e.target.dataset.prevCat || "");
+        assignTxnCategory(e.target.dataset.txnId, e.target.value, e.target.dataset.prevCat || "", e.target);
       }
     });
   }
@@ -3351,8 +3395,8 @@ document.addEventListener("DOMContentLoaded", () => {
       txn_id: t.txn_id,
       raw_party: t.raw_party,
       particulars: particularsVal,
-      party_name: (!particularsChanged || partyChanged || (existingOv && existingOv.party_name)) ? partyInput : "",
-      entity_group: (!particularsChanged || groupChanged || (existingOv && existingOv.entity_group)) ? groupInput : "",
+      party_name: (!particularsChanged || partyChanged || (existingOv && existingOv.party_name)) ? partyInput : (orig.party_name || partyInput),
+      entity_group: groupInput || (orig.entity_group || ""),
       remark: document.getElementById("editTxnRemark").value,
       apply_to_all_raw: document.getElementById("editTxnApplyAll").checked,
     };
@@ -3372,11 +3416,28 @@ document.addEventListener("DOMContentLoaded", () => {
       payload.opening_balance = openingVal;
     }
 
+    let moveWholePartyAfterSave = false;
+    if (groupChanged && !partyChanged && Number(t.party_txn_count || 0) > 1 && !payload.apply_to_all_raw) {
+      const scopeChoice = await askTxnCategoryScope({
+        txnId: t.txn_id,
+        partyName: orig.party_name || t.party_name || "",
+        txnCount: Number(t.party_txn_count || 0),
+        newCategory: groupInput,
+        prevCategory: orig.entity_group || "",
+      });
+      if (scopeChoice.action === "cancel") return;
+      if (scopeChoice.action === "rename_single") {
+        payload.party_name = scopeChoice.newPartyName;
+      } else if (scopeChoice.action === "move_all") {
+        moveWholePartyAfterSave = true;
+      }
+    }
+
     const qs = buildFilterQuery() + "&include_state=1";
     const saveBtn = document.getElementById("btnSaveTxnOverride");
     if (saveBtn) saveBtn.disabled = true;
     try {
-      const res = await fetch("/api/transaction/override?" + qs, {
+      const res = await fetch("/api/transaction/override?" + (moveWholePartyAfterSave ? buildFilterQuery() : qs), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -3388,8 +3449,27 @@ document.addEventListener("DOMContentLoaded", () => {
         out = {};
       }
       if (!res.ok) return showToast(out.error || `Failed to save edit (HTTP ${res.status})`);
+      if (moveWholePartyAfterSave && orig.party_name) {
+        const resAll = await fetch("/api/party/category?" + qs, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ parties: [orig.party_name], category_code: groupInput }),
+        });
+        let outAll = {};
+        try {
+          outAll = await resAll.json();
+        } catch (_) {
+          outAll = {};
+        }
+        if (!resAll.ok) return showToast(outAll.error || "Saved row edit, but failed to move whole party");
+        out = outAll;
+      }
       document.getElementById("editTxnModal").classList.add("hidden");
-      showToast(shouldRecalc ? "Saved edit — balance recalculated" : "Saved transaction edit");
+      showToast(
+        moveWholePartyAfterSave
+          ? `Saved edit & moved all ${t.party_txn_count} rows of ${orig.party_name} → ${getCatMeta(groupInput).label}`
+          : (shouldRecalc ? "Saved edit — balance recalculated" : "Saved transaction edit")
+      );
       if (out.state) applyStatePayload(out.state);
       else fetchState();
     } catch (err) {
@@ -3525,6 +3605,30 @@ document.addEventListener("DOMContentLoaded", () => {
       if (out.state) applyStatePayload(out.state);
       else fetchState();
     });
+  }
+  const chkAutoMerge = document.getElementById("chkAutoMergeOnImport");
+  if (chkAutoMerge) {
+    chkAutoMerge.addEventListener("change", async (e) => {
+      const enabled = !!e.target.checked;
+      const qs = buildFilterQuery() + "&include_state=1";
+      const res = await fetch("/api/settings/auto-merge?" + qs, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        showToast(out.error || "Failed to update auto-merge setting");
+        return;
+      }
+      showToast(enabled ? "Auto-merge enabled for new imports only (≥90%)" : "Auto-merge on import disabled");
+      if (out.state) applyStatePayload(out.state);
+      else fetchState();
+    });
+  }
+  const btnPairContraRules = document.getElementById("btnPairContraRules");
+  if (btnPairContraRules) {
+    btnPairContraRules.addEventListener("click", () => pairExistingContraTransfers());
   }
   document.getElementById("btnOpenUpload").addEventListener("click", () => switchTab("rules-import"));
   document.getElementById("btnNewManualStmt").addEventListener("click", () => openManualStatementModal(null));
@@ -3879,31 +3983,185 @@ async function assignPartyCategory(parties, categoryCode, prevCode = "") {
   }
 }
 
-async function assignTxnCategory(txnId, categoryCode, prevCode = "") {
+async function pairExistingContraTransfers() {
+  const ok = await askConfirm(
+    "Auto-Pair Existing Contra Transfers",
+    "Scan all currently loaded statements for matching inter-account self-transfers (±3 days) and unify unlocked pairs under SELF TRANSFER (Account A ↔ Account B) in Self / Own Account so they cancel to ₹0.00? Manually locked categories and parties will not be changed.",
+    "Auto-Pair Contra",
+    "btn-primary"
+  );
+  if (!ok) return;
+  try {
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/rules/pair-contra?" + qs, { method: "POST" });
+    const out = await res.json();
+    if (!res.ok) { showToast(out.error || "Failed to auto-pair Contra transfers"); return; }
+    const lockedNote = out.skipped_locked_rows ? ` (${out.skipped_locked_rows} locked row(s) left untouched)` : "";
+    if (out.updated_rows > 0) {
+      showToast(`Paired ${out.matched_pairs} Contra transfer(s) — updated ${out.updated_rows} row(s)${lockedNote}`);
+    } else if (out.matched_pairs > 0) {
+      showToast(`All ${out.matched_pairs} Contra pair(s) are already unified${lockedNote}`);
+    } else {
+      showToast("No matching inter-account Contra transfers found");
+    }
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+  } catch (err) {
+    showToast("Failed to auto-pair Contra transfers");
+  }
+}
+
+function suggestSplitPartyName(baseName) {
+  const clean = String(baseName || "").trim().toUpperCase();
+  const used = new Set();
+  ((state.data && state.data.party_tallies) || []).forEach((p) => {
+    if (p && p.party_name) used.add(String(p.party_name).trim().toUpperCase());
+  });
+  state.txnById.forEach((t) => {
+    if (t && t.party_name) used.add(String(t.party_name).trim().toUpperCase());
+  });
+  let idx = 1;
+  while (used.has(`${clean}-${idx}`)) idx += 1;
+  return `${clean}-${idx}`;
+}
+
+function askTxnCategoryScope({ partyName, txnCount, newCategory, prevCategory }) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById("txnCatScopeModal");
+    if (!modal) {
+      resolve({ action: "single_only" });
+      return;
+    }
+    const newLbl = getCatMeta(newCategory).label;
+    const prevLbl = getCatMeta(prevCategory).label;
+    const suggestedName = suggestSplitPartyName(partyName);
+
+    document.getElementById("txnCatScopeMsg").textContent =
+      `"${partyName}" currently has ${txnCount} transactions in "${prevLbl}". Changing only this row to "${newLbl}" would put one party name in two categories. How would you like to apply this change?`;
+
+    const btnAll = document.getElementById("btnTxnCatMoveAll");
+    const btnRename = document.getElementById("btnTxnCatRenameSingle");
+    const btnSingle = document.getElementById("btnTxnCatMoveSingleOnly");
+    const inpSplit = document.getElementById("inpTxnCatSplitName");
+
+    btnAll.textContent = `Move All ${txnCount} Transactions of "${partyName}" → ${newLbl}`;
+    btnSingle.textContent = `Move Only This Row to "${newLbl}" (Keep "${partyName}")`;
+    inpSplit.value = suggestedName;
+
+    modal.classList.remove("hidden");
+    inpSplit.focus();
+    inpSplit.select();
+
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        cleanup({ action: "cancel" });
+      }
+    };
+    const cleanup = (result) => {
+      modal.classList.add("hidden");
+      btnAll.onclick = null;
+      btnRename.onclick = null;
+      btnSingle.onclick = null;
+      inpSplit.onkeydown = null;
+      document.removeEventListener("keydown", onKeyDown);
+      resolve(result);
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    btnAll.onclick = () => cleanup({ action: "move_all" });
+    btnSingle.onclick = () => cleanup({ action: "single_only" });
+    const confirmRename = () => {
+      const nextName = (inpSplit.value || "").trim().toUpperCase();
+      if (!nextName) {
+        showToast("Enter a new party name to separate this row");
+        inpSplit.focus();
+        return;
+      }
+      if (nextName === String(partyName || "").trim().toUpperCase()) {
+        showToast("Choose a different party name, or use Option 3 to keep the same name");
+        inpSplit.focus();
+        return;
+      }
+      cleanup({ action: "rename_single", newPartyName: nextName });
+    };
+    btnRename.onclick = confirmRename;
+    inpSplit.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        confirmRename();
+      }
+    };
+    modal.querySelectorAll(".modal-close").forEach((b) => {
+      b.onclick = () => cleanup({ action: "cancel" });
+    });
+  });
+}
+
+async function assignTxnCategory(txnId, categoryCode, prevCode = "", selectEl = null) {
+  const t = state.txnById.get(txnId);
+  const partyName = (t && t.party_name) || "";
+  const txnCount = (t && Number(t.party_txn_count)) || 1;
+  let renamePartyTo = "";
+
+  if (partyName && txnCount > 1 && categoryCode !== prevCode) {
+    const choice = await askTxnCategoryScope({
+      txnId,
+      partyName,
+      txnCount,
+      newCategory: categoryCode,
+      prevCategory: prevCode,
+    });
+    if (choice.action === "cancel") {
+      if (selectEl) selectEl.value = prevCode;
+      return;
+    }
+    if (choice.action === "move_all") {
+      await assignPartyCategory([partyName], categoryCode, prevCode);
+      return;
+    }
+    if (choice.action === "rename_single") {
+      renamePartyTo = choice.newPartyName || "";
+    }
+  }
+
   try {
     const body = {
       txn_id: txnId,
       entity_group: categoryCode,
     };
+    if (renamePartyTo) {
+      body.party_name = renamePartyTo;
+    }
     const res = await fetch("/api/transaction/override?" + buildFilterQuery() + "&include_state=1", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
     const out = await res.json();
-    if (!res.ok) { showToast(out.error || "Failed to update transaction category"); return; }
+    if (!res.ok) {
+      if (selectEl) selectEl.value = prevCode;
+      showToast(out.error || "Failed to update transaction category");
+      return;
+    }
     const catLbl = getCatMeta(categoryCode).label;
-    showToast(`Transaction moved → ${catLbl}`, async () => {
+    const msg = renamePartyTo
+      ? `Separated row as "${renamePartyTo}" → ${catLbl}`
+      : `Transaction moved → ${catLbl}`;
+    showToast(msg, async () => {
+      const undoBody = { txn_id: txnId, entity_group: prevCode };
+      if (renamePartyTo && partyName) undoBody.party_name = partyName;
       await fetch("/api/transaction/override?" + buildFilterQuery(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ txn_id: txnId, entity_group: prevCode }),
+        body: JSON.stringify(undoBody),
       });
       await fetchState();
     });
     if (out.state) applyStatePayload(out.state);
     else await fetchState();
   } catch (err) {
+    if (selectEl) selectEl.value = prevCode;
     showToast("Failed to update transaction category");
   }
 }

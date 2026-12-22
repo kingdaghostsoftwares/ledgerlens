@@ -6,7 +6,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
-from .classifier import CleanedTransaction, ENTITY_GROUP_LABELS
+import re
+from .classifier import CleanedTransaction, ENTITY_GROUP_LABELS, _is_holder_name
 
 
 def _d2f(val: Decimal | None) -> float | None:
@@ -15,43 +16,168 @@ def _d2f(val: Decimal | None) -> float | None:
     return float(val.quantize(Decimal("0.01")))
 
 
-def detect_contra_pairs(txns: list[CleanedTransaction]) -> list[CleanedTransaction]:
-    """Match inter-account transfers of equal amount on same/adjacent date across two distinct accounts."""
-    debits = [t for t in txns if t.withdrawal > 0 and t.account_no]
+def _contra_account_key(t: CleanedTransaction) -> str:
+    acct = re.sub(r"\s+", "", str(t.account_no or "")).upper()
+    if acct:
+        return f"ACCT:{acct}"
+    return f"SRC:{(t.bank_name or '').strip().upper()}|{(t.account_label or '').strip().upper()}|{(t.source_file or '').strip().upper()}"
+
+
+def _bank_short_token(bank_name: str) -> str:
+    b = (bank_name or "").upper()
+    for key, short in (
+        ("STATE BANK", "SBI"),
+        ("SBI", "SBI"),
+        ("SOUTH INDIAN", "SIB"),
+        ("SIB", "SIB"),
+        ("HDFC", "HDFC"),
+        ("ICICI", "ICICI"),
+        ("IDFC", "IDFC"),
+        ("FEDERAL", "FEDERAL"),
+        ("AXIS", "AXIS"),
+        ("KOTAK", "KOTAK"),
+        ("PUNJAB NATIONAL", "PNB"),
+        ("BANK OF BARODA", "BOB"),
+        ("CANARA", "CANARA"),
+        ("UNION BANK", "UNION"),
+    ):
+        if key in b:
+            return short
+    return b.split()[0] if b.split() else ""
+
+
+def _acct_display_short(t: CleanedTransaction) -> str:
+    lbl = (t.account_label or "").strip()
+    if lbl:
+        return lbl
+    if t.bank_name and t.account_no:
+        return f"{t.bank_name} (..{t.account_no[-4:]})"
+    return t.bank_name or t.account_no or t.source_file or "A/C"
+
+
+def _clean_ref_token(ref: str) -> str:
+    s = re.sub(r"[^A-Z0-9]", "", str(ref or "").upper())
+    return s if len(s) >= 6 else ""
+
+
+def _contra_pair_label(wd: CleanedTransaction, cr: CleanedTransaction) -> str:
+    a_lbl, b_lbl = sorted([_acct_display_short(wd), _acct_display_short(cr)])
+    return f"SELF TRANSFER ({a_lbl} ↔ {b_lbl})"
+
+
+def find_contra_pairs(
+    txns: list[CleanedTransaction],
+    max_days: int = 3,
+    holder_aliases: list[str] | None = None,
+) -> list[tuple[CleanedTransaction, CleanedTransaction, str, str]]:
+    """Find inter-account self-transfer pairs of equal amount across distinct accounts within ±max_days.
+
+    Returns list of (withdrawal_txn, deposit_txn, contra_match_id, pair_label).
+    """
+    holders = [str(h).strip().upper() for h in (holder_aliases or []) if str(h).strip()]
+    debits = [t for t in txns if t.withdrawal > 0 and not t.is_duplicate]
     credits_by_amt: dict[Decimal, list[CleanedTransaction]] = defaultdict(list)
     for t in txns:
-        if t.deposit > 0 and t.account_no:
+        if t.deposit > 0 and not t.is_duplicate:
             credits_by_amt[t.deposit].append(t)
+
+    # Sort debits deterministically by date, amount, account
+    debits.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
     used_credit_ids: set[str] = set()
+    matches: list[tuple[CleanedTransaction, CleanedTransaction, str, str]] = []
     pair_num = 0
 
     for wd in debits:
-        best_match: CleanedTransaction | None = None
+        wd_key = _contra_account_key(wd)
+        wd_last4 = re.sub(r"\D", "", wd.account_no or "")[-4:]
+        wd_ref = _clean_ref_token(wd.reference_no)
+        wd_part_u = (wd.particulars or "").upper()
+        wd_self = wd.entity_group == "SELF_OWN" or wd.is_contra
+        wd_holder = bool(holders) and (
+            _is_holder_name(wd.party_name or "", holders) or _is_holder_name(wd.raw_party or "", holders)
+        )
+        wd_bank_tok = _bank_short_token(wd.bank_name)
+
+        candidates: list[tuple[tuple[int, int, int, int, int], CleanedTransaction]] = []
         for cr in credits_by_amt.get(wd.withdrawal, ()):
             if cr.txn_id in used_credit_ids:
                 continue
-            if cr.account_no == wd.account_no:
+            cr_key = _contra_account_key(cr)
+            if cr_key == wd_key:
                 continue
-            if abs((cr.date - wd.date).days) > 1:
+            day_diff = abs((cr.date - wd.date).days)
+            if day_diff > max_days:
                 continue
-            # Prefer matches where narration explicitly mentions the other account or both are marked SELF_OWN/contra
-            wd_mentions_cr = cr.account_no[-4:] in wd.particulars or wd.is_contra or cr.is_contra
-            cr_mentions_wd = wd.account_no[-4:] in cr.particulars
-            if wd_mentions_cr or cr_mentions_wd or (wd.entity_group == "SELF_OWN" and cr.entity_group == "SELF_OWN"):
-                best_match = cr
-                break
-        if best_match is not None:
-            pair_num += 1
-            cid = f"CONTRA-{pair_num:03d}"
-            used_credit_ids.add(best_match.txn_id)
-            for item in (wd, best_match):
-                item.is_contra = True
-                item.contra_match_id = cid
+
+            cr_last4 = re.sub(r"\D", "", cr.account_no or "")[-4:]
+            cr_ref = _clean_ref_token(cr.reference_no)
+            cr_part_u = (cr.particulars or "").upper()
+            cr_self = cr.entity_group == "SELF_OWN" or cr.is_contra
+            cr_holder = bool(holders) and (
+                _is_holder_name(cr.party_name or "", holders) or _is_holder_name(cr.raw_party or "", holders)
+            )
+            cr_bank_tok = _bank_short_token(cr.bank_name)
+
+            same_ref = bool(wd_ref and cr_ref and wd_ref == cr_ref)
+            acct_mention = bool(
+                (len(cr_last4) == 4 and cr_last4 in wd_part_u)
+                or (len(wd_last4) == 4 and wd_last4 in cr_part_u)
+            )
+            both_self = wd_self and cr_self
+            both_holder = wd_holder and cr_holder
+            one_self_plus_hint = (
+                (wd_self and (cr_holder or (wd_bank_tok and wd_bank_tok in cr_part_u) or "SELF" in cr_part_u or "OWN" in cr_part_u))
+                or (cr_self and (wd_holder or (cr_bank_tok and cr_bank_tok in wd_part_u) or "SELF" in wd_part_u or "OWN" in wd_part_u))
+            )
+
+            if not (same_ref or acct_mention or both_self or both_holder or one_self_plus_hint):
+                continue
+
+            # Lower tuple is better match
+            score_rank = (
+                0 if same_ref else 1,
+                0 if acct_mention else 1,
+                0 if both_self else 1,
+                day_diff,
+                0 if (both_holder or one_self_plus_hint) else 1,
+            )
+            candidates.append((score_rank, cr))
+
+        if not candidates:
+            continue
+        candidates.sort(key=lambda item: (item[0], item[1].date, item[1].source_file, item[1].page_no, item[1].row_idx))
+        best_match = candidates[0][1]
+        pair_num += 1
+        cid = f"CONTRA-{pair_num:03d}"
+        pair_lbl = _contra_pair_label(wd, best_match)
+        used_credit_ids.add(best_match.txn_id)
+        matches.append((wd, best_match, cid, pair_lbl))
+
+    return matches
+
+
+def detect_contra_pairs(
+    txns: list[CleanedTransaction],
+    mutate_entity_group: bool = True,
+    max_days: int = 3,
+    holder_aliases: list[str] | None = None,
+) -> list[CleanedTransaction]:
+    """Match inter-account transfers of equal amount across distinct accounts and annotate contra metadata."""
+    matches = find_contra_pairs(txns, max_days=max_days, holder_aliases=holder_aliases)
+    for wd, cr, cid, pair_lbl in matches:
+        for item in (wd, cr):
+            item.is_contra = True
+            item.contra_match_id = cid
+            item.contra_pair_label = pair_lbl
+            if mutate_entity_group and not getattr(item, "category_locked", False):
                 item.entity_group = "SELF_OWN"
     return txns
 
 
-def annotate_cts_pairs(txns: list[CleanedTransaction]) -> list[CleanedTransaction]:
+def annotate_cts_pairs(
+    txns: list[CleanedTransaction],
+    mutate_entity_group: bool = True,
+) -> list[CleanedTransaction]:
     """Link same-day credit + bounce debit pairs sharing CTS instrument number & amount."""
     by_key: dict[tuple[str, str, Decimal], list[CleanedTransaction]] = defaultdict(list)
     for t in txns:
@@ -66,7 +192,8 @@ def annotate_cts_pairs(txns: list[CleanedTransaction]) -> list[CleanedTransactio
             pair_id = f"CTS-{inst}-{d_str}"
             for x in group:
                 x.cts_pair_id = pair_id
-                x.entity_group = "CTS_REVERSAL"
+                if mutate_entity_group and not getattr(x, "category_locked", False):
+                    x.entity_group = "CTS_REVERSAL"
     return txns
 
 
@@ -401,6 +528,9 @@ def serialize_txn(t: CleanedTransaction, category_labels: dict[str, str] | None 
         "account_label": t.account_label,
         "is_contra": t.is_contra,
         "contra_match_id": t.contra_match_id,
+        "contra_pair_label": getattr(t, "contra_pair_label", ""),
+        "category_locked": bool(getattr(t, "category_locked", False)),
+        "party_locked": bool(getattr(t, "party_locked", False)),
         "has_balance_mismatch": t.has_balance_mismatch,
         "expected_balance": _d2f(t.expected_balance),
         "prev_balance": _d2f(t.prev_balance),
@@ -815,7 +945,59 @@ def build_self_and_other(
         if include_transactions:
             buckets[g] = [serialize_txn(r, category_labels=labels) for r in rows]
 
-    return {"summary": summary, "buckets": buckets}
+    # Build Contra self-transfer reconciliation (matched pairs cancelling to ₹0.00 vs unmatched Self/Own)
+    by_contra: dict[str, list[CleanedTransaction]] = defaultdict(list)
+    for t in txns:
+        if t.contra_match_id:
+            by_contra[t.contra_match_id].append(t)
+
+    matched_txn_ids: set[str] = set()
+    matched_d = Decimal("0.00")
+    matched_w = Decimal("0.00")
+    pairs_out: list[dict] = []
+    for cid, grp in sorted(by_contra.items()):
+        has_d = any(x.deposit > 0 for x in grp)
+        has_w = any(x.withdrawal > 0 for x in grp)
+        if not (has_d and has_w):
+            continue
+        wd = next((x for x in grp if x.withdrawal > 0), grp[0])
+        cr = next((x for x in grp if x.deposit > 0), grp[-1])
+        for x in grp:
+            matched_txn_ids.add(x.txn_id)
+            matched_d += x.deposit
+            matched_w += x.withdrawal
+        pairs_out.append(
+            {
+                "contra_match_id": cid,
+                "label": getattr(wd, "contra_pair_label", "") or getattr(cr, "contra_pair_label", "") or _contra_pair_label(wd, cr),
+                "date": wd.date.strftime("%d-%m-%Y"),
+                "date_iso": wd.date.isoformat(),
+                "amount": _d2f(wd.withdrawal),
+                "from_account": _acct_display_short(wd),
+                "to_account": _acct_display_short(cr),
+            }
+        )
+    pairs_out.sort(key=lambda p: (p["date_iso"], p["contra_match_id"]), reverse=True)
+
+    unmatched_self = [
+        t for t in txns if t.entity_group == "SELF_OWN" and t.txn_id not in matched_txn_ids
+    ]
+    un_d = sum((r.deposit for r in unmatched_self), Decimal("0.00"))
+    un_w = sum((r.withdrawal for r in unmatched_self), Decimal("0.00"))
+
+    contra_reconciliation = {
+        "matched_pair_count": len(pairs_out),
+        "matched_deposits": _d2f(matched_d),
+        "matched_withdrawals": _d2f(matched_w),
+        "matched_net": _d2f(matched_d - matched_w),
+        "unmatched_self_count": len(unmatched_self),
+        "unmatched_self_deposits": _d2f(un_d),
+        "unmatched_self_withdrawals": _d2f(un_w),
+        "unmatched_self_net": _d2f(un_d - un_w),
+        "pairs": pairs_out[:50],
+    }
+
+    return {"summary": summary, "buckets": buckets, "contra_reconciliation": contra_reconciliation}
 
 
 CREDIT_ACCOUNT_TYPES = {"CC", "OD", "LOAN"}

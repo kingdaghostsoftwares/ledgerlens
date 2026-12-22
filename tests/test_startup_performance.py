@@ -124,32 +124,35 @@ class TestStartupPerformance(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # First reload parses freshly -> must run run_auto_merge_90
-            with patch.object(ws, "run_auto_merge_90", wraps=ws.run_auto_merge_90) as spy1:
+            # First reload parses freshly -> runs run_auto_merge_for_new_statement once for stmt_a.csv
+            with patch.object(ws, "run_auto_merge_for_new_statement", wraps=ws.run_auto_merge_for_new_statement) as spy1:
                 ws.reload_statements()
                 self.assertEqual(spy1.call_count, 1)
+                spy1.assert_called_once_with("stmt_a.csv")
+            self.assertTrue(ws.store.get_statement_auto_merged_at("stmt_a.csv"))
 
-            # Second reload with identical cached statement & settings -> skips run_auto_merge_90
-            with patch.object(ws, "run_auto_merge_90", wraps=ws.run_auto_merge_90) as spy2:
+            # Second reload with identical cached statement -> does NOT run auto-merge
+            with patch.object(ws, "run_auto_merge_for_new_statement", wraps=ws.run_auto_merge_for_new_statement) as spy2:
                 ws.reload_statements()
                 self.assertEqual(spy2.call_count, 0)
 
-            # Adding another file changes fingerprint -> runs run_auto_merge_90 again
+            # Adding another file -> runs auto-merge ONLY for stmt_b.csv
             csv_b = uploads_dir / "stmt_b.csv"
             csv_b.write_text(
                 "Date,Particulars,Withdrawal,Deposit,Balance\n"
                 "03-04-2025,NEFT/CR/1003/BETA SUPPLIERS,,2000.00,6000.00\n",
                 encoding="utf-8",
             )
-            with patch.object(ws, "run_auto_merge_90", wraps=ws.run_auto_merge_90) as spy3:
+            with patch.object(ws, "run_auto_merge_for_new_statement", wraps=ws.run_auto_merge_for_new_statement) as spy3:
                 ws.reload_statements()
                 self.assertEqual(spy3.call_count, 1)
+                spy3.assert_called_once_with("stmt_b.csv")
 
-            # Changing dedup flag triggers run_auto_merge_90 on reload as well
+            # Changing dedup flag MUST NOT re-run auto-merge
             ws.state["deduplicate_overlaps"] = False
-            with patch.object(ws, "run_auto_merge_90", wraps=ws.run_auto_merge_90) as spy4:
+            with patch.object(ws, "run_auto_merge_for_new_statement", wraps=ws.run_auto_merge_for_new_statement) as spy4:
                 ws.reload_statements()
-                self.assertEqual(spy4.call_count, 1)
+                self.assertEqual(spy4.call_count, 0)
 
 
 if __name__ == "__main__":

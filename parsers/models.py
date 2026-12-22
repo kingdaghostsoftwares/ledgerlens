@@ -84,6 +84,10 @@ class RawTransaction:
     account_no: str = ""
     account_type: str = "UNKNOWN"
     account_label: str = ""
+    assigned_category: str = ""
+    assigned_party: str = ""
+    category_locked: bool = False
+    party_locked: bool = False
 
     @staticmethod
     def make_id(

@@ -18,7 +18,7 @@ from parsers.models import (
     StatementMetadata,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _dec_to_str(val: Decimal | None) -> str | None:
@@ -67,7 +67,8 @@ class WorkspaceStore:
                 is_readonly INTEGER NOT NULL,
                 metadata_json TEXT NOT NULL,
                 reconciliation_json TEXT NOT NULL,
-                parsed_at TEXT NOT NULL
+                parsed_at TEXT NOT NULL,
+                auto_merged_at TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS raw_transactions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,7 +86,11 @@ class WorkspaceStore:
                 bank_name TEXT NOT NULL,
                 account_no TEXT NOT NULL,
                 account_type TEXT NOT NULL,
-                account_label TEXT NOT NULL
+                account_label TEXT NOT NULL,
+                assigned_category TEXT NOT NULL DEFAULT '',
+                assigned_party TEXT NOT NULL DEFAULT '',
+                category_locked INTEGER NOT NULL DEFAULT 0,
+                party_locked INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_raw_txns_source ON raw_transactions(source_file);
             CREATE INDEX IF NOT EXISTS idx_raw_txns_id ON raw_transactions(txn_id);
@@ -217,6 +222,33 @@ class WorkspaceStore:
                         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                         (str(SCHEMA_VERSION),),
                     )
+                if cur_ver < 5:
+                    stmt_cols = {
+                        r["name"]
+                        for r in conn.execute("PRAGMA table_info(statements)").fetchall()
+                    }
+                    if "auto_merged_at" not in stmt_cols:
+                        conn.execute(
+                            "ALTER TABLE statements ADD COLUMN auto_merged_at TEXT NOT NULL DEFAULT ''"
+                        )
+                    raw_cols = {
+                        r["name"]
+                        for r in conn.execute("PRAGMA table_info(raw_transactions)").fetchall()
+                    }
+                    for col_name, col_def in (
+                        ("assigned_category", "TEXT NOT NULL DEFAULT ''"),
+                        ("assigned_party", "TEXT NOT NULL DEFAULT ''"),
+                        ("category_locked", "INTEGER NOT NULL DEFAULT 0"),
+                        ("party_locked", "INTEGER NOT NULL DEFAULT 0"),
+                    ):
+                        if col_name not in raw_cols:
+                            conn.execute(
+                                f"ALTER TABLE raw_transactions ADD COLUMN {col_name} {col_def}"
+                            )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                        (str(SCHEMA_VERSION),),
+                    )
         finally:
             conn.close()
 
@@ -260,7 +292,8 @@ class WorkspaceStore:
             """
             SELECT txn_id, date, particulars, chq_no, withdrawal, deposit, balance,
                    balance_type, page_no, row_idx, source_file, bank_name,
-                   account_no, account_type, account_label
+                   account_no, account_type, account_label,
+                   assigned_category, assigned_party, category_locked, party_locked
             FROM raw_transactions
             WHERE source_file = ?
             ORDER BY id ASC
@@ -285,6 +318,10 @@ class WorkspaceStore:
                 account_no=r["account_no"],
                 account_type=r["account_type"],
                 account_label=r["account_label"],
+                assigned_category=str(r["assigned_category"] or ""),
+                assigned_party=str(r["assigned_party"] or ""),
+                category_locked=bool(r["category_locked"]),
+                party_locked=bool(r["party_locked"]),
             )
             for r in txn_rows
         ]
@@ -344,6 +381,7 @@ class WorkspaceStore:
         file_size: int,
         file_mtime_ns: int,
         mapping_hash: str,
+        auto_merged_at: str = "",
     ) -> None:
         m = parsed.metadata
         r = parsed.reconciliation
@@ -387,8 +425,9 @@ class WorkspaceStore:
                     """
                     INSERT OR REPLACE INTO statements (
                         source_file, file_path, file_sha256, file_size, file_mtime_ns,
-                        mapping_hash, is_readonly, metadata_json, reconciliation_json, parsed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        mapping_hash, is_readonly, metadata_json, reconciliation_json, parsed_at,
+                        auto_merged_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         m.source_file,
@@ -401,6 +440,7 @@ class WorkspaceStore:
                         meta_json,
                         rec_json,
                         now_str,
+                        str(auto_merged_at or ""),
                     ),
                 )
                 conn.executemany(
@@ -408,8 +448,9 @@ class WorkspaceStore:
                     INSERT INTO raw_transactions (
                         source_file, txn_id, date, particulars, chq_no, withdrawal, deposit,
                         balance, balance_type, page_no, row_idx, bank_name, account_no,
-                        account_type, account_label
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        account_type, account_label,
+                        assigned_category, assigned_party, category_locked, party_locked
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -428,6 +469,10 @@ class WorkspaceStore:
                             t.account_no,
                             t.account_type,
                             t.account_label,
+                            str(getattr(t, "assigned_category", "") or "").strip().upper(),
+                            str(getattr(t, "assigned_party", "") or "").strip().upper(),
+                            1 if getattr(t, "category_locked", False) else 0,
+                            1 if getattr(t, "party_locked", False) else 0,
                         )
                         for t in parsed.transactions
                     ],
@@ -465,7 +510,7 @@ class WorkspaceStore:
                 old_row = conn.execute(
                     """
                     SELECT file_path, file_sha256, file_size, file_mtime_ns, mapping_hash,
-                           is_readonly, metadata_json, reconciliation_json, parsed_at
+                           is_readonly, metadata_json, reconciliation_json, parsed_at, auto_merged_at
                     FROM statements WHERE source_file = ?
                     """,
                     (old_source_file,),
@@ -476,8 +521,9 @@ class WorkspaceStore:
                     """
                     INSERT OR REPLACE INTO statements (
                         source_file, file_path, file_sha256, file_size, file_mtime_ns,
-                        mapping_hash, is_readonly, metadata_json, reconciliation_json, parsed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        mapping_hash, is_readonly, metadata_json, reconciliation_json, parsed_at,
+                        auto_merged_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         new_source_file,
@@ -490,6 +536,7 @@ class WorkspaceStore:
                         old_row["metadata_json"],
                         old_row["reconciliation_json"],
                         old_row["parsed_at"],
+                        old_row["auto_merged_at"],
                     ),
                 )
                 conn.execute(
@@ -819,6 +866,7 @@ class WorkspaceStore:
                 "statement_opening_overrides": statement_opening_overrides,
                 "statement_modes": statement_modes,
                 "deduplicate_overlaps": settings_map.get("deduplicate_overlaps", "1") != "0",
+                "auto_merge_on_import": settings_map.get("auto_merge_on_import", "1") != "0",
                 "manual_transactions": manual_transactions,
                 "categories": categories,
                 "party_categories": party_categories,
@@ -1083,6 +1131,10 @@ class WorkspaceStore:
                         "UPDATE manual_transactions SET entity_group = ?, updated_at = ? WHERE entity_group = ?",
                         (target_u, now_str, code_u),
                     )
+                    conn.execute(
+                        "UPDATE raw_transactions SET assigned_category = ? WHERE assigned_category = ?",
+                        (target_u, code_u),
+                    )
                 else:
                     conn.execute("DELETE FROM party_categories WHERE category_code = ?", (code_u,))
                     conn.execute(
@@ -1092,6 +1144,10 @@ class WorkspaceStore:
                     conn.execute(
                         "UPDATE manual_transactions SET entity_group = '', updated_at = ? WHERE entity_group = ?",
                         (now_str, code_u),
+                    )
+                    conn.execute(
+                        "UPDATE raw_transactions SET assigned_category = 'THIRD_PARTY' WHERE assigned_category = ?",
+                        (code_u,),
                     )
         finally:
             conn.close()
@@ -1183,5 +1239,294 @@ class WorkspaceStore:
                     [new_u, now_str, *old_list],
                 )
                 return (cur1.rowcount or 0) + (cur2.rowcount or 0)
+        finally:
+            conn.close()
+
+    # --- Schema v5: Frozen per-transaction assignments & strict auto-merge markers ---
+
+    def get_statement_auto_merged_at(self, source_file: str) -> str:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT auto_merged_at FROM statements WHERE source_file = ?",
+                (source_file,),
+            ).fetchone()
+            return str(row["auto_merged_at"] or "") if row is not None else ""
+        finally:
+            conn.close()
+
+    def mark_statement_auto_merged(self, source_file: str, stamp: str | None = None) -> None:
+        val = str(stamp if stamp is not None else _now_str())
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE statements SET auto_merged_at = ? WHERE source_file = ?",
+                    (val, source_file),
+                )
+        finally:
+            conn.close()
+
+    def freeze_raw_transaction_assignments(
+        self,
+        rows: Iterable[tuple[str, str, int, int, str]],
+    ) -> int:
+        """Persist (assigned_category, assigned_party, category_locked, party_locked, txn_id) rows."""
+        batch = [
+            (
+                str(cat or "").strip().upper(),
+                str(party or "").strip().upper(),
+                1 if cat_lock else 0,
+                1 if party_lock else 0,
+                str(tid),
+            )
+            for cat, party, cat_lock, party_lock, tid in rows
+            if tid
+        ]
+        if not batch:
+            return 0
+        conn = self._connect()
+        try:
+            with conn:
+                cur = conn.executemany(
+                    """
+                    UPDATE raw_transactions
+                    SET assigned_category = ?, assigned_party = ?,
+                        category_locked = ?, party_locked = ?
+                    WHERE txn_id = ?
+                    """,
+                    batch,
+                )
+                return cur.rowcount or 0
+        finally:
+            conn.close()
+
+    def update_raw_txn_party_for_statement(
+        self,
+        source_file: str,
+        txn_party_map: dict[str, str],
+    ) -> int:
+        """Update assigned_party only for unlocked raw rows belonging to source_file."""
+        batch = [
+            (str(party).strip().upper(), source_file, str(tid))
+            for tid, party in txn_party_map.items()
+            if tid and str(party or "").strip()
+        ]
+        if not batch:
+            return 0
+        conn = self._connect()
+        try:
+            with conn:
+                cur = conn.executemany(
+                    """
+                    UPDATE raw_transactions
+                    SET assigned_party = ?
+                    WHERE source_file = ? AND txn_id = ? AND party_locked = 0
+                    """,
+                    batch,
+                )
+                return cur.rowcount or 0
+        finally:
+            conn.close()
+
+    def update_txn_category_bulk(
+        self,
+        txn_ids: Iterable[str],
+        new_category: str,
+        lock: bool = True,
+    ) -> int:
+        """Update category across raw_transactions, manual_transactions, and existing txn_overrides."""
+        ids = sorted({str(t).strip() for t in txn_ids if str(t).strip()})
+        cat_u = str(new_category or "").strip().upper()
+        if not ids or not cat_u:
+            return 0
+        lock_val = 1 if lock else 0
+        now_str = _now_str()
+        updated = 0
+        conn = self._connect()
+        try:
+            with conn:
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    c1 = conn.execute(
+                        f"UPDATE raw_transactions SET assigned_category = ?, category_locked = ? WHERE txn_id IN ({ph})",
+                        [cat_u, lock_val, *chunk],
+                    )
+                    c2 = conn.execute(
+                        f"UPDATE manual_transactions SET entity_group = ?, updated_at = ? WHERE txn_id IN ({ph})",
+                        [cat_u, now_str, *chunk],
+                    )
+                    conn.execute(
+                        f"UPDATE txn_overrides SET entity_group = ?, updated_at = ? WHERE txn_id IN ({ph})",
+                        [cat_u, now_str, *chunk],
+                    )
+                    updated += (c1.rowcount or 0) + (c2.rowcount or 0)
+            return updated
+        finally:
+            conn.close()
+
+    def update_txn_party_bulk(
+        self,
+        txn_ids: Iterable[str],
+        new_party: str,
+        new_category: str | None = None,
+        lock_party: bool = True,
+        lock_category: bool = False,
+    ) -> int:
+        """Update party (and optionally category) across raw_transactions, manual_transactions, and txn_overrides."""
+        ids = sorted({str(t).strip() for t in txn_ids if str(t).strip()})
+        party_u = str(new_party or "").strip().upper()
+        cat_u = str(new_category).strip().upper() if new_category else None
+        if not ids or not party_u:
+            return 0
+        p_lock = 1 if lock_party else 0
+        c_lock = 1 if lock_category else 0
+        now_str = _now_str()
+        updated = 0
+        conn = self._connect()
+        try:
+            with conn:
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    if cat_u:
+                        c1 = conn.execute(
+                            f"""
+                            UPDATE raw_transactions
+                            SET assigned_party = ?, party_locked = ?,
+                                assigned_category = ?, category_locked = ?
+                            WHERE txn_id IN ({ph})
+                            """,
+                            [party_u, p_lock, cat_u, c_lock, *chunk],
+                        )
+                        c2 = conn.execute(
+                            f"""
+                            UPDATE manual_transactions
+                            SET party_name = ?, entity_group = ?, updated_at = ?
+                            WHERE txn_id IN ({ph})
+                            """,
+                            [party_u, cat_u, now_str, *chunk],
+                        )
+                        conn.execute(
+                            f"""
+                            UPDATE txn_overrides
+                            SET party_name = ?, entity_group = ?, updated_at = ?
+                            WHERE txn_id IN ({ph})
+                            """,
+                            [party_u, cat_u, now_str, *chunk],
+                        )
+                    else:
+                        c1 = conn.execute(
+                            f"""
+                            UPDATE raw_transactions
+                            SET assigned_party = ?, party_locked = ?
+                            WHERE txn_id IN ({ph})
+                            """,
+                            [party_u, p_lock, *chunk],
+                        )
+                        c2 = conn.execute(
+                            f"""
+                            UPDATE manual_transactions
+                            SET party_name = ?, updated_at = ?
+                            WHERE txn_id IN ({ph})
+                            """,
+                            [party_u, now_str, *chunk],
+                        )
+                        conn.execute(
+                            f"""
+                            UPDATE txn_overrides
+                            SET party_name = ?, updated_at = ?
+                            WHERE txn_id IN ({ph})
+                            """,
+                            [party_u, now_str, *chunk],
+                        )
+                    updated += (c1.rowcount or 0) + (c2.rowcount or 0)
+            return updated
+        finally:
+            conn.close()
+
+    def update_contra_promotions(
+        self,
+        rows: Iterable[tuple[str, str | None, str | None]],
+    ) -> int:
+        """Promote unlocked raw rows for matched Contra pairs without touching user-locked fields."""
+        cat_updates: list[tuple[str, str]] = []
+        party_updates: list[tuple[str, str]] = []
+        for tid, new_cat, new_party in rows:
+            if not tid:
+                continue
+            if new_cat:
+                cat_updates.append((str(new_cat).strip().upper(), str(tid)))
+            if new_party:
+                party_updates.append((str(new_party).strip().upper(), str(tid)))
+        if not cat_updates and not party_updates:
+            return 0
+        updated = 0
+        conn = self._connect()
+        try:
+            with conn:
+                if cat_updates:
+                    cur = conn.executemany(
+                        "UPDATE raw_transactions SET assigned_category = ? WHERE txn_id = ? AND category_locked = 0",
+                        cat_updates,
+                    )
+                    updated += cur.rowcount or 0
+                if party_updates:
+                    cur = conn.executemany(
+                        "UPDATE raw_transactions SET assigned_party = ? WHERE txn_id = ? AND party_locked = 0",
+                        party_updates,
+                    )
+                    updated += cur.rowcount or 0
+            return updated
+        finally:
+            conn.close()
+
+    def update_cash_deposit_home_branch_categories(
+        self,
+        updates: Iterable[tuple[str, str]],
+    ) -> int:
+        """Update unlocked CASH_HOME_BRANCH/CASH_OTHER_BRANCH raw rows after explicit Home Branch change."""
+        batch = [
+            (str(cat).strip().upper(), str(tid))
+            for tid, cat in updates
+            if tid and str(cat).strip().upper() in ("CASH_HOME_BRANCH", "CASH_OTHER_BRANCH")
+        ]
+        if not batch:
+            return 0
+        conn = self._connect()
+        try:
+            with conn:
+                cur = conn.executemany(
+                    """
+                    UPDATE raw_transactions
+                    SET assigned_category = ?
+                    WHERE txn_id = ?
+                      AND category_locked = 0
+                      AND assigned_category IN ('CASH_HOME_BRANCH', 'CASH_OTHER_BRANCH')
+                    """,
+                    batch,
+                )
+                return cur.rowcount or 0
+        finally:
+            conn.close()
+
+    def get_all_referenced_category_codes(self) -> set[str]:
+        """Return uppercase union of every category code referenced anywhere in SQLite."""
+        codes: set[str] = set()
+        queries = (
+            "SELECT DISTINCT UPPER(TRIM(code)) FROM categories WHERE TRIM(code) != ''",
+            "SELECT DISTINCT UPPER(TRIM(category_code)) FROM party_categories WHERE TRIM(category_code) != ''",
+            "SELECT DISTINCT UPPER(TRIM(entity_group)) FROM txn_overrides WHERE TRIM(entity_group) != ''",
+            "SELECT DISTINCT UPPER(TRIM(entity_group)) FROM manual_transactions WHERE TRIM(entity_group) != ''",
+            "SELECT DISTINCT UPPER(TRIM(assigned_category)) FROM raw_transactions WHERE TRIM(assigned_category) != ''",
+        )
+        conn = self._connect()
+        try:
+            for q in queries:
+                for (val,) in conn.execute(q).fetchall():
+                    if val:
+                        codes.add(str(val))
+            return codes
         finally:
             conn.close()

@@ -44,6 +44,7 @@ from cleaner.aggregator import (
     describe_filter,
     detect_contra_pairs,
     filter_transactions,
+    find_contra_pairs,
     get_filter_options,
     serialize_txn,
 )
@@ -51,6 +52,7 @@ from cleaner.classifier import (
     ENTITY_GROUP_LABELS,
     STARTER_CATEGORY_PRESETS,
     CleanedTransaction,
+    _is_home_branch,
     classify_transaction,
     get_category_definitions,
     get_category_labels,
@@ -60,6 +62,7 @@ from cleaner.classifier import (
 from cleaner.dedup import analyze_overlaps_and_deduplicate
 from cleaner.normalizer import (
     apply_workspace_rules,
+    auto_merge_for_new_statement,
     auto_merge_suggestions,
     cluster_and_apply_merges,
     find_merge_suggestions,
@@ -175,6 +178,7 @@ def _empty_state_dict(home_branch: str = "SHILLONG") -> dict:
         "statement_opening_overrides": {},
         "statement_modes": {},
         "deduplicate_overlaps": True,
+        "auto_merge_on_import": True,
         "manual_transactions": [],
     }
 
@@ -282,6 +286,7 @@ class ActiveWorkspace:
         self._overlap_report: dict = {}
         self._suggestions_cache: list[dict] | None = None
         self._filter_options_cache: dict | None = None
+        self._last_contra_matched_pairs: int = 0
         self._loaded: bool = False
         if self._pending_client_pick:
             self._loaded = True
@@ -491,6 +496,8 @@ class ActiveWorkspace:
         default_home = self.state.get("home_branch") or self.profile.get("default_home_branch") or "SHILLONG"
         used_ocr = False
         parsed_any_fresh = False
+        fresh_parsed_files: list[str] = []
+        legacy_unfrozen_files: set[str] = set()
         file_fingerprints: list[tuple[str, int, int, str]] = []
 
         skipped_cache: dict[str, dict] = {}
@@ -566,6 +573,8 @@ class ActiveWorkspace:
                             (cached.reconciliation.txn_count > 0 and (not is_stale_generic_icici or already_checked_generic_icici))
                             or (cached.reconciliation.txn_count == 0 and already_empty)
                         ):
+                            if any(not r.assigned_category or not r.assigned_party for r in cached.transactions):
+                                legacy_unfrozen_files.add(cached.metadata.source_file)
                             statements.append(cached)
                             file_fingerprints.append((p.name, st.st_size, st.st_mtime_ns, mhash))
                             continue
@@ -581,10 +590,13 @@ class ActiveWorkspace:
                     parsed_any_fresh = True
                     if parsed.metadata.is_ocr:
                         used_ocr = True
+                    self._freeze_statement_initial_assignments(parsed)
                     if self.store is not None:
                         self.store.upsert_statement(
-                            parsed, file_sha256(p), st.st_size, st.st_mtime_ns, mhash
+                            parsed, file_sha256(p), st.st_size, st.st_mtime_ns, mhash, auto_merged_at=""
                         )
+                    if parsed.reconciliation.txn_count > 0:
+                        fresh_parsed_files.append(parsed.metadata.source_file)
                     if parsed.reconciliation.txn_count == 0:
                         skipped_cache[p.name] = {
                             "size": st.st_size,
@@ -664,6 +676,8 @@ class ActiveWorkspace:
             self.store.prune_missing(seen_names)
             for manual_st in self.store.load_manual_statements():
                 if manual_st.metadata.source_file not in seen_names:
+                    if any(not r.assigned_category or not r.assigned_party for r in manual_st.transactions):
+                        legacy_unfrozen_files.add(manual_st.metadata.source_file)
                     statements.append(manual_st)
                     file_fingerprints.append((manual_st.metadata.source_file, 0, 0, "MANUAL"))
         if used_ocr:
@@ -673,35 +687,175 @@ class ActiveWorkspace:
         self.load_errors = errors
         self.locked_files = locked
         self.invalidate_cache(full=True)
-        sig_payload = {
-            "files": sorted(file_fingerprints),
-            "dedup": bool(self.state.get("deduplicate_overlaps", True)),
-            "excluded": sorted(self.state.get("excluded_files") or []),
-            "holders": sorted(str(x).upper() for x in (self.profile.get("holder_aliases") or [])),
-        }
-        auto_merge_sig = hashlib.sha1(
-            json.dumps(sig_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        ).hexdigest()[:16]
-        saved_sig = self.store.get_setting("auto_merge_sig", "") if self.store is not None else ""
-        if parsed_any_fresh or self.store is None or saved_sig != auto_merge_sig:
-            self.run_auto_merge_90()
-            if self.store is not None:
-                self.store.set_setting("auto_merge_sig", auto_merge_sig)
+
+        # One-time safe migration freeze for any existing v4 statements (zero shifts on upgrade)
+        if legacy_unfrozen_files:
+            self._migrate_legacy_unfrozen_statements(legacy_unfrozen_files)
+
+        # Strict boundary: auto-merge & contra promotion run ONLY for freshly parsed statements
+        for src in fresh_parsed_files:
+            if self.store is not None and self.store.get_statement_auto_merged_at(src):
+                continue
+            self.run_auto_merge_for_new_statement(src)
+            self.promote_contra_for_new_statement(src)
+
         self._save_current_snapshot()
+
+    def _get_holder_aliases(self) -> list[str]:
+        holder_aliases = [str(a).strip().upper() for a in (self.profile.get("holder_aliases") or []) if str(a).strip()]
+        for st in self.statements:
+            ah = (st.metadata.account_holder or "").strip().upper()
+            if ah and ah not in holder_aliases:
+                holder_aliases.append(ah)
+        return holder_aliases
+
+    def _freeze_statement_initial_assignments(self, parsed: ParsedStatement) -> None:
+        """Assign each row of a newly imported statement its single built-in parser category & raw party."""
+        if not parsed.transactions:
+            return
+        default_home = (self.state.get("home_branch") or self.profile.get("default_home_branch") or "SHILLONG").upper()
+        acct_homes = self.profile.get("account_home_branches") or {}
+        eff_meta = self._effective_metadata(parsed)
+        st_home = acct_homes.get(eff_meta.account_no) or eff_meta.home_branch or default_home
+        holder_aliases = list(self.profile.get("holder_aliases") or [])
+        if parsed.metadata.account_holder and parsed.metadata.account_holder.upper() not in holder_aliases:
+            holder_aliases.append(parsed.metadata.account_holder.upper())
+        known_accounts = {s.metadata.account_no for s in self.statements if s.metadata.account_no}
+        if parsed.metadata.account_no:
+            known_accounts.add(parsed.metadata.account_no)
+
+        mode_cfg = (self.state.get("statement_modes") or {}).get(parsed.metadata.source_file) or {}
+        swap_dr_cr = bool(mode_cfg.get("swap_dr_cr", False))
+
+        stmt_cleaned: list[CleanedTransaction] = []
+        raw_by_id: dict[str, RawTransaction] = {}
+        for raw in sorted(parsed.transactions, key=lambda r: (r.page_no, r.row_idx)):
+            raw_in = raw
+            if swap_dr_cr or eff_meta.account_type != raw.account_type:
+                raw_in = replace(
+                    raw,
+                    withdrawal=raw.deposit if swap_dr_cr else raw.withdrawal,
+                    deposit=raw.withdrawal if swap_dr_cr else raw.deposit,
+                    account_type=eff_meta.account_type,
+                    account_label=eff_meta.account_label,
+                )
+            cleaned = classify_transaction(
+                raw_in,
+                home_branch=st_home,
+                account_holder=holder_aliases,
+                known_accounts=known_accounts,
+            )
+            stmt_cleaned.append(cleaned)
+            raw_by_id[raw.txn_id] = raw
+
+        annotate_cts_pairs(stmt_cleaned, mutate_entity_group=True)
+        for c in stmt_cleaned:
+            raw = raw_by_id.get(c.txn_id)
+            if raw is not None:
+                raw.assigned_category = str(c.entity_group or "THIRD_PARTY").strip().upper()
+                raw.assigned_party = str(c.raw_party or "").strip().upper()
+                raw.category_locked = False
+                raw.party_locked = False
+
+    def _migrate_legacy_unfrozen_statements(self, target_files: set[str]) -> None:
+        """One-time snapshot of existing v4 effective (category, party) into SQLite so zero existing data shifts."""
+        if not target_files:
+            return
+        default_home = (self.state.get("home_branch") or self.profile.get("default_home_branch") or "SHILLONG").upper()
+        acct_homes = self.profile.get("account_home_branches") or {}
+        holder_aliases = self._get_holder_aliases()
+        known_accounts = {s.metadata.account_no for s in self.statements if s.metadata.account_no}
+        txn_overrides = self.state.get("txn_overrides") or {}
+        party_categories = self.state.get("party_categories") or {}
+        stmt_modes = self.state.get("statement_modes") or {}
+
+        all_cleaned: list[CleanedTransaction] = []
+        raw_by_id: dict[str, RawTransaction] = {}
+        for st in self.statements:
+            eff_meta = self._effective_metadata(st)
+            mode_cfg = stmt_modes.get(st.metadata.source_file) or {}
+            swap_dr_cr = bool(mode_cfg.get("swap_dr_cr", False))
+            st_home = acct_homes.get(eff_meta.account_no) or eff_meta.home_branch or default_home
+            stmt_rows: list[CleanedTransaction] = []
+            for raw in sorted(st.transactions, key=lambda r: (r.page_no, r.row_idx)):
+                raw_by_id[raw.txn_id] = raw
+                ov = txn_overrides.get(raw.txn_id)
+                eff_part = str(ov.get("particulars") or "").strip() if ov else ""
+                raw_in = raw
+                if swap_dr_cr or eff_meta.account_type != raw.account_type:
+                    raw_in = replace(
+                        raw,
+                        withdrawal=raw.deposit if swap_dr_cr else raw.withdrawal,
+                        deposit=raw.withdrawal if swap_dr_cr else raw.deposit,
+                        account_type=eff_meta.account_type,
+                        account_label=eff_meta.account_label,
+                    )
+                if eff_part and eff_part != raw.particulars:
+                    cleaned = classify_transaction(
+                        replace(raw_in, particulars=eff_part),
+                        home_branch=st_home,
+                        account_holder=holder_aliases,
+                        known_accounts=known_accounts,
+                    )
+                else:
+                    cleaned = classify_transaction(
+                        raw_in,
+                        home_branch=st_home,
+                        account_holder=holder_aliases,
+                        known_accounts=known_accounts,
+                    )
+                cleaned.is_frozen = False
+                stmt_rows.append(cleaned)
+            annotate_cts_pairs(stmt_rows, mutate_entity_group=True)
+            all_cleaned.extend(stmt_rows)
+
+        detect_contra_pairs(all_cleaned, mutate_entity_group=True, max_days=1, holder_aliases=holder_aliases)
+        apply_workspace_rules(all_cleaned, self.state, account_home_branches=acct_homes)
+
+        freeze_rows: list[tuple[str, str, int, int, str]] = []
+        for c in all_cleaned:
+            if c.source_file not in target_files:
+                continue
+            raw = raw_by_id.get(c.txn_id)
+            if raw is None:
+                continue
+            if raw.assigned_category and raw.assigned_party:
+                continue
+            cat = str(c.entity_group or "THIRD_PARTY").strip().upper()
+            party = str(c.party_name or c.raw_party or "").strip().upper()
+            ov = txn_overrides.get(c.txn_id) or {}
+            c_lock = 1 if (ov.get("entity_group") or party in party_categories) else 0
+            p_lock = 1 if ov.get("party_name") else 0
+            raw.assigned_category = cat
+            raw.assigned_party = party
+            raw.category_locked = bool(c_lock)
+            raw.party_locked = bool(p_lock)
+            freeze_rows.append((cat, party, c_lock, p_lock, c.txn_id))
+
+        if self.store is not None:
+            if freeze_rows:
+                self.store.freeze_raw_transaction_assignments(freeze_rows)
+            for fn in target_files:
+                if not self.store.get_statement_auto_merged_at(fn):
+                    self.store.mark_statement_auto_merged(fn, "MIGRATED")
+        self.invalidate_cache(full=True)
 
     def upsert_loaded_statement(self, parsed: ParsedStatement, file_sha: str, mapping_hash: str) -> int:
         src = parsed.metadata.source_file
+        self._freeze_statement_initial_assignments(parsed)
         if self.store is not None:
             p = Path(parsed.metadata.file_path)
             if p.exists():
                 st = p.stat()
-                self.store.upsert_statement(parsed, file_sha, st.st_size, st.st_mtime_ns, mapping_hash)
+                self.store.upsert_statement(parsed, file_sha, st.st_size, st.st_mtime_ns, mapping_hash, auto_merged_at="")
         self.statements = [s for s in self.statements if s.metadata.source_file != src] + [parsed]
         self.locked_files = [fn for fn in self.locked_files if fn != src]
         self.load_errors = [err for err in self.load_errors if not err.startswith(f"{src}: ")]
         self._clear_skipped_parse_entries(source_file=src)
         self.invalidate_cache(full=True)
-        merged = self.run_auto_merge_90()
+        merged = self.run_auto_merge_for_new_statement(src)
+        contra_pairs = self.promote_contra_for_new_statement(src)
+        self._last_contra_matched_pairs = contra_pairs
         self._save_current_snapshot()
         return merged
 
@@ -808,7 +962,8 @@ class ActiveWorkspace:
                         account_type=eff_meta.account_type,
                         account_label=eff_meta.account_label,
                     )
-                if eff_part and eff_part != raw.particulars:
+                particulars_overridden = bool(eff_part and eff_part != raw.particulars)
+                if particulars_overridden:
                     cleaned = classify_transaction(
                         replace(raw_in, particulars=eff_part),
                         home_branch=st_home,
@@ -824,6 +979,20 @@ class ActiveWorkspace:
                         account_holder=holder_aliases,
                         known_accounts=known_accounts,
                     )
+                if raw.assigned_category:
+                    use_frozen_cat = (not particulars_overridden) or bool(raw.category_locked) or bool(ov and ov.get("entity_group"))
+                    use_frozen_party = (not particulars_overridden) or bool(raw.party_locked) or bool(ov and ov.get("party_name"))
+                    if use_frozen_cat:
+                        cleaned.entity_group = str(raw.assigned_category).strip().upper()
+                    if use_frozen_party:
+                        cleaned.party_name = str(raw.assigned_party or cleaned.raw_party).strip().upper()
+                    cleaned.is_frozen = True
+                    cleaned.category_locked = bool(raw.category_locked)
+                    cleaned.party_locked = bool(raw.party_locked)
+                    if cleaned.entity_group == "CASH_HOME_BRANCH":
+                        cleaned.cash_scope = "HOME_BRANCH"
+                    elif cleaned.entity_group == "CASH_OTHER_BRANCH":
+                        cleaned.cash_scope = "OTHER_BRANCH"
                 stmt_rows.append(cleaned)
 
             for m_entry in manual_by_file.get(st.metadata.source_file, []):
@@ -888,11 +1057,14 @@ class ActiveWorkspace:
                 m_cleaned.original_particulars = m_part
                 m_cleaned.is_manual_row = True
                 m_cleaned.is_manually_edited = True
+                m_cleaned.is_frozen = True
                 if m_entry.get("party_name"):
                     m_cleaned.raw_party = str(m_entry["party_name"]).strip().upper()
                     m_cleaned.party_name = m_cleaned.raw_party
+                    m_cleaned.party_locked = True
                 if m_entry.get("entity_group"):
-                    m_cleaned.entity_group = str(m_entry["entity_group"]).strip()
+                    m_cleaned.entity_group = str(m_entry["entity_group"]).strip().upper()
+                    m_cleaned.category_locked = True
                 if m_entry.get("remark"):
                     m_cleaned.remark = str(m_entry["remark"])
                 stmt_rows.insert(ins_idx, m_cleaned)
@@ -909,8 +1081,7 @@ class ActiveWorkspace:
         )
 
         active_only = [t for t in cleaned_included if not t.is_duplicate]
-        annotate_cts_pairs(active_only)
-        detect_contra_pairs(active_only)
+        annotate_cts_pairs(active_only, mutate_entity_group=False)
         cleaned_included.sort(key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
         self._effective_reconciliations = eff_recs
         self._base_cleaned_cache = cleaned_included
@@ -931,8 +1102,15 @@ class ActiveWorkspace:
         acct_homes = self.profile.get("account_home_branches") or {}
         cloned = [replace(t) for t in base]
         apply_workspace_rules(cloned, self.state, account_home_branches=acct_homes)
+        active_cloned = [t for t in cloned if not t.is_duplicate]
+        detect_contra_pairs(
+            active_cloned,
+            mutate_entity_group=False,
+            max_days=3,
+            holder_aliases=self._get_holder_aliases(),
+        )
         self._cleaned_all_cache = cloned
-        self._cleaned_cache = [t for t in cloned if not t.is_duplicate]
+        self._cleaned_cache = active_cloned
         return self._cleaned_all_cache if include_duplicates else self._cleaned_cache
 
     def apply_alias_only_update(self, sources: list[str], canonical: str) -> None:
@@ -946,7 +1124,13 @@ class ActiveWorkspace:
             for m in (self.state.get("manual_transactions") or [])
             if m.get("txn_id") and str(m.get("party_name") or "").strip()
         }
+        src_set = {str(s).strip().upper() for s in sources if str(s).strip()}
+        can_up = str(canonical or "").strip().upper()
         for t in self._cleaned_all_cache or ():
+            if getattr(t, "is_frozen", False):
+                if t.party_name in src_set and can_up:
+                    t.party_name = can_up
+                continue
             ov = overrides.get(t.txn_id)
             if ov and ov.get("party_name"):
                 t.party_name = str(ov["party_name"]).strip().upper()
@@ -956,6 +1140,7 @@ class ActiveWorkspace:
                 t.party_name = resolve_alias(t.raw_party, aliases)
 
         if self._suggestions_cache is not None:
+            max_sc = 89 if bool(self.state.get("auto_merge_on_import", True)) else 100
             self._suggestions_cache = update_suggestions_after_merge(
                 self._suggestions_cache,
                 self._cleaned_cache or [],
@@ -964,11 +1149,180 @@ class ActiveWorkspace:
                 canonical=canonical,
                 max_suggestions=100,
                 min_score=84,
-                max_score=89,
+                max_score=max_sc,
             )
 
+    def apply_explicit_merge_in_place(
+        self,
+        sources: list[str],
+        canonical: str,
+        target_ids: set[str],
+        target_category: str | None = None,
+    ) -> None:
+        """Fast O(N) in-place update for explicit party merges across all cached transaction lists."""
+        can_up = str(canonical or "").strip().upper()
+        cat_up = str(target_category or "").strip().upper() if target_category else ""
+        if not can_up or not target_ids:
+            return
+        for lst in (self._base_cleaned_cache, self._cleaned_all_cache, self._cleaned_cache):
+            if not lst:
+                continue
+            for t in lst:
+                if t.txn_id in target_ids:
+                    t.party_name = can_up
+                    t.party_locked = True
+                    if cat_up:
+                        t.entity_group = cat_up
+                        t.category_locked = True
+        if self._suggestions_cache is not None and self._cleaned_cache is not None:
+            max_sc = 89 if bool(self.state.get("auto_merge_on_import", True)) else 100
+            self._suggestions_cache = update_suggestions_after_merge(
+                self._suggestions_cache,
+                self._cleaned_cache,
+                self.state,
+                sources=sources,
+                canonical=can_up,
+                max_suggestions=100,
+                min_score=84,
+                max_score=max_sc,
+            )
+
+    def run_auto_merge_for_new_statement(self, source_file: str) -> int:
+        """Run >=90% auto-merge STRICTLY ONCE on unlocked rows of a newly imported statement.
+
+        Existing statements are read-only anchors and are NEVER modified.
+        """
+        if not source_file:
+            return 0
+        if not bool(self.state.get("auto_merge_on_import", True)):
+            if self.store is not None:
+                self.store.mark_statement_auto_merged(source_file, "SKIPPED")
+            return 0
+        if self.store is not None and self.store.get_statement_auto_merged_at(source_file):
+            return 0
+
+        txns = self.get_cleaned_transactions()
+        new_txns = [t for t in txns if t.source_file == source_file]
+        existing_txns = [t for t in txns if t.source_file != source_file]
+        if not new_txns:
+            if self.store is not None:
+                self.store.mark_statement_auto_merged(source_file)
+            return 0
+
+        txn_party_map, safe_aliases = auto_merge_for_new_statement(
+            new_txns, existing_txns, self.state, min_score=90
+        )
+
+        if txn_party_map:
+            if self.store is not None:
+                self.store.update_raw_txn_party_for_statement(source_file, txn_party_map)
+            for st in self.statements:
+                if st.metadata.source_file != source_file:
+                    continue
+                for raw in st.transactions:
+                    if not raw.party_locked and raw.txn_id in txn_party_map:
+                        raw.assigned_party = txn_party_map[raw.txn_id]
+
+        if safe_aliases:
+            aliases = self.state.setdefault("aliases", {})
+            for k, v in safe_aliases.items():
+                if k and v and k != v:
+                    aliases[k] = v
+            if self.store is not None:
+                self.store.upsert_aliases(safe_aliases)
+
+        if self.store is not None:
+            self.store.mark_statement_auto_merged(source_file)
+
+        self.invalidate_cache(full=True)
+        return len(safe_aliases) or len(txn_party_map)
+
+    def promote_contra_for_new_statement(self, source_file: str) -> int:
+        """Detect Contra self-transfer pairs involving a newly imported statement and promote unlocked legs."""
+        if not source_file:
+            return 0
+        txns = self.get_cleaned_transactions()
+        if not txns:
+            return 0
+        matches = find_contra_pairs(txns, max_days=3, holder_aliases=self._get_holder_aliases())
+        new_matches = [
+            (wd, cr, cid, pair_lbl)
+            for wd, cr, cid, pair_lbl in matches
+            if wd.source_file == source_file or cr.source_file == source_file
+        ]
+        if not new_matches:
+            return 0
+
+        raw_by_id = {r.txn_id: r for st in self.statements for r in st.transactions}
+        promotions: list[tuple[str, str | None, str | None]] = []
+        for wd, cr, _cid, pair_lbl in new_matches:
+            pair_lbl_u = str(pair_lbl or "").strip().upper()
+            for leg in (wd, cr):
+                raw = raw_by_id.get(leg.txn_id)
+                if raw is None:
+                    continue
+                new_cat = "SELF_OWN" if not raw.category_locked else None
+                new_party = pair_lbl_u if not raw.party_locked else None
+                if new_cat or new_party:
+                    if new_cat:
+                        raw.assigned_category = new_cat
+                    if new_party:
+                        raw.assigned_party = new_party
+                    promotions.append((leg.txn_id, new_cat, new_party))
+
+        if promotions and self.store is not None:
+            self.store.update_contra_promotions(promotions)
+        self.invalidate_cache(full=True)
+        return len(new_matches)
+
+    def promote_all_existing_contra(self) -> dict:
+        """Manually scan all loaded statements for Contra pairs and promote unlocked legs to SELF_OWN + unified label."""
+        txns = self.get_cleaned_transactions()
+        if not txns:
+            return {"matched_pairs": 0, "updated_rows": 0, "skipped_locked_rows": 0}
+        matches = find_contra_pairs(txns, max_days=3, holder_aliases=self._get_holder_aliases())
+        if not matches:
+            return {"matched_pairs": 0, "updated_rows": 0, "skipped_locked_rows": 0}
+
+        raw_by_id = {r.txn_id: r for st in self.statements for r in st.transactions}
+        ovs = self.state.get("txn_overrides") or {}
+        promotions: list[tuple[str, str | None, str | None]] = []
+        skipped_locked_rows = 0
+
+        for wd, cr, _cid, pair_lbl in matches:
+            pair_lbl_u = str(pair_lbl or "").strip().upper()
+            for leg in (wd, cr):
+                raw = raw_by_id.get(leg.txn_id)
+                if raw is None:
+                    continue
+                ov = ovs.get(leg.txn_id) or {}
+                cat_locked = bool(raw.category_locked or ov.get("entity_group"))
+                party_locked = bool(raw.party_locked or ov.get("party_name"))
+                needs_cat = str(raw.assigned_category or "").strip().upper() != "SELF_OWN"
+                needs_party = str(raw.assigned_party or "").strip().upper() != pair_lbl_u
+                new_cat = "SELF_OWN" if (needs_cat and not cat_locked) else None
+                new_party = pair_lbl_u if (needs_party and not party_locked) else None
+                if (needs_cat and cat_locked) or (needs_party and party_locked):
+                    skipped_locked_rows += 1
+                if new_cat or new_party:
+                    if new_cat:
+                        raw.assigned_category = new_cat
+                    if new_party:
+                        raw.assigned_party = new_party
+                    promotions.append((leg.txn_id, new_cat, new_party))
+
+        if promotions:
+            if self.store is not None:
+                self.store.update_contra_promotions(promotions)
+            self.invalidate_cache(full=True)
+        return {
+            "matched_pairs": len(matches),
+            "updated_rows": len(promotions),
+            "skipped_locked_rows": skipped_locked_rows,
+        }
+
     def run_auto_merge_90(self) -> int:
-        """Always-on automatic merge for >= 90% counterparty suggestions."""
+        """Legacy helper retained for manual/explicit callers only; never called automatically on reload."""
         txns = self.get_cleaned_transactions()
         if not txns:
             return 0
@@ -984,14 +1338,15 @@ class ActiveWorkspace:
         return len(changed)
 
     def get_merge_suggestions(self) -> list[dict]:
-        """Return ONLY < 90% (84%..89%) suggestions for manual review & Merge / Merge All."""
+        """Return < 90% (84%..89%) suggestions when auto-merge is enabled, or 84%..100% when disabled."""
         if self._suggestions_cache is None:
+            max_sc = 89 if bool(self.state.get("auto_merge_on_import", True)) else 100
             self._suggestions_cache = find_merge_suggestions(
                 self.get_cleaned_transactions(),
                 self.state,
                 max_suggestions=100,
                 min_score=84,
-                max_score=89,
+                max_score=max_sc,
             )
         return self._suggestions_cache
 
@@ -1436,13 +1791,27 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
             "cash_summary": empty_cash,
             "monthly_summary": [],
             "yearly_comparison": {"fys": [], "party_rows": [], "cash_rows": []},
-            "self_and_other": {"summary": []},
+            "self_and_other": {
+                "summary": [],
+                "contra_reconciliation": {
+                    "matched_pair_count": 0,
+                    "matched_deposits": 0.0,
+                    "matched_withdrawals": 0.0,
+                    "matched_net": 0.0,
+                    "unmatched_self_count": 0,
+                    "unmatched_self_deposits": 0.0,
+                    "unmatched_self_withdrawals": 0.0,
+                    "unmatched_self_net": 0.0,
+                    "pairs": [],
+                },
+            },
             "transactions": [],
             "transaction_total": 0,
             "mismatch_total": 0,
             "edited_total": 0,
             "suppressed_duplicate_total": 0,
             "deduplicate_overlaps": True,
+            "auto_merge_on_import": True,
             "overlap_summary": {"pair_count": 0, "suppressed_total": 0, "matched_total": 0},
             "merge_suggestions": [],
             "rules": _empty_state_dict(),
@@ -1625,6 +1994,7 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
         "edited_total": edited_total,
         "suppressed_duplicate_total": suppressed_duplicate_total,
         "deduplicate_overlaps": bool(ws.state.get("deduplicate_overlaps", True)),
+        "auto_merge_on_import": bool(ws.state.get("auto_merge_on_import", True)),
         "overlap_summary": {
             "pair_count": len(ov_pairs),
             "suppressed_total": (ws._overlap_report or {}).get("suppressed_total", 0),
@@ -1679,6 +2049,117 @@ def _rename_override_parties(ws: ActiveWorkspace, old_names: list[str], new_name
             m["party_name"] = new_u
     if ws.store is not None:
         ws.store.rename_override_party_names(old_set, new_u)
+
+
+def _dominant_party_category(ws: ActiveWorkspace, party_name: str) -> str | None:
+    """Return existing category of party_name if that party already exists in current transactions."""
+    p_u = str(party_name or "").strip().upper()
+    if not p_u:
+        return None
+    counts: dict[str, int] = {}
+    for t in ws.get_cleaned_transactions(include_duplicates=True):
+        if str(t.party_name or "").strip().upper() == p_u and t.entity_group:
+            cat = str(t.entity_group).strip().upper()
+            counts[cat] = counts.get(cat, 0) + 1
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
+def _explicit_update_party_and_category(
+    ws: ActiveWorkspace,
+    source_names: list[str],
+    canonical: str,
+    adopt_existing_category: bool = True,
+    out_ids: set[str] | None = None,
+) -> tuple[int, str | None]:
+    """Explicitly move all transactions of source_names -> canonical (frozen in SQLite + memory).
+
+    If adopt_existing_category is True and canonical already exists among current transactions,
+    also adopts canonical's category onto the moved rows.
+    """
+    can_u = str(canonical or "").strip().upper()
+    src_set = {str(s).strip().upper() for s in source_names if str(s).strip() and str(s).strip().upper() != can_u}
+    if not can_u or not src_set:
+        return 0, None
+
+    target_cat = _dominant_party_category(ws, can_u) if adopt_existing_category else None
+    all_txns = ws.get_cleaned_transactions(include_duplicates=True)
+    target_ids = {t.txn_id for t in all_txns if str(t.party_name or "").strip().upper() in src_set}
+    if out_ids is not None:
+        out_ids.update(target_ids)
+    if not target_ids:
+        return 0, target_cat
+
+    for st in ws.statements:
+        for raw in st.transactions:
+            if raw.txn_id in target_ids:
+                raw.assigned_party = can_u
+                raw.party_locked = True
+                if target_cat:
+                    raw.assigned_category = target_cat
+                    raw.category_locked = True
+
+    for m in (ws.state.get("manual_transactions") or []):
+        if m.get("txn_id") in target_ids:
+            m["party_name"] = can_u
+            if target_cat:
+                m["entity_group"] = target_cat
+
+    ovs = ws.state.get("txn_overrides") or {}
+    for tid in target_ids:
+        ov = ovs.get(tid)
+        if ov is not None:
+            ov["party_name"] = can_u
+            if target_cat:
+                ov["entity_group"] = target_cat
+
+    if ws.store is not None:
+        ws.store.update_txn_party_bulk(
+            target_ids,
+            can_u,
+            new_category=target_cat,
+            lock_party=True,
+            lock_category=bool(target_cat),
+        )
+    return len(target_ids), target_cat
+
+
+def _explicit_update_party_category(
+    ws: ActiveWorkspace,
+    party_names: list[str],
+    category_code: str,
+) -> int:
+    """Explicitly set frozen category_code on all transactions belonging to party_names."""
+    p_set = {str(p).strip().upper() for p in party_names if str(p).strip()}
+    cat_u = str(category_code or "").strip().upper()
+    if not p_set or not cat_u:
+        return 0
+
+    all_txns = ws.get_cleaned_transactions(include_duplicates=True)
+    target_ids = {t.txn_id for t in all_txns if str(t.party_name or "").strip().upper() in p_set}
+    if not target_ids:
+        return 0
+
+    for st in ws.statements:
+        for raw in st.transactions:
+            if raw.txn_id in target_ids:
+                raw.assigned_category = cat_u
+                raw.category_locked = True
+
+    for m in (ws.state.get("manual_transactions") or []):
+        if m.get("txn_id") in target_ids:
+            m["entity_group"] = cat_u
+
+    ovs = ws.state.get("txn_overrides") or {}
+    for tid in target_ids:
+        ov = ovs.get(tid)
+        if ov is not None:
+            ov["entity_group"] = cat_u
+
+    if ws.store is not None:
+        ws.store.update_txn_category_bulk(target_ids, cat_u, lock=True)
+    return len(target_ids)
 
 
 def create_app(ws: ActiveWorkspace) -> Bottle:
@@ -1859,7 +2340,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     res = [t for t in res if t.is_cash_handling_charge]
                 return res
 
-            rows = _apply_sub_filters(ws.get_cleaned_transactions())
+            all_active = ws.get_cleaned_transactions()
+            party_counts: dict[str, int] = {}
+            for t in all_active:
+                if t.party_name:
+                    party_counts[t.party_name] = party_counts.get(t.party_name, 0) + 1
+            rows = _apply_sub_filters(all_active)
             dup_scoped_rows = _apply_sub_filters(ws.get_cleaned_transactions(include_duplicates=True))
 
             scope_total = len(rows)
@@ -1887,6 +2373,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             start = (page - 1) * page_size
             end = start + page_size
 
+            items_out = []
+            for t in rows[start:end]:
+                item = serialize_txn(t, category_labels=cat_labels)
+                item["party_txn_count"] = party_counts.get(t.party_name, 1)
+                items_out.append(item)
+
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(
                 {
@@ -1904,7 +2396,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     "page": page,
                     "page_size": page_size,
                     "total_pages": total_pages,
-                    "items": [serialize_txn(t, category_labels=cat_labels) for t in rows[start:end]],
+                    "items": items_out,
                 },
                 ensure_ascii=False,
             )
@@ -1917,6 +2409,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         with ws.lock:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
+            total_party_txns = sum(1 for t in all_txns if t.party_name == party)
             filtered = filter_transactions(all_txns, **params)
             cat_labels = get_category_labels(ws.state)
             tally_groups = get_party_tally_groups(ws.state)
@@ -1953,6 +2446,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 if start <= idx < end:
                     item = serialize_txn(r, category_labels=cat_labels)
                     item["running_party_net"] = float(running_net.quantize(Decimal("0.01")))
+                    item["party_txn_count"] = total_party_txns or total
                     page_items.append(item)
 
             summary["total"] = total
@@ -2128,6 +2622,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 {
                     "ok": True,
                     "auto_merged_count": auto_merged,
+                    "contra_matched_pairs": ws._last_contra_matched_pairs,
                     "statement": _serialize_statement(parsed, acct_homes, eff_rec=eff_rec, overlap_info=ov_info),
                 },
                 ensure_ascii=False,
@@ -2176,8 +2671,6 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             if ws.store is not None:
                 ws.store.set_file_excluded(fn, excluded)
             ws.invalidate_cache(full=True)
-            if not excluded:
-                ws.run_auto_merge_90()
         return {"ok": True, "excluded_files": ex_list}
 
     @app.delete("/api/files/<filename>")
@@ -2223,9 +2716,13 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
+            moved_ids: set[str] = set()
+            _, target_cat = _explicit_update_party_and_category(
+                ws, sources, canonical, adopt_existing_category=True, out_ids=moved_ids
+            )
             _apply_safe_alias_mapping(ws, sources, canonical)
             _rename_override_parties(ws, sources, canonical)
-            # Carry over party category rule if canonical doesn't already have one
+            # Carry over party category metadata if canonical doesn't already have one
             pcats = ws.state.setdefault("party_categories", {})
             if canonical not in pcats:
                 for src in sources:
@@ -2234,8 +2731,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                         if ws.store is not None:
                             ws.store.set_party_category(canonical, pcats[src])
                         break
-            ws.invalidate_cache(full=False)
-            ws.apply_alias_only_update(sources, canonical)
+            if ws._base_cleaned_cache is not None and ws._cleaned_cache is not None:
+                ws.apply_explicit_merge_in_place(sources, canonical, moved_ids, target_cat)
+            else:
+                ws.invalidate_cache(full=True)
             res: dict = {"ok": True, "canonical": canonical}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
@@ -2271,8 +2770,6 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 if ws.store is not None and (all_changed or deleted):
                     ws.store.upsert_aliases(all_changed, delete_keys=deleted)
 
-                # Also rename explicit txn_overrides / manual_transactions party names so
-                # merged pairs actually disappear after v1.0.13 stopped re-aliasing overrides.
                 by_canonical: dict[str, set[str]] = {}
                 for src, can in all_changed.items():
                     if src and can and src != can:
@@ -2293,14 +2790,26 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                         if str(m.get("party_name") or "").strip().upper() in override_sources:
                             override_renamed += 1
                     for can, srcs in by_canonical.items():
+                        _explicit_update_party_and_category(ws, sorted(srcs), can, adopt_existing_category=True)
                         _rename_override_parties(ws, sorted(srcs), can)
 
                 merged_count = len(all_changed) or override_renamed
-                ws.invalidate_cache(full=False)
-                # Ensure all >= 90 and < 90 suggestions are refreshed cleanly
+                ws.invalidate_cache(full=True)
                 ws.get_cleaned_transactions()
 
             res: dict = {"ok": True, "merged_count": merged_count}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.post("/api/rules/pair-contra")
+    def api_pair_contra():
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            summary = ws.promote_all_existing_contra()
+            res: dict = {"ok": True, **summary}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
             response.content_type = "application/json; charset=utf-8"
@@ -2319,9 +2828,29 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 dismissed = ws.state.setdefault("dismissed_suggestions", [])
                 if pair not in dismissed:
                     dismissed.append(pair)
+                # Restore frozen raw rows whose raw_party matches raw_name and were merged into old_canonical
+                all_txns = ws.get_cleaned_transactions(include_duplicates=True)
+                restore_ids = {
+                    t.txn_id
+                    for t in all_txns
+                    if str(t.raw_party or "").strip().upper() == raw_name
+                    and str(t.party_name or "").strip().upper() == old_canonical
+                }
+                if restore_ids:
+                    for st in ws.statements:
+                        for raw in st.transactions:
+                            if raw.txn_id in restore_ids:
+                                raw.assigned_party = raw_name
+                                raw.party_locked = False
+                    ovs = ws.state.get("txn_overrides") or {}
+                    for tid in restore_ids:
+                        if tid in ovs and str(ovs[tid].get("party_name") or "").strip().upper() == old_canonical:
+                            ovs[tid]["party_name"] = raw_name
+                    if ws.store is not None:
+                        ws.store.update_txn_party_bulk(restore_ids, raw_name, new_category=None, lock_party=False)
             if ws.store is not None and raw_name:
                 ws.store.delete_alias_and_dismiss(raw_name, old_canonical)
-            ws.invalidate_cache(full=False)
+            ws.invalidate_cache(full=True)
             res: dict = {"ok": True}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
@@ -2383,6 +2912,21 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         with ws.lock:
             cats = ws.state.setdefault("categories", {})
             existing = {c["code"] for c in get_category_definitions(ws.state)}
+            if ws.store is not None:
+                existing.update(ws.store.get_all_referenced_category_codes())
+            for val in (ws.state.get("party_categories") or {}).values():
+                if val:
+                    existing.add(str(val).strip().upper())
+            for ov in (ws.state.get("txn_overrides") or {}).values():
+                if ov.get("entity_group"):
+                    existing.add(str(ov["entity_group"]).strip().upper())
+            for m in (ws.state.get("manual_transactions") or []):
+                if m.get("entity_group"):
+                    existing.add(str(m["entity_group"]).strip().upper())
+            for st in ws.statements:
+                for raw in st.transactions:
+                    if raw.assigned_category:
+                        existing.add(str(raw.assigned_category).strip().upper())
             # Reject exact duplicate label
             for c in get_category_definitions(ws.state):
                 if c["label"].strip().lower() == label.lower():
@@ -2473,7 +3017,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 return HTTPResponse(status=404, body=json.dumps({"error": f"Custom category '{code_u}' not found"}))
             cats.pop(code_u, None)
 
-            # Reassign in-memory party_categories, txn_overrides, manual_transactions
+            # Reassign in-memory party_categories, txn_overrides, manual_transactions, and raw_transactions
             pcats = ws.state.get("party_categories") or {}
             for p_name, p_cat in list(pcats.items()):
                 if str(p_cat).strip().upper() == code_u:
@@ -2484,6 +3028,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             for m in (ws.state.get("manual_transactions") or []):
                 if str(m.get("entity_group") or "").strip().upper() == code_u:
                     m["entity_group"] = reassign_to
+            for st in ws.statements:
+                for raw in st.transactions:
+                    if str(raw.assigned_category or "").strip().upper() == code_u:
+                        raw.assigned_category = reassign_to
 
             if ws.store is not None:
                 ws.store.delete_category(code_u, reassign_to=reassign_to)
@@ -2513,7 +3061,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             if category_code and category_code not in valid_codes:
                 return HTTPResponse(status=400, body=json.dumps({"error": f"Unknown category '{category_code}'"}))
             pcats = ws.state.setdefault("party_categories", {})
-            prev_map = {p: pcats.get(p, "") for p in parties}
+            prev_map = {
+                p: (_dominant_party_category(ws, p) or pcats.get(p, ""))
+                for p in parties
+            }
+            if category_code:
+                _explicit_update_party_category(ws, parties, category_code)
             for p in parties:
                 if category_code:
                     pcats[p] = category_code
@@ -2521,7 +3074,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     pcats.pop(p, None)
             if ws.store is not None:
                 ws.store.bulk_set_party_categories(parties, category_code)
-            ws.invalidate_cache(full=False)
+            ws.invalidate_cache(full=True)
             res: dict = {"ok": True, "parties": parties, "category_code": category_code, "previous": prev_map}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
@@ -2539,6 +3092,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
             if old_name != new_name:
+                _explicit_update_party_and_category(ws, [old_name], new_name, adopt_existing_category=True)
                 _apply_safe_alias_mapping(ws, [old_name], new_name)
                 _rename_override_parties(ws, [old_name], new_name)
 
@@ -2549,15 +3103,14 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     if ws.store is not None:
                         ws.store.set_party_remark(new_name, remarks[old_name])
 
-                # Carry over category rule
+                # Carry over category metadata if canonical doesn't have one
                 pcats = ws.state.setdefault("party_categories", {})
                 if old_name in pcats and new_name not in pcats:
                     pcats[new_name] = pcats.pop(old_name)
                     if ws.store is not None:
                         ws.store.rename_party_category_key(old_name, new_name)
 
-                ws.invalidate_cache(full=False)
-                ws.apply_alias_only_update([old_name], new_name)
+                ws.invalidate_cache(full=True)
             res: dict = {"ok": True, "old_name": old_name, "new_name": new_name}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
@@ -2583,6 +3136,31 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 (ws.state.get("txn_overrides") or {}).pop(txn_id, None)
                 if ws.store is not None:
                     ws.store.set_txn_override(txn_id, None)
+                # Restore clean default classification for this single raw row
+                default_home = (ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG").upper()
+                acct_homes = ws.profile.get("account_home_branches") or {}
+                holder_aliases = ws._get_holder_aliases()
+                known_accounts = {s.metadata.account_no for s in ws.statements if s.metadata.account_no}
+                for st in ws.statements:
+                    eff_meta = ws._effective_metadata(st)
+                    st_home = acct_homes.get(eff_meta.account_no) or eff_meta.home_branch or default_home
+                    for raw in st.transactions:
+                        if raw.txn_id == txn_id:
+                            cleaned_def = classify_transaction(
+                                raw,
+                                home_branch=st_home,
+                                account_holder=holder_aliases,
+                                known_accounts=known_accounts,
+                            )
+                            raw.assigned_category = str(cleaned_def.entity_group or "THIRD_PARTY").strip().upper()
+                            raw.assigned_party = str(cleaned_def.raw_party or "").strip().upper()
+                            raw.category_locked = False
+                            raw.party_locked = False
+                            if ws.store is not None:
+                                ws.store.freeze_raw_transaction_assignments(
+                                    [(raw.assigned_category, raw.assigned_party, 0, 0, raw.txn_id)]
+                                )
+                            break
                 if target_txn and target_txn.is_first_row_in_statement and bool(data.get("reset_opening", True)):
                     (ws.state.get("statement_opening_overrides") or {}).pop(target_txn.source_file, None)
                     if ws.store is not None:
@@ -2650,6 +3228,17 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 eff_party = str(manual_entry.get("party_name") or "").strip().upper()
                 if apply_all_raw and raw_party and eff_party and raw_party != eff_party:
                     _apply_safe_alias_mapping(ws, [raw_party], eff_party)
+                    raw_match_ids = {
+                        t.txn_id for t in all_txns if str(t.raw_party or "").strip().upper() == raw_party
+                    }
+                    if raw_match_ids:
+                        for st in ws.statements:
+                            for raw in st.transactions:
+                                if raw.txn_id in raw_match_ids:
+                                    raw.assigned_party = eff_party
+                                    raw.party_locked = True
+                        if ws.store is not None:
+                            ws.store.update_txn_party_bulk(raw_match_ids, eff_party, new_category=None, lock_party=True)
                 if ws.store is not None:
                     ws.store.upsert_manual_transaction(manual_entry)
                     ws.store.set_txn_override(txn_id, None)
@@ -2713,6 +3302,36 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             eff_party = ov_entry["party_name"]
             if apply_all_raw and raw_party and eff_party and raw_party != eff_party:
                 _apply_safe_alias_mapping(ws, [raw_party], eff_party)
+                raw_match_ids = {
+                    t.txn_id for t in all_txns if str(t.raw_party or "").strip().upper() == raw_party
+                }
+                if raw_match_ids:
+                    for st in ws.statements:
+                        for raw in st.transactions:
+                            if raw.txn_id in raw_match_ids:
+                                raw.assigned_party = eff_party
+                                raw.party_locked = True
+                    if ws.store is not None:
+                        ws.store.update_txn_party_bulk(raw_match_ids, eff_party, new_category=None, lock_party=True)
+
+            # Persist explicit frozen category / party onto raw_transactions as well
+            if has_group and entity_group:
+                eg_u = entity_group.upper()
+                for st in ws.statements:
+                    for raw in st.transactions:
+                        if raw.txn_id == txn_id:
+                            raw.assigned_category = eg_u
+                            raw.category_locked = True
+                if ws.store is not None:
+                    ws.store.update_txn_category_bulk([txn_id], eg_u, lock=True)
+            if has_party and party_name:
+                for st in ws.statements:
+                    for raw in st.transactions:
+                        if raw.txn_id == txn_id:
+                            raw.assigned_party = party_name
+                            raw.party_locked = True
+                if ws.store is not None:
+                    ws.store.update_txn_party_bulk([txn_id], party_name, new_category=None, lock_party=True)
 
             ws.state.setdefault("txn_overrides", {})[txn_id] = ov_entry
             if ws.store is not None:
@@ -2820,7 +3439,6 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             if ws.store is not None:
                 ws.store.upsert_manual_transaction(entry)
             ws.invalidate_cache(full=True)
-            ws.run_auto_merge_90()
 
             res: dict = {"ok": True, "txn_id": txn_id}
             if include_state:
@@ -2863,15 +3481,45 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 acct_map = dict(ws.profile.get("account_home_branches") or {})
                 acct_map[acct_no] = branch
                 ws.profile = ws.cm.update_client(ws.client_id, {"account_home_branches": acct_map})
-                ws.invalidate_cache(full=False)
             else:
                 ws.state["home_branch"] = branch
                 if ws.store is not None:
                     ws.store.set_setting("home_branch", branch)
                 if ws.client_id:
                     ws.profile = ws.cm.update_client(ws.client_id, {"default_home_branch": branch})
-                ws.invalidate_cache(full=False)
-        return {"ok": True, "home_branch": branch}
+
+            # Explicitly update unlocked Cash Deposit rows for affected account(s)
+            default_home = (ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG").upper()
+            acct_homes = ws.profile.get("account_home_branches") or {}
+            holder_aliases = ws._get_holder_aliases()
+            known_accounts = {s.metadata.account_no for s in ws.statements if s.metadata.account_no}
+            updates: list[tuple[str, str]] = []
+            for st in ws.statements:
+                eff_meta = ws._effective_metadata(st)
+                if acct_no and eff_meta.account_no != acct_no and st.metadata.account_no != acct_no:
+                    continue
+                eff_home = acct_homes.get(eff_meta.account_no) or default_home
+                for raw in st.transactions:
+                    if raw.category_locked:
+                        continue
+                    cur_cat = str(raw.assigned_category or "").strip().upper()
+                    if cur_cat not in ("CASH_HOME_BRANCH", "CASH_OTHER_BRANCH"):
+                        continue
+                    c = classify_transaction(
+                        raw,
+                        home_branch=eff_home,
+                        account_holder=holder_aliases,
+                        known_accounts=known_accounts,
+                    )
+                    if c.channel == "CASH DEPOSIT" and c.cash_branch:
+                        new_cat = "CASH_HOME_BRANCH" if _is_home_branch(c.cash_branch, eff_home) else "CASH_OTHER_BRANCH"
+                        if new_cat != cur_cat:
+                            raw.assigned_category = new_cat
+                            updates.append((raw.txn_id, new_cat))
+            if updates and ws.store is not None:
+                ws.store.update_cash_deposit_home_branch_categories(updates)
+            ws.invalidate_cache(full=True)
+        return {"ok": True, "home_branch": branch, "updated_cash_rows": len(updates)}
 
     @app.post("/api/settings/dedup")
     def api_toggle_dedup():
@@ -2884,8 +3532,24 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             if ws.store is not None:
                 ws.store.set_setting("deduplicate_overlaps", "1" if enabled else "0")
             ws.invalidate_cache(full=True)
-            ws.run_auto_merge_90()
             res: dict = {"ok": True, "deduplicate_overlaps": enabled}
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
+    @app.post("/api/settings/auto-merge")
+    def api_toggle_auto_merge():
+        data = request.json or {}
+        enabled = bool(data.get("enabled", True))
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+        with ws.lock:
+            ws.state["auto_merge_on_import"] = enabled
+            if ws.store is not None:
+                ws.store.set_setting("auto_merge_on_import", "1" if enabled else "0")
+            ws._suggestions_cache = None
+            res: dict = {"ok": True, "auto_merge_on_import": enabled}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
             response.content_type = "application/json; charset=utf-8"
@@ -2971,11 +3635,11 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 if ws.store is not None:
                     ws.store.set_setting("statement_modes", json.dumps(modes, ensure_ascii=False))
 
+            ws._freeze_statement_initial_assignments(parsed)
             if ws.store is not None:
-                ws.store.upsert_statement(parsed, "MANUAL", 0, 0, "MANUAL")
+                ws.store.upsert_statement(parsed, "MANUAL", 0, 0, "MANUAL", auto_merged_at="MANUAL")
             ws.statements.append(parsed)
             ws.invalidate_cache(full=True)
-            ws.run_auto_merge_90()
 
             res: dict = {"ok": True, "source_file": src}
             if include_state:
@@ -3006,6 +3670,12 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
             if new_name != old_name and any(s.metadata.source_file == new_name for s in ws.statements):
                 return HTTPResponse(status=409, body=json.dumps({"error": f"A statement named '{new_name}' already exists"}))
+
+            prev_assignments = {
+                r.txn_id: (r.assigned_category, r.assigned_party, r.category_locked, r.party_locked)
+                for r in existing.transactions
+                if r.assigned_category or r.assigned_party
+            }
 
             if new_name != old_name:
                 if ws.store is not None:
@@ -3042,15 +3712,19 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     "account_type": str(prev_cfg.get("account_type") or ""),
                 }
             ws.state["statement_modes"] = modes
+            ws._freeze_statement_initial_assignments(parsed)
+            for raw in parsed.transactions:
+                prev = prev_assignments.get(raw.txn_id)
+                if prev is not None:
+                    raw.assigned_category, raw.assigned_party, raw.category_locked, raw.party_locked = prev
             if ws.store is not None:
                 ws.store.set_setting("statement_modes", json.dumps(modes, ensure_ascii=False))
-                ws.store.upsert_statement(parsed, "MANUAL", 0, 0, "MANUAL")
+                ws.store.upsert_statement(parsed, "MANUAL", 0, 0, "MANUAL", auto_merged_at="MANUAL")
 
             ws.statements = [
                 s for s in ws.statements if s.metadata.source_file not in (old_name, new_name)
             ] + [parsed]
             ws.invalidate_cache(full=True)
-            ws.run_auto_merge_90()
 
             res: dict = {"ok": True, "source_file": new_name}
             if include_state:

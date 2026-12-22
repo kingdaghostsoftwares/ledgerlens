@@ -23,6 +23,7 @@ DEFAULT_STATE = {
     "statement_opening_overrides": {},
     "statement_modes": {},
     "deduplicate_overlaps": True,
+    "auto_merge_on_import": True,
     "categories": {},
     "party_categories": {},
 }
@@ -45,6 +46,7 @@ def load_workspace_state(state_path: str | Path) -> dict:
             "statement_opening_overrides": {},
             "statement_modes": {},
             "deduplicate_overlaps": True,
+            "auto_merge_on_import": True,
             "categories": {},
             "party_categories": {},
         }
@@ -60,6 +62,7 @@ def load_workspace_state(state_path: str | Path) -> dict:
         merged["statement_opening_overrides"] = dict(merged.get("statement_opening_overrides") or {})
         merged["statement_modes"] = dict(merged.get("statement_modes") or {})
         merged["deduplicate_overlaps"] = bool(merged.get("deduplicate_overlaps", True))
+        merged["auto_merge_on_import"] = bool(merged.get("auto_merge_on_import", True))
         merged["categories"] = dict(merged.get("categories") or {})
         merged["party_categories"] = dict(merged.get("party_categories") or {})
         return merged
@@ -382,7 +385,23 @@ def apply_workspace_rules(
     }
 
     for t in txns:
-        # Dynamic re-evaluation of Home vs Other Branch for cash deposits (per account if configured)
+        if getattr(t, "is_frozen", False):
+            # Frozen rows keep their persisted (assigned_party, assigned_category).
+            # Only explicit per-transaction overrides apply (never implicit party_categories/aliases/home_branch).
+            ov = overrides.get(t.txn_id)
+            if ov:
+                t.is_manually_edited = True
+                if ov.get("particulars"):
+                    t.particulars = str(ov["particulars"]).strip()
+                if ov.get("party_name"):
+                    t.party_name = str(ov["party_name"]).strip().upper()
+                if ov.get("entity_group"):
+                    t.entity_group = str(ov["entity_group"]).strip().upper()
+                if "remark" in ov:
+                    t.remark = str(ov["remark"] or "")
+            continue
+
+        # Dynamic re-evaluation of Home vs Other Branch for cash deposits (legacy/non-frozen rows)
         if t.channel == "CASH DEPOSIT" and t.cash_branch:
             eff_home = acct_branches.get(t.account_no, default_home)
             if _is_home_branch(t.cash_branch, eff_home):
@@ -398,7 +417,7 @@ def apply_workspace_rules(
         else:
             t.party_name = resolve_alias(t.raw_party, aliases)
 
-        # Apply persistent party-level category rule (auto < party_categories < txn_override)
+        # Apply persistent party-level category rule (legacy/non-frozen rows)
         pcat = party_categories.get(t.party_name)
         if pcat:
             t.entity_group = str(pcat).strip().upper()
@@ -411,10 +430,6 @@ def apply_workspace_rules(
                 t.particulars = str(ov["particulars"]).strip()
             if ov.get("party_name"):
                 t.party_name = str(ov["party_name"]).strip().upper()
-                if not ov.get("entity_group"):
-                    ov_pcat = party_categories.get(t.party_name)
-                    if ov_pcat:
-                        t.entity_group = str(ov_pcat).strip().upper()
             if ov.get("entity_group"):
                 t.entity_group = str(ov["entity_group"]).strip().upper()
             if "remark" in ov:
@@ -690,6 +705,177 @@ def auto_merge_suggestions(
         all_changed.update(changed)
 
     return all_changed
+
+
+def auto_merge_for_new_statement(
+    new_txns: list[CleanedTransaction],
+    existing_txns: list[CleanedTransaction],
+    state: dict,
+    min_score: int = 90,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Auto-merge ONLY unlocked rows from a newly imported statement (same category only).
+
+    Pass 1: Snap new-statement party names onto existing party names as read-only anchors
+            (new -> existing only; existing statements are NEVER modified).
+    Pass 2: Cluster and merge >= min_score duplicates strictly among remaining new-statement names.
+
+    Returns (txn_party_map, safe_aliases) where:
+    - txn_party_map maps {txn_id: canonical_party_name} for affected rows in new_txns.
+    - safe_aliases maps {raw_party: canonical_party_name} for Undo/Rules visibility,
+      excluding any raw_party that exists as an active party in existing_txns.
+    """
+    if not new_txns:
+        return {}, {}
+
+    dismissed = {tuple(sorted(pair)) for pair in (state.get("dismissed_suggestions") or [])}
+    overrides = state.get("txn_overrides") or {}
+    merge_groups = sorted(set(get_party_tally_groups(state)) | {"THIRD_PARTY", "SELF_OWN"})
+
+    existing_active_names: set[str] = {
+        str(t.party_name or "").strip().upper()
+        for t in existing_txns
+        if str(t.party_name or "").strip()
+    }
+
+    txn_party_map: dict[str, str] = {}
+    safe_aliases: dict[str, str] = {}
+
+    for group in merge_groups:
+        # Read-only anchor counts from existing statements in the SAME category
+        anchor_counts: dict[str, int] = {}
+        for t in existing_txns:
+            if t.entity_group == group and t.party_name:
+                p_u = str(t.party_name).strip().upper()
+                if p_u:
+                    anchor_counts[p_u] = anchor_counts.get(p_u, 0) + 1
+
+        # Unlocked new-statement candidate rows in this category
+        cand_rows = [
+            t
+            for t in new_txns
+            if t.entity_group == group
+            and t.party_name
+            and not getattr(t, "party_locked", False)
+            and t.txn_id not in overrides
+        ]
+        if not cand_rows:
+            continue
+
+        new_counts: dict[str, int] = {}
+        for t in cand_rows:
+            p_u = str(t.party_name).strip().upper()
+            new_counts[p_u] = new_counts.get(p_u, 0) + 1
+
+        # Pass 1: Snap new-statement names onto matching existing anchors (read-only)
+        snapped: dict[str, str] = {}
+        anchor_names = sorted(anchor_counts.keys())
+        anchor_stripped = [_strip_alnum(n) for n in anchor_names]
+        anchor_cores = [_core_party_key(n) for n in anchor_names]
+
+        if anchor_names:
+            for nm in sorted(new_counts.keys()):
+                if nm in anchor_counts:
+                    continue
+                s_nm = _strip_alnum(nm)
+                if not s_nm:
+                    continue
+                c_nm = _core_party_key(nm)
+                best: tuple[int, int, int, str] | None = None
+                for idx, anch in enumerate(anchor_names):
+                    if tuple(sorted((nm, anch))) in dismissed:
+                        continue
+                    s_anch = anchor_stripped[idx]
+                    if not s_anch:
+                        continue
+                    sc, _ = _score_name_pair(nm, anch, s_nm, s_anch, None, c_nm, anchor_cores[idx])
+                    if sc >= min_score:
+                        rank = (sc, anchor_counts[anch], len(anch), anch)
+                        if best is None or rank > best:
+                            best = rank
+                if best is not None:
+                    snapped[nm] = best[3]
+
+        # Pass 2: Merge >= min_score duplicates strictly within the remaining new-statement names
+        remaining_names = sorted(nm for nm in new_counts if nm not in snapped and nm not in anchor_counts)
+        within_map: dict[str, str] = {}
+        n = len(remaining_names)
+        if n >= 2:
+            stripped = [_strip_alnum(name) for name in remaining_names]
+            cores = [_core_party_key(name) for name in remaining_names]
+            pairs: list[tuple[str, str]] = []
+            if n <= 250:
+                mat = process.cdist(remaining_names, remaining_names, scorer=fuzz.token_sort_ratio, score_cutoff=max(84, min_score))
+                for i in range(n):
+                    sa = stripped[i]
+                    if not sa:
+                        continue
+                    for j in range(i + 1, n):
+                        sb = stripped[j]
+                        if not sb:
+                            continue
+                        a, b = remaining_names[i], remaining_names[j]
+                        if tuple(sorted((a, b))) in dismissed:
+                            continue
+                        pre_sc = int(mat[i][j])
+                        sc, _ = _score_name_pair(
+                            a, b, sa, sb, pre_sc if pre_sc >= 84 else None, cores[i], cores[j]
+                        )
+                        if sc >= min_score:
+                            pairs.append((a, b))
+            else:
+                buckets: dict[str, list[int]] = defaultdict(list)
+                for idx, name in enumerate(remaining_names):
+                    s = stripped[idx]
+                    if not s:
+                        continue
+                    buckets[f"E:{s}"].append(idx)
+                    ck, _ = cores[idx]
+                    if len(ck) >= 4:
+                        buckets[f"C:{ck}"].append(idx)
+                    if len(s) >= 6:
+                        buckets[f"P:{s[:6]}"].append(idx)
+                    for tok in name.upper().split():
+                        tc = re.sub(r"[^A-Z0-9]", "", tok)
+                        if len(tc) >= 3:
+                            buckets[f"T:{tc[:3]}"].append(idx)
+                seen_pairs: set[tuple[int, int]] = set()
+                for grp_idxs in buckets.values():
+                    if len(grp_idxs) < 2 or len(grp_idxs) > 80:
+                        continue
+                    for k1 in range(len(grp_idxs)):
+                        for k2 in range(k1 + 1, len(grp_idxs)):
+                            p = (grp_idxs[k1], grp_idxs[k2]) if grp_idxs[k1] < grp_idxs[k2] else (grp_idxs[k2], grp_idxs[k1])
+                            if p in seen_pairs:
+                                continue
+                            seen_pairs.add(p)
+                            a, b = remaining_names[p[0]], remaining_names[p[1]]
+                            if tuple(sorted((a, b))) in dismissed:
+                                continue
+                            sc, _ = _score_name_pair(a, b, stripped[p[0]], stripped[p[1]], None, cores[p[0]], cores[p[1]])
+                            if sc >= min_score:
+                                pairs.append((a, b))
+            if pairs:
+                temp_aliases: dict[str, str] = {}
+                within_map = cluster_and_apply_merges(pairs, new_counts, temp_aliases)
+
+        combined_map: dict[str, str] = {}
+        combined_map.update(within_map)
+        combined_map.update(snapped)
+
+        if not combined_map:
+            continue
+
+        for t in cand_rows:
+            p_u = str(t.party_name).strip().upper()
+            target = combined_map.get(p_u)
+            if target and target != p_u:
+                txn_party_map[t.txn_id] = target
+
+        for src, can in combined_map.items():
+            if src and can and src != can and src not in existing_active_names:
+                safe_aliases[src] = can
+
+    return txn_party_map, safe_aliases
 
 
 def update_suggestions_after_merge(

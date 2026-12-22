@@ -182,6 +182,10 @@ class CleanedTransaction:
     original_particulars: str = ""
     is_manual_row: bool = False
     stmt_seq: int = 0
+    is_frozen: bool = False
+    category_locked: bool = False
+    party_locked: bool = False
+    contra_pair_label: str = ""
 
 
 def compute_fy(d: date) -> str:
