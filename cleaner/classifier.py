@@ -61,6 +61,13 @@ def make_category_code(label: str, existing_codes: set[str] | None = None) -> st
     return f"{base}_{i}"
 
 
+def _safe_int(val: object, default: int) -> int:
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
 def get_category_definitions(state: dict | None = None) -> list[dict]:
     """Return ordered list of built-in and custom category dicts merged with user edits.
 
@@ -81,7 +88,7 @@ def get_category_definitions(state: dict | None = None) -> list[dict]:
                     "color": str(ov.get("color") or DEFAULT_CATEGORY_COLORS.get(code, "#475569")),
                     "is_builtin": True,
                     "include_in_party_tally": bool(ov.get("include_in_party_tally", True)),
-                    "sort_order": int(ov.get("sort_order", idx * 10)),
+                    "sort_order": _safe_int(ov.get("sort_order"), idx * 10),
                 }
             )
         else:
@@ -113,7 +120,7 @@ def get_category_definitions(state: dict | None = None) -> list[dict]:
                     "color": str(entry.get("color") or "#4f46e5"),
                     "is_builtin": False,
                     "include_in_party_tally": bool(entry.get("include_in_party_tally", True)),
-                    "sort_order": int(entry.get("sort_order", 100 + custom_idx * 10)),
+                    "sort_order": _safe_int(entry.get("sort_order"), 100 + custom_idx * 10),
                 }
             )
             seen.add(c_up)
@@ -195,30 +202,33 @@ def compute_fy(d: date) -> str:
     return f"FY {start_year}-{end_short}"
 
 
-def _clean_spaces(text: str) -> str:
-    return re.sub(r"\s{2,}", " ", text).strip()
+def _clean_spaces(text: str | None) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
-def _is_holder_name(name: str, holder_aliases: list[str] | str) -> bool:
-    """Return True if name matches or is a truncated prefix of any client holder alias."""
-    norm_name = re.sub(r"[^A-Z0-9\s]", "", name.upper()).strip()
+def _is_holder_name(name: str | None, holder_aliases: list[str] | str | None) -> bool:
+    """Return True if name matches or is a safe word-boundary prefix of any client holder alias."""
+    norm_name = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9\s]", "", str(name or "").upper())).strip()
     if not norm_name:
         return False
     aliases = [holder_aliases] if isinstance(holder_aliases, str) else list(holder_aliases or [])
     for alias in aliases:
-        norm_holder = re.sub(r"[^A-Z0-9\s]", "", str(alias).upper()).strip()
+        norm_holder = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9\s]", "", str(alias or "").upper())).strip()
         if not norm_holder:
             continue
         if norm_name == norm_holder:
             return True
-        if len(norm_name) >= 7 and (norm_holder.startswith(norm_name) or norm_name.startswith(norm_holder)):
-            return True
+        shorter, longer = (norm_name, norm_holder) if len(norm_name) <= len(norm_holder) else (norm_holder, norm_name)
+        if len(shorter) >= 7 and longer.startswith(shorter):
+            # Allow long truncated names (>=12 chars) or word-boundary matches
+            if len(shorter) >= 12 or len(longer) == len(shorter) or longer[len(shorter)] == " ":
+                return True
     return False
 
 
-def _is_home_branch(branch: str, home_branch: str) -> bool:
-    b = re.sub(r"[^A-Z0-9]", "", branch.upper())
-    h = re.sub(r"[^A-Z0-9]", "", home_branch.upper())
+def _is_home_branch(branch: str | None, home_branch: str | None) -> bool:
+    b = re.sub(r"[^A-Z0-9]", "", str(branch or "").upper())
+    h = re.sub(r"[^A-Z0-9]", "", str(home_branch or "").upper())
     if not h:
         return False
     return b == h or h in b
@@ -247,16 +257,19 @@ def _extract_rtgs_neft_party(rest: str) -> tuple[str, str]:
     for sep in ("/", ":", "*"):
         if sep in cleaned:
             parts = [p.strip() for p in cleaned.split(sep) if p.strip()]
+            if not parts:
+                continue
             candidates = [p for p in parts if not _is_ref_or_code_token(p)]
             ref = next((p for p in parts if sum(1 for c in p if c.isdigit()) >= 6), "")
             party = candidates[0] if candidates else parts[-1]
             return party.upper(), ref
     if "-" in cleaned and not cleaned.startswith("-"):
         parts = [p.strip() for p in cleaned.split("-") if p.strip()]
-        candidates = [p for p in parts if not _is_ref_or_code_token(p)]
-        ref = next((p for p in parts if sum(1 for c in p if c.isdigit()) >= 6), "")
-        party = candidates[0] if candidates else parts[-1]
-        return party.upper(), ref
+        if parts:
+            candidates = [p for p in parts if not _is_ref_or_code_token(p)]
+            ref = next((p for p in parts if sum(1 for c in p if c.isdigit()) >= 6), "")
+            party = candidates[0] if candidates else parts[-1]
+            return party.upper(), ref
     return cleaned.upper(), ""
 
 
@@ -284,18 +297,20 @@ def _matches_known_account(acct_fragment: str, known_accounts: set[str]) -> str:
 def classify_transaction(
     raw: RawTransaction,
     home_branch: str = "SHILLONG",
-    account_holder: str | list[str] = "BRYAN KINGSLEY KHONGDEIT",
+    account_holder: str | list[str] = "",
     known_accounts: set[str] | None = None,
 ) -> CleanedTransaction:
     """Classify a RawTransaction into channel, entity_group, party, contra flag, and cash branch."""
+    home_branch = str(home_branch or "SHILLONG")
     p = _clean_spaces(raw.particulars)
     up = p.upper()
     fy = compute_fy(raw.date)
     month_key = raw.date.strftime("%Y-%m")
     month_label = raw.date.strftime("%b %Y")
 
-    holder_aliases = [account_holder] if isinstance(account_holder, str) else list(account_holder or [])
-    known_accts = set(known_accounts or set())
+    raw_holders = [account_holder] if isinstance(account_holder, str) else list(account_holder or [])
+    holder_aliases = [str(h).strip() for h in raw_holders if str(h or "").strip()]
+    known_accts = {str(a).strip() for a in (known_accounts or set()) if str(a or "").strip()}
 
     channel = "BANK TRANSFER"
     entity_group = "THIRD_PARTY"
@@ -513,12 +528,12 @@ def classify_transaction(
 
     elif (sbi_body and re.match(r"^(NEFT|RTGS)\*", sbi_up)) or re.match(r"^(NEFT|RTGS)\*", up):
         star_body = sbi_body or p
-        parts = [seg.strip() for seg in star_body.split("*") if seg.strip()]
-        channel = parts[0].upper()
+        parts = [seg.strip() for seg in star_body.split("*")]
+        channel = (parts[0] or "NEFT").upper()
         reference_no = re.sub(r"\s+", "", parts[2]) if len(parts) > 2 else ""
-        party_cand = _clean_spaces(parts[3]).upper() if len(parts) > 3 else (sbi_up or up)
+        party_cand = _clean_spaces(parts[3]).upper() if len(parts) > 3 and parts[3] else (sbi_up or up)
         raw_party = party_cand
-        if len(parts) > 4:
+        if len(parts) > 4 and parts[4]:
             sub_tag = _clean_spaces(parts[4])
         if _is_holder_name(raw_party, holder_aliases):
             entity_group = "SELF_OWN"
@@ -531,12 +546,21 @@ def classify_transaction(
             reference_no = m_utr.group(1)
         m_acct = re.search(r"(\d{9,16})\s+OF\s+(?:SHRI|SMT|MR|MS|MRS)?\.?\s*(.+)$", sbi_up or up)
         if m_acct:
+            target_acct = m_acct.group(1)
             target_name = _clean_spaces(m_acct.group(2))
-            raw_party = target_name
+            if _matches_known_account(target_acct, known_accts) or _is_holder_name(target_name, holder_aliases):
+                entity_group = "SELF_OWN"
+                is_contra = True
+                raw_party = f"OWN A/C (SBI ..{target_acct[-4:]})"
+            else:
+                raw_party = target_name
         else:
             cleaned_rtgs = re.sub(r"RTGS\s*(?:UTR\s*NO\s*[:\s]*)?[A-Z0-9]{12,}", "", sbi_up or up).strip()
             cleaned_rtgs = re.sub(r"^REMT\s+THRU\s+CHQ\s*", "", cleaned_rtgs).strip()
             raw_party = _clean_spaces(cleaned_rtgs) or f"RTGS ({reference_no or 'TRANSFER'})"
+            if _is_holder_name(raw_party, holder_aliases):
+                entity_group = "SELF_OWN"
+                is_contra = True
 
     elif (
         up.startswith("CAS CHQ XFER")
@@ -670,7 +694,7 @@ def classify_transaction(
             raw_party = _clean_spaces(m_upi.group(3)).upper()
             sub_tag = _clean_spaces(m_upi.group(4) or "")
         else:
-            sep = "/" if "/" in p else "-"
+            sep = "/" if up.startswith("UPI/") else "-"
             parts = [seg.strip() for seg in p.split(sep) if seg.strip()]
             rrn_cand = next((s for s in parts if re.match(r"^(?:RRN-)?\d{8,}$", s, re.IGNORECASE)), "")
             reference_no = rrn_cand.replace("RRN-", "").replace("rrn-", "")
@@ -695,7 +719,7 @@ def classify_transaction(
     ):
         channel = "IMPS"
         imps_body = re.sub(r"^(?:FT|MB)\s+", "", p, flags=re.IGNORECASE)
-        m_imps = re.match(r"^IMPS/([^/]+)/(\d+)/([^/]+)(?:/(.*))?$", imps_body, re.IGNORECASE)
+        m_imps = re.match(r"^IMPS/([^/]+)/(\d+)/([^/]+)(?:/([^/]+))?(?:/.*)?$", imps_body, re.IGNORECASE)
         if m_imps:
             reference_no = m_imps.group(2)
             cand3 = _clean_spaces(m_imps.group(3)).upper()
@@ -707,7 +731,7 @@ def classify_transaction(
                 raw_party = cand3
                 sub_tag = cand4
         else:
-            sep = "/" if "/" in imps_body else "-"
+            sep = "/" if imps_body.upper().startswith("IMPS/") else "-"
             parts = [seg.strip() for seg in imps_body.split(sep) if seg.strip()]
             rrn_cand = next((s for s in parts if re.match(r"^\d{8,}$", s)), "")
             reference_no = rrn_cand

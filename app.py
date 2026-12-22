@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 from socketserver import ThreadingMixIn
 import sys
 import threading
@@ -45,6 +46,7 @@ from cleaner.aggregator import (
     detect_contra_pairs,
     filter_transactions,
     find_contra_pairs,
+    find_self_transfer_candidates,
     get_filter_options,
     serialize_txn,
 )
@@ -61,6 +63,7 @@ from cleaner.classifier import (
 )
 from cleaner.dedup import analyze_overlaps_and_deduplicate
 from cleaner.normalizer import (
+    apply_saved_aliases_for_new_statement,
     apply_workspace_rules,
     auto_merge_for_new_statement,
     auto_merge_suggestions,
@@ -180,7 +183,40 @@ def _empty_state_dict(home_branch: str = "SHILLONG") -> dict:
         "deduplicate_overlaps": True,
         "auto_merge_on_import": True,
         "manual_transactions": [],
+        "categories": {},
+        "party_categories": {},
     }
+
+
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _json_error(status: int, message: str, **extra) -> HTTPResponse:
+    payload = {"error": message, **extra}
+    return HTTPResponse(
+        status=status,
+        body=json.dumps(payload, ensure_ascii=False),
+        content_type="application/json; charset=utf-8",
+    )
+
+
+def _json_body() -> dict:
+    """Safely parse request body as a JSON object dict; raises ValueError on invalid/non-dict JSON."""
+    try:
+        data = request.json
+    except Exception as exc:
+        raise ValueError("Invalid JSON request body") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("JSON request body must be an object")
+    return data
 
 
 _STATEMENT_EXTS = (".pdf", ".csv", ".xlsx", ".xlsm")
@@ -417,7 +453,6 @@ class ActiveWorkspace:
         if force_reload and cid:
             self._client_lru.pop(cid, None)
         self._pending_client_pick = False
-        self._loaded = True
         if not cid:
             self.client_id = ""
             self.invalidate_cache(full=True)
@@ -430,6 +465,7 @@ class ActiveWorkspace:
             self.vault = None
             self.store = None
             self.statements = []
+            self._loaded = True
             return
 
         if not force_reload and cid in self._client_lru:
@@ -460,6 +496,7 @@ class ActiveWorkspace:
                 self._suggestions_cache = snap.suggestions_cache
                 self._filter_options_cache = snap.filter_options_cache
                 self._client_lru.move_to_end(cid)
+                self._loaded = True
                 return
             self._client_lru.pop(cid, None)
 
@@ -478,6 +515,7 @@ class ActiveWorkspace:
         self.state = self.store.load_workspace_state(default_home_branch=default_hb)
         self.reload_statements()
         self._save_current_snapshot()
+        self._loaded = True
 
     def reload_statements(self) -> None:
         if not self.client_id or self.uploads_dir is None:
@@ -525,6 +563,9 @@ class ActiveWorkspace:
                     continue
                 rp = p.resolve()
                 if rp in seen_paths:
+                    continue
+                if p.name in seen_names:
+                    errors.append(f"{p.name}: Skipped duplicate filename in '{folder}' (already loaded from another folder)")
                     continue
                 seen_paths.add(rp)
                 seen_names.add(p.name)
@@ -1043,8 +1084,8 @@ class ActiveWorkspace:
                     source_file=st.metadata.source_file,
                     bank_name=st.metadata.bank_name,
                     account_no=st.metadata.account_no,
-                    account_type=st.metadata.account_type,
-                    account_label=st.metadata.account_label,
+                    account_type=eff_meta.account_type,
+                    account_label=eff_meta.account_label,
                 )
                 ov_m = txn_overrides.get(m_tid)
                 eff_m_part = str(ov_m.get("particulars") or "").strip() if ov_m else ""
@@ -1188,26 +1229,44 @@ class ActiveWorkspace:
             )
 
     def run_auto_merge_for_new_statement(self, source_file: str) -> int:
-        """Run >=90% auto-merge STRICTLY ONCE on unlocked rows of a newly imported statement.
+        """Apply saved manual aliases (Option A) and >=90% auto-merge STRICTLY ONCE on unlocked rows of a newly imported statement.
 
-        Existing statements are read-only anchors and are NEVER modified.
+        Existing statements are read-only anchors and are NEVER modified. Categories are NEVER modified.
         """
         if not source_file:
-            return 0
-        if not bool(self.state.get("auto_merge_on_import", True)):
-            if self.store is not None:
-                self.store.mark_statement_auto_merged(source_file, "SKIPPED")
             return 0
         if self.store is not None and self.store.get_statement_auto_merged_at(source_file):
             return 0
 
+        auto_merge_enabled = bool(self.state.get("auto_merge_on_import", True))
         txns = self.get_cleaned_transactions()
         new_txns = [t for t in txns if t.source_file == source_file]
         existing_txns = [t for t in txns if t.source_file != source_file]
         if not new_txns:
             if self.store is not None:
-                self.store.mark_statement_auto_merged(source_file)
+                self.store.mark_statement_auto_merged(source_file, None if auto_merge_enabled else "SKIPPED")
             return 0
+
+        alias_party_map = apply_saved_aliases_for_new_statement(new_txns, self.state)
+        if alias_party_map:
+            if self.store is not None:
+                self.store.update_raw_txn_party_for_statement(source_file, alias_party_map)
+            for st in self.statements:
+                if st.metadata.source_file != source_file:
+                    continue
+                for raw in st.transactions:
+                    if not raw.party_locked and raw.txn_id in alias_party_map:
+                        raw.assigned_party = alias_party_map[raw.txn_id]
+            for t in new_txns:
+                if not getattr(t, "party_locked", False) and t.txn_id in alias_party_map:
+                    t.party_name = alias_party_map[t.txn_id]
+
+        if not auto_merge_enabled:
+            if self.store is not None:
+                self.store.mark_statement_auto_merged(source_file, "SKIPPED")
+            if alias_party_map:
+                self.invalidate_cache(full=True)
+            return len(alias_party_map)
 
         txn_party_map, safe_aliases = auto_merge_for_new_statement(
             new_txns, existing_txns, self.state, min_score=90
@@ -1235,7 +1294,7 @@ class ActiveWorkspace:
             self.store.mark_statement_auto_merged(source_file)
 
         self.invalidate_cache(full=True)
-        return len(safe_aliases) or len(txn_party_map)
+        return len(safe_aliases) or len(txn_party_map) or len(alias_party_map)
 
     def promote_contra_for_new_statement(self, source_file: str) -> int:
         """Detect Contra self-transfer pairs involving a newly imported statement and promote unlocked legs."""
@@ -1254,6 +1313,7 @@ class ActiveWorkspace:
             return 0
 
         raw_by_id = {r.txn_id: r for st in self.statements for r in st.transactions}
+        ovs = self.state.get("txn_overrides") or {}
         promotions: list[tuple[str, str | None, str | None]] = []
         for wd, cr, _cid, pair_lbl in new_matches:
             pair_lbl_u = str(pair_lbl or "").strip().upper()
@@ -1261,8 +1321,11 @@ class ActiveWorkspace:
                 raw = raw_by_id.get(leg.txn_id)
                 if raw is None:
                     continue
-                new_cat = "SELF_OWN" if not raw.category_locked else None
-                new_party = pair_lbl_u if not raw.party_locked else None
+                ov = ovs.get(leg.txn_id) or {}
+                cat_locked = bool(raw.category_locked or ov.get("entity_group"))
+                party_locked = bool(raw.party_locked or ov.get("party_name"))
+                new_cat = "SELF_OWN" if not cat_locked else None
+                new_party = pair_lbl_u if not party_locked else None
                 if new_cat or new_party:
                     if new_cat:
                         raw.assigned_category = new_cat
@@ -1521,15 +1584,31 @@ def _serialize_statement(
 
 
 def _safe_upload_name(upload) -> str:
-    raw = str(getattr(upload, "raw_filename", None) or upload.filename or "statement").replace("\\", "/")
+    raw = str(getattr(upload, "raw_filename", None) or upload.filename or "").replace("\\", "/")
     name = Path(raw).name.strip()
-    return "".join(c if c not in '<>:"/\\|?*' else "_" for c in name) or "statement"
+    name = "".join(c for c in name if ord(c) >= 32)
+    name = "".join(c if c not in '<>:"/\\|?*' else "_" for c in name).strip()
+    if not name or name in (".", "..") or len(name) > 200:
+        return ""
+    if Path(name).stem.upper() in _WIN_RESERVED_NAMES:
+        name = f"file_{name}"
+    if name.startswith(("_tmp_", "_inspect_", "~$")):
+        name = f"upload_{name}"
+    return name
 
 
 def _safe_statement_name(raw_name: str) -> str:
     raw = str(raw_name or "").replace("\\", "/").strip()
-    name = Path(raw).name.strip() if raw else ""
-    return "".join(c if c not in '<>:"/\\|?*' else "_" for c in name).strip()
+    if not raw:
+        return ""
+    name = Path(raw).name.strip()
+    name = "".join(c for c in name if ord(c) >= 32)
+    name = "".join(c if c not in '<>:"/\\|?*' else "_" for c in name).strip()
+    if not name or name in (".", "..") or len(name) > 200:
+        return ""
+    if Path(name).stem.upper() in _WIN_RESERVED_NAMES:
+        return ""
+    return name
 
 
 def _parse_iso_date_to_dmy(val: str) -> str:
@@ -1763,9 +1842,11 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
             "third_party_count": 0,
             "third_party_unbalanced_count": 0,
             "has_credit_accounts": False,
+            "available_has_credit_accounts": False,
             "bank_accounts": {"account_count": 0, "txn_count": 0, "deposits": 0.0, "withdrawals": 0.0, "net": 0.0, "closing_balance": None, "closing_balance_type": "Cr"},
             "credit_accounts": {"account_count": 0, "txn_count": 0, "deposits": 0.0, "withdrawals": 0.0, "net": 0.0, "closing_balance": None, "closing_balance_type": "Dr"},
             "account_summaries": [],
+            "available_account_summaries": [],
         }
         return {
             "app_version": get_version(),
@@ -1786,6 +1867,10 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
             "filter_options": {"fys": [], "files": [], "months": [], "banks": [], "account_types": [], "accounts": [], "channels": []},
             "active_filter": params,
             "filter_description": "Select a client workspace to begin",
+            "categories": [],
+            "starter_category_presets": STARTER_CATEGORY_PRESETS,
+            "party_categories": {},
+            "party_tally_groups": [],
             "kpis": empty_kpis,
             "party_tallies": [],
             "cash_summary": empty_cash,
@@ -1807,6 +1892,7 @@ def _build_state_payload(ws: ActiveWorkspace, params: dict) -> dict:
             },
             "transactions": [],
             "transaction_total": 0,
+            "scope_transaction_total": 0,
             "mismatch_total": 0,
             "edited_total": 0,
             "suppressed_duplicate_total": 0,
@@ -2204,40 +2290,52 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/clients")
     def api_create_client():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         name = str(data.get("name") or "").strip()
         if not name:
-            return HTTPResponse(status=400, body=json.dumps({"error": "Client name is required"}))
+            return _json_error(400, "Client name is required")
         aliases_raw = data.get("holder_aliases") or []
         if isinstance(aliases_raw, str):
             aliases = [a.strip() for a in aliases_raw.split(",") if a.strip()]
+        elif isinstance(aliases_raw, list):
+            aliases = [str(a).strip() for a in aliases_raw if str(a).strip()]
         else:
-            aliases = list(aliases_raw)
+            return _json_error(400, "holder_aliases must be a list or comma-separated string")
         linked_raw = data.get("linked_folders") or []
         if isinstance(linked_raw, str):
             linked = [x.strip() for x in linked_raw.split(";") if x.strip()]
+        elif isinstance(linked_raw, list):
+            linked = [str(x).strip() for x in linked_raw if str(x).strip()]
         else:
-            linked = list(linked_raw)
+            return _json_error(400, "linked_folders must be a list or semicolon-separated string")
         with ws.lock:
-            profile = ws.cm.create_client(
-                name=name,
-                pan=str(data.get("pan") or ""),
-                gstin=str(data.get("gstin") or ""),
-                holder_aliases=aliases,
-                default_home_branch=str(data.get("default_home_branch") or "SHILLONG"),
-                linked_folders=linked,
-            )
+            try:
+                profile = ws.cm.create_client(
+                    name=name,
+                    pan=str(data.get("pan") or ""),
+                    gstin=str(data.get("gstin") or ""),
+                    holder_aliases=aliases,
+                    default_home_branch=str(data.get("default_home_branch") or "SHILLONG"),
+                    linked_folders=linked,
+                )
+            except (ValueError, TypeError) as exc:
+                return _json_error(400, str(exc))
             ws.load_active_client()
             response.content_type = "application/json; charset=utf-8"
             return json.dumps({"ok": True, "profile": profile}, ensure_ascii=False)
 
     @app.post("/api/clients/select")
     def api_select_client():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         cid = str(data.get("client_id") or "").strip()
         if not cid:
-            response.content_type = "application/json; charset=utf-8"
-            return HTTPResponse(status=400, body=json.dumps({"error": "client_id is required"}))
+            return _json_error(400, "client_id is required")
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
@@ -2247,11 +2345,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 ws.cm.set_active_client(cid)
                 ws.load_active_client()
             except ValueError as exc:
-                return HTTPResponse(
-                    status=404,
-                    content_type="application/json; charset=utf-8",
-                    body=json.dumps({"error": str(exc)}, ensure_ascii=False),
-                )
+                return _json_error(404, str(exc))
             except Exception as exc:
                 if prev_pending:
                     ws._pending_client_pick = True
@@ -2262,11 +2356,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                         ws.load_active_client()
                     except Exception:
                         pass
-                return HTTPResponse(
-                    status=500,
-                    content_type="application/json; charset=utf-8",
-                    body=json.dumps({"error": f"Failed to switch client: {exc}"}, ensure_ascii=False),
-                )
+                return _json_error(500, f"Failed to switch client: {exc}")
             res: dict = {"ok": True, "active_client_id": ws.client_id}
             if include_state:
                 res["state"] = _build_state_payload(ws, params)
@@ -2275,20 +2365,47 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.put("/api/clients/<client_id>")
     def api_update_client(client_id):
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         updates = {}
         for k in ("name", "pan", "gstin", "default_home_branch"):
             if k in data:
                 updates[k] = data[k]
         if "holder_aliases" in data:
             raw_al = data["holder_aliases"]
-            updates["holder_aliases"] = (
-                [a.strip() for a in raw_al.split(",") if a.strip()]
-                if isinstance(raw_al, str)
-                else list(raw_al or [])
-            )
+            if isinstance(raw_al, str):
+                updates["holder_aliases"] = [a.strip() for a in raw_al.split(",") if a.strip()]
+            elif isinstance(raw_al, list):
+                updates["holder_aliases"] = [str(a).strip() for a in raw_al if str(a).strip()]
+            else:
+                return _json_error(400, "holder_aliases must be a list or comma-separated string")
+        if "linked_folders" in data:
+            raw_lf = data["linked_folders"]
+            if isinstance(raw_lf, str):
+                updates["linked_folders"] = [x.strip() for x in raw_lf.split(";") if x.strip()]
+            elif isinstance(raw_lf, list):
+                updates["linked_folders"] = [str(x).strip() for x in raw_lf if str(x).strip()]
+            else:
+                return _json_error(400, "linked_folders must be a list or semicolon-separated string")
         with ws.lock:
-            profile = ws.cm.update_client(client_id, updates)
+            try:
+                profile = ws.cm.update_client(client_id, updates)
+            except ValueError as exc:
+                return _json_error(404, str(exc))
+            except TypeError as exc:
+                return _json_error(400, str(exc))
+            if "default_home_branch" in updates:
+                new_branch = str(profile.get("default_home_branch") or "").strip().upper()
+                if new_branch:
+                    try:
+                        c_store = WorkspaceStore(ws.cm.get_client_db_path(client_id))
+                        c_store.set_setting("home_branch", new_branch)
+                    except Exception:
+                        pass
+                    if client_id == ws.client_id:
+                        ws.state["home_branch"] = new_branch
             ws.evict_client_cache(client_id)
             if client_id == ws.client_id:
                 ws.load_active_client(force_reload=True)
@@ -2298,8 +2415,13 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
     @app.delete("/api/clients/<client_id>")
     def api_delete_client(client_id):
         with ws.lock:
+            try:
+                ws.cm.delete_client(client_id)
+            except ValueError as exc:
+                return _json_error(404, str(exc))
             ws.evict_client_cache(client_id)
-            ws.cm.delete_client(client_id)
+            if ws.client_id == client_id:
+                ws.client_id = ""
             ws.load_active_client(force_reload=True)
             return {"ok": True, "active_client_id": ws.client_id}
 
@@ -2469,34 +2591,61 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/upload/inspect")
     def api_upload_inspect():
-        if not ws.client_id or ws.uploads_dir is None:
-            return HTTPResponse(status=400, body=json.dumps({"error": "Create a client profile first."}))
+        with ws.lock:
+            if not ws.client_id or ws.uploads_dir is None:
+                return _json_error(400, "Create a client profile first.")
+            uploads_dir = ws.uploads_dir
+        if (request.content_length or 0) > _MAX_UPLOAD_BYTES:
+            return _json_error(413, "File exceeds maximum upload size (100 MB)")
         upload = request.files.get("file")
         if not upload:
-            return HTTPResponse(status=400, body=json.dumps({"error": "No file uploaded"}))
+            return _json_error(400, "No file uploaded")
         safe_name = _safe_upload_name(upload)
-        tmp_path = ws.uploads_dir / f"_inspect_{safe_name}"
+        ext = Path(safe_name).suffix.lower()
+        if ext not in (".csv", ".xlsx", ".xlsm"):
+            return _json_error(400, "Unsupported file type for header inspection. Upload CSV or XLSX.")
+        tmp_path = uploads_dir / f"_inspect_{uuid.uuid4().hex}{ext}"
         upload.save(str(tmp_path), overwrite=True)
         try:
+            if tmp_path.stat().st_size > _MAX_UPLOAD_BYTES:
+                return _json_error(413, "File exceeds maximum upload size (100 MB)")
             info = inspect_tabular_headers(tmp_path)
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(info, ensure_ascii=False)
+        except Exception as exc:
+            return _json_error(400, f"Failed to inspect {safe_name}: {exc}")
         finally:
-            if tmp_path.exists():
-                tmp_path.unlink()
+            tmp_path.unlink(missing_ok=True)
 
     @app.post("/api/upload")
     def api_upload():
-        if not ws.client_id or ws.uploads_dir is None:
-            return HTTPResponse(status=400, body=json.dumps({"error": "Please create or select a client profile first."}))
+        with ws.lock:
+            if not ws.client_id or ws.uploads_dir is None:
+                return _json_error(400, "Please create or select a client profile first.")
+            captured_client_id = ws.client_id
+            uploads_dir = ws.uploads_dir
+        if (request.content_length or 0) > _MAX_UPLOAD_BYTES:
+            return _json_error(413, "File exceeds maximum upload size (100 MB)")
         upload = request.files.get("file")
         if not upload:
-            return HTTPResponse(status=400, body=json.dumps({"error": "No file uploaded"}))
+            return _json_error(400, "No file uploaded")
 
         safe_name = _safe_upload_name(upload)
+        if not safe_name:
+            return _json_error(400, "Invalid upload filename")
         ext = Path(safe_name).suffix.lower()
         if ext not in (".pdf", ".csv", ".xlsx", ".xlsm"):
-            return HTTPResponse(status=400, body=json.dumps({"error": "Unsupported file type. Upload PDF, CSV, or XLSX."}))
+            return _json_error(400, "Unsupported file type. Upload PDF, CSV, or XLSX.")
+
+        mapping_raw = request.forms.get("mapping")
+        parsed_map = None
+        if mapping_raw and ext in (".csv", ".xlsx", ".xlsm"):
+            try:
+                parsed_map = json.loads(mapping_raw)
+            except Exception as exc:
+                return _json_error(400, f"Invalid column mapping JSON: {exc}")
+            if not isinstance(parsed_map, dict):
+                return _json_error(400, "Column mapping must be a JSON object")
 
         job_id = str(request.forms.get("job_id") or "").strip()
         password = str(request.forms.get("password") or "")
@@ -2504,50 +2653,51 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         force_dup = str(request.forms.get("force") or "").lower() in ("true", "1", "yes")
 
         ws.set_import_progress(job_id, "uploading", f"Receiving {safe_name}...", 10, file_name=safe_name)
-        tmp_dest = ws.uploads_dir / f"_tmp_{safe_name}"
-        upload.save(str(tmp_dest), overwrite=True)
+        tmp_dir = uploads_dir / f"_tmp_{uuid.uuid4().hex}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dest = tmp_dir / safe_name
+        try:
+            upload.save(str(tmp_dest), overwrite=True)
+            if tmp_dest.stat().st_size > _MAX_UPLOAD_BYTES:
+                ws.set_import_progress(job_id, "error", "File too large", 100, file_name=safe_name, done=True, error="File exceeds 100 MB")
+                return _json_error(413, "File exceeds maximum upload size (100 MB)")
 
-        ws.set_import_progress(job_id, "dedup", f"Checking for duplicate statement ({safe_name})...", 18, file_name=safe_name)
-        new_sha = file_sha256(tmp_dest)
-        if not force_dup:
-            dup_file = None
-            if ws.store is not None:
-                dup_file = ws.store.find_duplicate_by_sha256(new_sha, exclude_source_file=safe_name)
-            else:
-                for existing in ws.statements:
-                    ep = Path(existing.metadata.file_path)
-                    if ep.exists() and existing.metadata.source_file != safe_name and file_sha256(ep) == new_sha:
-                        dup_file = existing.metadata.source_file
-                        break
-            if dup_file:
-                tmp_dest.unlink(missing_ok=True)
-                ws.set_import_progress(job_id, "duplicate", f"Duplicate of {dup_file}", 100, file_name=safe_name, done=True)
-                response.content_type = "application/json; charset=utf-8"
-                return HTTPResponse(
-                    status=409,
-                    body=json.dumps({
-                        "duplicate": True,
-                        "existing_file": dup_file,
-                        "message": f"An identical statement is already loaded as '{dup_file}'.",
-                    }),
-                )
+            ws.set_import_progress(job_id, "dedup", f"Checking for duplicate statement ({safe_name})...", 18, file_name=safe_name)
+            new_sha = file_sha256(tmp_dest)
+            if not force_dup:
+                dup_file = None
+                with ws.lock:
+                    if ws.client_id != captured_client_id:
+                        return _json_error(409, "Active client changed during upload. Please retry.")
+                    if ws.store is not None:
+                        dup_file = ws.store.find_duplicate_by_sha256(new_sha, exclude_source_file=safe_name)
+                    else:
+                        for existing in ws.statements:
+                            ep = Path(existing.metadata.file_path)
+                            if ep.exists() and existing.metadata.source_file != safe_name and file_sha256(ep) == new_sha:
+                                dup_file = existing.metadata.source_file
+                                break
+                if dup_file:
+                    ws.set_import_progress(job_id, "duplicate", f"Duplicate of {dup_file}", 100, file_name=safe_name, done=True)
+                    return HTTPResponse(
+                        status=409,
+                        content_type="application/json; charset=utf-8",
+                        body=json.dumps({
+                            "duplicate": True,
+                            "existing_file": dup_file,
+                            "message": f"An identical statement is already loaded as '{dup_file}'.",
+                        }, ensure_ascii=False),
+                    )
 
-        dest = ws.uploads_dir / safe_name
-        tmp_dest.replace(dest)
-
-        mapping_raw = request.forms.get("mapping")
-        if mapping_raw and ext in (".csv", ".xlsx", ".xlsm"):
-            parsed_map = json.loads(mapping_raw)
+            dest = uploads_dir / safe_name
             with ws.lock:
-                ws.state.setdefault("tabular_mappings", {})[safe_name] = parsed_map
-                if ws.store is not None:
-                    ws.store.set_tabular_mapping(safe_name, parsed_map)
-
-        with ws.lock:
-            vault_pws = ws.vault.get_passwords() if ws.vault else []
-            tmap = (ws.state.get("tabular_mappings") or {}).get(safe_name)
-            mhash = _mapping_hash(tmap)
-            default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
+                if ws.client_id != captured_client_id:
+                    return _json_error(409, "Active client changed during upload. Please retry.")
+                vault_pws = ws.vault.get_passwords() if ws.vault else []
+                tmap = parsed_map if parsed_map is not None else (ws.state.get("tabular_mappings") or {}).get(safe_name)
+                mhash = _mapping_hash(tmap)
+                default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
+                ocr_cache_dir = ws.cm.ocr_cache_dir
 
             ws.set_import_progress(job_id, "parsing", f"Detecting bank layout & parsing {safe_name}...", 32, file_name=safe_name)
 
@@ -2561,106 +2711,157 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     file_name=safe_name,
                 )
 
-            set_ocr_progress_callback(_ocr_cb if job_id else None)
-            try:
-                parsed, used_pw = parse_any_statement(
-                    dest,
-                    password=password,
-                    vault_passwords=vault_pws,
-                    ocr_cache_dir=ws.cm.ocr_cache_dir,
-                    tabular_mapping=tmap,
-                    default_home_branch=default_home,
-                    is_readonly=False,
+            with ws.lock:
+                if ws.client_id != captured_client_id:
+                    return _json_error(409, "Active client changed during upload. Please retry.")
+                set_ocr_progress_callback(_ocr_cb if job_id else None)
+                try:
+                    parsed, used_pw = parse_any_statement(
+                        tmp_dest,
+                        password=password,
+                        vault_passwords=vault_pws,
+                        ocr_cache_dir=ocr_cache_dir,
+                        tabular_mapping=tmap,
+                        default_home_branch=default_home,
+                        is_readonly=False,
+                    )
+                except PasswordRequiredError:
+                    tmp_dest.replace(dest)
+                    if safe_name not in ws.locked_files:
+                        ws.locked_files.append(safe_name)
+                    msg = (
+                        f"Incorrect password for {safe_name}. Try again or skip this file."
+                        if password
+                        else f"{safe_name} is password-protected. Enter its password or skip it for now."
+                    )
+                    ws.set_import_progress(job_id, "locked", f"{safe_name} requires a password", 100, file_name=safe_name, done=True)
+                    return HTTPResponse(
+                        status=423,
+                        content_type="application/json; charset=utf-8",
+                        body=json.dumps({"password_required": True, "file_name": safe_name, "message": msg}, ensure_ascii=False),
+                    )
+                except Exception as exc:
+                    ws.set_import_progress(job_id, "error", str(exc), 100, file_name=safe_name, done=True, error=str(exc))
+                    return _json_error(400, f"Failed to parse {safe_name}: {exc}")
+                finally:
+                    set_ocr_progress_callback(None)
+
+                tmp_dest.replace(dest)
+                parsed.metadata.file_path = str(dest)
+                if parsed_map is not None:
+                    ws.state.setdefault("tabular_mappings", {})[safe_name] = parsed_map
+                    if ws.store is not None:
+                        ws.store.set_tabular_mapping(safe_name, parsed_map)
+
+                if save_pw and used_pw and ws.vault is not None:
+                    lbl = f"{parsed.metadata.account_label or safe_name}"
+                    ws.vault.save_password(lbl, used_pw)
+
+                ws.set_import_progress(
+                    job_id,
+                    "verifying",
+                    f"Saving {parsed.reconciliation.txn_count} transactions to SQLite & running 3-layer math audit...",
+                    86,
+                    file_name=safe_name,
                 )
-            except PasswordRequiredError:
-                if safe_name not in ws.locked_files:
-                    ws.locked_files.append(safe_name)
-                msg = (
-                    f"Incorrect password for {safe_name}. Try again or skip this file."
-                    if password
-                    else f"{safe_name} is password-protected. Enter its password or skip it for now."
+                auto_merged = ws.upsert_loaded_statement(parsed, new_sha, mhash)
+                if parsed.metadata.is_ocr:
+                    release_ocr_engine()
+                ws.set_import_progress(
+                    job_id,
+                    "done",
+                    f"Imported {safe_name} ({parsed.reconciliation.txn_count} transactions)",
+                    100,
+                    file_name=safe_name,
+                    done=True,
                 )
-                ws.set_import_progress(job_id, "locked", f"{safe_name} requires a password", 100, file_name=safe_name, done=True)
+                acct_homes = ws.profile.get("account_home_branches") or {}
+                excluded_set = set(ws.state.get("excluded_files") or [])
+                mode_cfg = (ws.state.get("statement_modes") or {}).get(parsed.metadata.source_file)
+                eff_meta = ws._effective_metadata(parsed)
+                eff_rec = ws._effective_reconciliations.get(parsed.metadata.source_file, parsed.reconciliation)
+                ov_info = ((ws._overlap_report or {}).get("per_file") or {}).get(parsed.metadata.source_file)
                 response.content_type = "application/json; charset=utf-8"
-                return HTTPResponse(
-                    status=423,
-                    body=json.dumps({"password_required": True, "file_name": safe_name, "message": msg}),
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "auto_merged_count": auto_merged,
+                        "contra_matched_pairs": ws._last_contra_matched_pairs,
+                        "statement": _serialize_statement(
+                            parsed,
+                            acct_homes,
+                            excluded_files=excluded_set,
+                            eff_rec=eff_rec,
+                            overlap_info=ov_info,
+                            mode_cfg=mode_cfg,
+                            eff_meta=eff_meta,
+                        ),
+                    },
+                    ensure_ascii=False,
                 )
-            except Exception as exc:
-                ws.set_import_progress(job_id, "error", str(exc), 100, file_name=safe_name, done=True, error=str(exc))
-                return HTTPResponse(status=400, body=json.dumps({"error": f"Failed to parse {safe_name}: {exc}"}))
-            finally:
-                set_ocr_progress_callback(None)
-
-            if save_pw and used_pw and ws.vault is not None:
-                lbl = f"{parsed.metadata.account_label or safe_name}"
-                ws.vault.save_password(lbl, used_pw)
-
-            ws.set_import_progress(
-                job_id,
-                "verifying",
-                f"Saving {parsed.reconciliation.txn_count} transactions to SQLite & running 3-layer math audit...",
-                86,
-                file_name=safe_name,
-            )
-            auto_merged = ws.upsert_loaded_statement(parsed, new_sha, mhash)
-            if parsed.metadata.is_ocr:
-                release_ocr_engine()
-            ws.set_import_progress(
-                job_id,
-                "done",
-                f"Imported {safe_name} ({parsed.reconciliation.txn_count} transactions)",
-                100,
-                file_name=safe_name,
-                done=True,
-            )
-            acct_homes = ws.profile.get("account_home_branches") or {}
-            eff_rec = ws._effective_reconciliations.get(parsed.metadata.source_file, parsed.reconciliation)
-            ov_info = ((ws._overlap_report or {}).get("per_file") or {}).get(parsed.metadata.source_file)
-            response.content_type = "application/json; charset=utf-8"
-            return json.dumps(
-                {
-                    "ok": True,
-                    "auto_merged_count": auto_merged,
-                    "contra_matched_pairs": ws._last_contra_matched_pairs,
-                    "statement": _serialize_statement(parsed, acct_homes, eff_rec=eff_rec, overlap_info=ov_info),
-                },
-                ensure_ascii=False,
-            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     @app.post("/api/files/unlock")
     def api_unlock_existing():
-        data = request.json or {}
-        fn = Path(str(data.get("file_name") or "")).name
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
+        fn = _safe_statement_name(str(data.get("file_name") or ""))
         password = str(data.get("password") or "")
         save_pw = bool(data.get("save_password", True))
         if not fn or not password:
-            return HTTPResponse(status=400, body=json.dumps({"error": "file_name and password required"}))
+            return _json_error(400, "file_name and password required")
 
         with ws.lock:
-            cand_paths = [Path(f) / fn for f in (ws.profile.get("linked_folders") or [])]
+            cand_paths: list[tuple[Path, bool]] = [(Path(f) / fn, True) for f in (ws.profile.get("linked_folders") or []) if f]
             if ws.uploads_dir:
-                cand_paths.append(ws.uploads_dir / fn)
-            target = next((p for p in cand_paths if p.exists()), None)
-            if not target:
-                return HTTPResponse(status=404, body=json.dumps({"error": f"File {fn} not found"}))
+                cand_paths.append((ws.uploads_dir / fn, False))
+            found = next(((p, ro) for p, ro in cand_paths if p.is_file()), None)
+            if not found:
+                return _json_error(404, f"File {fn} not found")
+            target, is_readonly = found
             try:
-                used_pw = unlock_pdf_password(target, explicit_password=password)
+                tmap = (ws.state.get("tabular_mappings") or {}).get(fn)
+                mhash = _mapping_hash(tmap)
+                default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
+                parsed, used_pw = parse_any_statement(
+                    target,
+                    password=password,
+                    vault_passwords=ws.vault.get_passwords() if ws.vault else [],
+                    ocr_cache_dir=ws.cm.ocr_cache_dir,
+                    tabular_mapping=tmap,
+                    default_home_branch=default_home,
+                    is_readonly=is_readonly,
+                )
                 if save_pw and ws.vault is not None:
                     ws.vault.save_password(fn, used_pw or password)
                 ws._clear_skipped_parse_entries(source_file=fn)
-                ws.reload_statements()
+                ws.locked_files = [x for x in ws.locked_files if x != fn]
+                ws.upsert_loaded_statement(parsed, file_sha256(target), mhash)
+                if parsed.metadata.is_ocr:
+                    release_ocr_engine()
                 return {"ok": True}
             except PasswordRequiredError as exc:
-                return HTTPResponse(status=423, body=json.dumps({"password_required": True, "file_name": fn, "message": str(exc)}))
+                return HTTPResponse(
+                    status=423,
+                    content_type="application/json; charset=utf-8",
+                    body=json.dumps({"password_required": True, "file_name": fn, "message": str(exc)}, ensure_ascii=False),
+                )
+            except Exception as exc:
+                return _json_error(400, f"Failed to unlock {fn}: {exc}")
 
     @app.post("/api/files/toggle")
     def api_toggle_file():
-        data = request.json or {}
-        fn = Path(str(data.get("file_name") or "")).name
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
+        fn = _safe_statement_name(str(data.get("file_name") or ""))
         excluded = bool(data.get("excluded", False))
         if not fn:
-            return HTTPResponse(status=400, body=json.dumps({"error": "file_name required"}))
+            return _json_error(400, "file_name required")
         with ws.lock:
             ex_list = list(ws.state.get("excluded_files") or [])
             if excluded and fn not in ex_list:
@@ -2675,19 +2876,22 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.delete("/api/files/<filename>")
     def api_delete_file(filename):
-        if not ws.uploads_dir:
-            return HTTPResponse(status=400, body=json.dumps({"error": "No active client"}))
-        safe_name = Path(urllib.parse.unquote(filename)).name
-        target = ws.uploads_dir / safe_name
+        raw_name = urllib.parse.unquote(filename)
+        safe_name = _safe_statement_name(raw_name)
+        if not safe_name:
+            return _json_error(400, "Invalid filename")
         with ws.lock:
+            if not ws.uploads_dir:
+                return _json_error(400, "No active client")
+            target = ws.uploads_dir / safe_name
             is_manual_stmt = any(
                 s.metadata.source_file == safe_name and s.metadata.parser_used == "manual_entry"
                 for s in ws.statements
             )
-            if target.exists():
+            if target.is_file() and target.resolve().parent == ws.uploads_dir.resolve():
                 target.unlink()
             elif not is_manual_stmt:
-                return HTTPResponse(status=400, body=json.dumps({"error": "Only uploaded files in this client workspace can be removed."}))
+                return _json_error(400, "Only uploaded files in this client workspace can be removed.")
             ws.remove_loaded_statement(safe_name)
         return {"ok": True}
 
@@ -2708,11 +2912,14 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
     # --- Rules, Remarks, Overrides & Settings ---
     @app.post("/api/rules/merge")
     def api_merge():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         sources = [str(s).strip().upper() for s in (data.get("sources") or []) if str(s).strip()]
         canonical = str(data.get("canonical") or "").strip().upper()
         if not sources or not canonical:
-            return HTTPResponse(status=400, body=json.dumps({"error": "sources and canonical are required"}))
+            return _json_error(400, "sources and canonical are required")
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
@@ -2722,7 +2929,21 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             )
             _apply_safe_alias_mapping(ws, sources, canonical)
             _rename_override_parties(ws, sources, canonical)
-            # Carry over party category metadata if canonical doesn't already have one
+            # Carry over party remark if canonical doesn't already have one
+            remarks = ws.state.setdefault("party_remarks", {})
+            if canonical not in remarks:
+                for src in sources:
+                    if src != canonical and src in remarks and remarks[src]:
+                        remarks[canonical] = remarks[src]
+                        if ws.store is not None:
+                            ws.store.set_party_remark(canonical, remarks[src])
+                        break
+            for src in sources:
+                if src != canonical and src in remarks:
+                    remarks.pop(src, None)
+                    if ws.store is not None:
+                        ws.store.set_party_remark(src, "")
+            # Carry over party category metadata if canonical doesn't already have one, and prune old source keys
             pcats = ws.state.setdefault("party_categories", {})
             if canonical not in pcats:
                 for src in sources:
@@ -2731,6 +2952,11 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                         if ws.store is not None:
                             ws.store.set_party_category(canonical, pcats[src])
                         break
+            for src in sources:
+                if src != canonical and src in pcats:
+                    pcats.pop(src, None)
+                    if ws.store is not None:
+                        ws.store.set_party_category(src, "")
             if ws._base_cleaned_cache is not None and ws._cleaned_cache is not None:
                 ws.apply_explicit_merge_in_place(sources, canonical, moved_ids, target_cat)
             else:
@@ -2743,7 +2969,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/rules/merge-all")
     def api_merge_all():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         min_score = _clamp_int(data.get("min_score"), 84, 50, 100)
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
@@ -2815,6 +3044,195 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(res, ensure_ascii=False)
 
+    @app.get("/api/self-transfers/candidates")
+    def api_self_transfer_candidates():
+        max_days = _clamp_int(request.query.get("max_days"), 3, 0, 15)
+        include_amount_only = str(request.query.get("include_amount_only") or "1").strip().lower() not in ("0", "false", "no")
+        only_unclassified = str(request.query.get("only_unclassified") or "0").strip().lower() in ("1", "true", "yes")
+        respect_filter = str(request.query.get("respect_filter") or "0").strip().lower() in ("1", "true", "yes")
+        search_q = str(request.query.get("search") or "").strip().lower()
+        with ws.lock:
+            all_txns = ws.get_cleaned_transactions()
+            if respect_filter:
+                params = _extract_filter_params(request.query)
+                scope_txns = filter_transactions(all_txns, **params)
+            else:
+                scope_txns = all_txns
+            cat_defs = get_category_definitions(ws.state)
+            cat_labels = {c["code"]: c["label"] for c in cat_defs}
+            result = find_self_transfer_candidates(
+                scope_txns,
+                max_days=max_days,
+                holder_aliases=ws._get_holder_aliases(),
+                include_amount_only=include_amount_only,
+                category_labels=cat_labels,
+            )
+            pairs = result["pairs"]
+            unmatched = result["unmatched_self"]
+            if only_unclassified:
+                pairs = [p for p in pairs if p["needs_review"]]
+            if search_q:
+                def _leg_matches(leg: dict) -> bool:
+                    hay = " ".join([
+                        str(leg.get("particulars") or ""),
+                        str(leg.get("reference_no") or ""),
+                        str(leg.get("party_name") or ""),
+                        str(leg.get("raw_party") or ""),
+                        str(leg.get("account_label") or ""),
+                        str(leg.get("source_file") or ""),
+                        str(leg.get("entity_group_label") or ""),
+                        str(leg.get("date_display") or ""),
+                        f"{leg.get('amount') or 0:.2f}",
+                    ]).lower()
+                    return search_q in hay
+
+                pairs = [
+                    p
+                    for p in pairs
+                    if _leg_matches(p["debit"])
+                    or _leg_matches(p["credit"])
+                    or search_q in str(p.get("match_detail") or "").lower()
+                    or search_q in str(p.get("suggested_party_name") or "").lower()
+                ]
+                unmatched = [u for u in unmatched if _leg_matches(u)]
+
+            payload = {
+                "pairs": pairs,
+                "unmatched_self": unmatched,
+                "summary": result["summary"],
+                "categories": cat_defs,
+                "default_category": "SELF_OWN",
+                "scope_mode": "filtered" if respect_filter else "all",
+                "max_days": max_days,
+                "include_amount_only": include_amount_only,
+            }
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(payload, ensure_ascii=False)
+
+    @app.post("/api/self-transfers/apply")
+    def api_self_transfer_apply():
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
+        items = data.get("items") or []
+        single_updates = data.get("single_updates") or []
+        if not isinstance(items, list) or not isinstance(single_updates, list):
+            return _json_error(400, "items and single_updates must be lists")
+        if not items and not single_updates:
+            return _json_error(400, "No updates provided")
+
+        include_state = _wants_state()
+        params = _extract_filter_params(request.query) if include_state else {}
+
+        with ws.lock:
+            valid_codes = {c["code"] for c in get_category_definitions(ws.state)}
+            raw_by_id = {r.txn_id: r for st in ws.statements for r in st.transactions}
+            manual_list = ws.state.get("manual_transactions") or []
+            manual_by_id = {m.get("txn_id"): m for m in manual_list if m.get("txn_id")}
+            ovs = ws.state.setdefault("txn_overrides", {})
+
+            # Validate all requested categories first before mutating state
+            for entry in [*items, *single_updates]:
+                if not isinstance(entry, dict):
+                    return _json_error(400, "Invalid update entry")
+                cat_u = str(entry.get("entity_group") or "").strip().upper()
+                if cat_u and cat_u not in valid_codes:
+                    return _json_error(400, f"Unknown category '{cat_u}'")
+
+            updated_rows = 0
+            skipped_locked_rows = 0
+            applied_pairs = 0
+
+            def _apply_one_leg(tid: str, party_u: str, cat_u: str, overwrite_locked: bool) -> bool:
+                nonlocal updated_rows, skipped_locked_rows
+                raw = raw_by_id.get(tid)
+                man = manual_by_id.get(tid)
+                if raw is None and man is None:
+                    return False
+                ov = ovs.get(tid)
+                did_update = False
+
+                if raw is not None:
+                    cat_locked = bool(raw.category_locked or (ov and ov.get("entity_group")))
+                    party_locked = bool(raw.party_locked or (ov and ov.get("party_name")))
+                    can_cat = bool(cat_u) and (overwrite_locked or not cat_locked)
+                    can_party = bool(party_u) and (overwrite_locked or not party_locked)
+                    if (cat_u and not can_cat) or (party_u and not can_party):
+                        skipped_locked_rows += 1
+                    if can_cat:
+                        raw.assigned_category = cat_u
+                        raw.category_locked = True
+                        if ws.store is not None:
+                            ws.store.update_txn_category_bulk([tid], cat_u, lock=True)
+                        did_update = True
+                    if can_party:
+                        raw.assigned_party = party_u
+                        raw.party_locked = True
+                        if ws.store is not None:
+                            ws.store.update_txn_party_bulk([tid], party_u, new_category=None, lock_party=True)
+                        did_update = True
+                    if ov:
+                        ov_changed = False
+                        if can_cat and ov.get("entity_group"):
+                            ov["entity_group"] = cat_u
+                            ov_changed = True
+                        if can_party and ov.get("party_name"):
+                            ov["party_name"] = party_u
+                            ov_changed = True
+                        if ov_changed and ws.store is not None:
+                            ws.store.set_txn_override(tid, ov)
+
+                elif man is not None:
+                    man_changed = False
+                    if cat_u:
+                        man["entity_group"] = cat_u
+                        man_changed = True
+                    if party_u:
+                        man["party_name"] = party_u
+                        man_changed = True
+                    if man_changed:
+                        if ws.store is not None:
+                            ws.store.upsert_manual_transaction(man)
+                        did_update = True
+
+                if did_update:
+                    updated_rows += 1
+                return did_update
+
+            for item in items:
+                d_id = str(item.get("debit_txn_id") or "").strip()
+                c_id = str(item.get("credit_txn_id") or "").strip()
+                party_u = str(item.get("party_name") or "").strip().upper()
+                cat_u = str(item.get("entity_group") or "SELF_OWN").strip().upper()
+                ow_lock = bool(item.get("overwrite_locked", False))
+                d_ok = _apply_one_leg(d_id, party_u, cat_u, ow_lock) if d_id else False
+                c_ok = _apply_one_leg(c_id, party_u, cat_u, ow_lock) if c_id else False
+                if d_ok or c_ok:
+                    applied_pairs += 1
+
+            for su in single_updates:
+                tid = str(su.get("txn_id") or "").strip()
+                party_u = str(su.get("party_name") or "").strip().upper()
+                cat_u = str(su.get("entity_group") or "").strip().upper()
+                ow_lock = bool(su.get("overwrite_locked", True))
+                if tid:
+                    _apply_one_leg(tid, party_u, cat_u, ow_lock)
+
+            if updated_rows > 0:
+                ws.invalidate_cache(full=True)
+
+            res: dict = {
+                "ok": True,
+                "applied_pairs": applied_pairs,
+                "updated_rows": updated_rows,
+                "skipped_locked_rows": skipped_locked_rows,
+            }
+            if include_state:
+                res["state"] = _build_state_payload(ws, params)
+            response.content_type = "application/json; charset=utf-8"
+            return json.dumps(res, ensure_ascii=False)
+
     @app.delete("/api/rules/alias")
     def api_delete_alias():
         raw_name = (request.query.get("raw") or "").strip().upper()
@@ -2828,7 +3246,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 dismissed = ws.state.setdefault("dismissed_suggestions", [])
                 if pair not in dismissed:
                     dismissed.append(pair)
-                # Restore frozen raw rows whose raw_party matches raw_name and were merged into old_canonical
+                # Restore frozen raw & manual rows whose raw_party matches raw_name and were merged into old_canonical
                 all_txns = ws.get_cleaned_transactions(include_duplicates=True)
                 restore_ids = {
                     t.txn_id
@@ -2842,6 +3260,11 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                             if raw.txn_id in restore_ids:
                                 raw.assigned_party = raw_name
                                 raw.party_locked = False
+                    for m in (ws.state.get("manual_transactions") or []):
+                        if m.get("txn_id") in restore_ids and str(m.get("party_name") or "").strip().upper() == old_canonical:
+                            m["party_name"] = raw_name
+                            if ws.store is not None:
+                                ws.store.upsert_manual_transaction(m)
                     ovs = ws.state.get("txn_overrides") or {}
                     for tid in restore_ids:
                         if tid in ovs and str(ovs[tid].get("party_name") or "").strip().upper() == old_canonical:
@@ -2859,7 +3282,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/rules/dismiss-suggestion")
     def api_dismiss_suggestion():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         a = str(data.get("a") or "").strip().upper()
         b = str(data.get("b") or "").strip().upper()
         include_state = _wants_state()
@@ -2884,11 +3310,14 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/party/remark")
     def api_party_remark():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         party = str(data.get("party") or "").strip().upper()
         remark = str(data.get("remark") or "").strip()
         if not party:
-            return HTTPResponse(status=400, body=json.dumps({"error": "party is required"}))
+            return _json_error(400, "party is required")
         with ws.lock:
             remarks = ws.state.setdefault("party_remarks", {})
             if remark:
@@ -2901,11 +3330,17 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/categories")
     def api_create_category():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         label = str(data.get("label") or "").strip()
         if not label:
-            return HTTPResponse(status=400, body=json.dumps({"error": "Category name is required"}))
-        color = str(data.get("color") or "#4f46e5").strip() or "#4f46e5"
+            return _json_error(400, "Category name is required")
+        color_raw = str(data.get("color") or "").strip()
+        if color_raw and not _HEX_COLOR_RE.match(color_raw):
+            return _json_error(400, "Color must be a 6-digit hex code like #4f46e5")
+        color = color_raw or "#4f46e5"
         include_in_tally = bool(data.get("include_in_party_tally", True))
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
@@ -2930,7 +3365,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             # Reject exact duplicate label
             for c in get_category_definitions(ws.state):
                 if c["label"].strip().lower() == label.lower():
-                    return HTTPResponse(status=409, body=json.dumps({"error": f"Category '{c['label']}' already exists"}))
+                    return _json_error(409, f"Category '{c['label']}' already exists")
             code = make_category_code(label, existing)
             sort_order = 100 + (len(cats) + 1) * 10
             cats[code] = {
@@ -2960,18 +3395,30 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
     @app.put("/api/categories/<code>")
     def api_update_category(code):
         code_u = str(code or "").strip().upper()
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
             all_defs = {c["code"]: c for c in get_category_definitions(ws.state)}
             if code_u not in all_defs:
-                return HTTPResponse(status=404, body=json.dumps({"error": f"Category '{code_u}' not found"}))
+                return _json_error(404, f"Category '{code_u}' not found")
             cur = all_defs[code_u]
             new_label = str(data.get("label") if "label" in data else cur["label"]).strip()
             if not new_label:
-                return HTTPResponse(status=400, body=json.dumps({"error": "Category name cannot be empty"}))
-            new_color = str(data.get("color") if "color" in data else cur["color"]).strip() or cur["color"]
+                return _json_error(400, "Category name cannot be empty")
+            for other_code, other_def in all_defs.items():
+                if other_code != code_u and other_def["label"].strip().lower() == new_label.lower():
+                    return _json_error(409, f"Category '{other_def['label']}' already exists")
+            if "color" in data:
+                color_raw = str(data.get("color") or "").strip()
+                if color_raw and not _HEX_COLOR_RE.match(color_raw):
+                    return _json_error(400, "Color must be a 6-digit hex code like #4f46e5")
+                new_color = color_raw or cur["color"]
+            else:
+                new_color = cur["color"]
             new_tally = bool(data["include_in_party_tally"]) if "include_in_party_tally" in data else bool(cur["include_in_party_tally"])
             is_builtin = bool(cur["is_builtin"])
             sort_order = int(cur.get("sort_order", 100))
@@ -3006,7 +3453,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         code_u = str(code or "").strip().upper()
         reassign_to = str(request.query.get("reassign_to") or "THIRD_PARTY").strip().upper()
         if code_u in ENTITY_GROUP_LABELS:
-            return HTTPResponse(status=400, body=json.dumps({"error": "Built-in categories cannot be deleted; you can rename them instead."}))
+            return _json_error(400, "Built-in categories cannot be deleted; you can rename them instead.")
         if reassign_to == code_u:
             reassign_to = "THIRD_PARTY"
         include_state = _wants_state()
@@ -3014,7 +3461,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         with ws.lock:
             cats = ws.state.get("categories") or {}
             if code_u not in cats:
-                return HTTPResponse(status=404, body=json.dumps({"error": f"Custom category '{code_u}' not found"}))
+                return _json_error(404, f"Custom category '{code_u}' not found")
+            valid_codes = {c["code"] for c in get_category_definitions(ws.state)} - {code_u}
+            if reassign_to not in valid_codes:
+                return _json_error(400, f"Invalid reassign_to category '{reassign_to}'")
             cats.pop(code_u, None)
 
             # Reassign in-memory party_categories, txn_overrides, manual_transactions, and raw_transactions
@@ -3044,7 +3494,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/party/category")
     def api_party_category():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         parties_in = data.get("parties")
         if isinstance(parties_in, list):
             parties = [str(p).strip().upper() for p in parties_in if str(p).strip()]
@@ -3052,14 +3505,14 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             single = str(data.get("party") or "").strip().upper()
             parties = [single] if single else []
         if not parties:
-            return HTTPResponse(status=400, body=json.dumps({"error": "party or parties is required"}))
+            return _json_error(400, "party or parties is required")
         category_code = str(data.get("category_code") or "").strip().upper()
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
             valid_codes = {c["code"] for c in get_category_definitions(ws.state)}
             if category_code and category_code not in valid_codes:
-                return HTTPResponse(status=400, body=json.dumps({"error": f"Unknown category '{category_code}'"}))
+                return _json_error(400, f"Unknown category '{category_code}'")
             pcats = ws.state.setdefault("party_categories", {})
             prev_map = {
                 p: (_dominant_party_category(ws, p) or pcats.get(p, ""))
@@ -3083,11 +3536,14 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/party/rename")
     def api_party_rename():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         old_name = str(data.get("old_name") or "").strip().upper()
         new_name = str(data.get("new_name") or "").strip().upper()
         if not old_name or not new_name:
-            return HTTPResponse(status=400, body=json.dumps({"error": "old_name and new_name are required"}))
+            return _json_error(400, "old_name and new_name are required")
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
         with ws.lock:
@@ -3096,17 +3552,23 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 _apply_safe_alias_mapping(ws, [old_name], new_name)
                 _rename_override_parties(ws, [old_name], new_name)
 
-                # Carry over remark
+                # Carry over remark and remove stale old_name remark
                 remarks = ws.state.setdefault("party_remarks", {})
-                if old_name in remarks and new_name not in remarks:
-                    remarks[new_name] = remarks[old_name]
+                if old_name in remarks:
+                    old_rem = remarks.pop(old_name)
+                    if new_name not in remarks and old_rem:
+                        remarks[new_name] = old_rem
+                        if ws.store is not None:
+                            ws.store.set_party_remark(new_name, old_rem)
                     if ws.store is not None:
-                        ws.store.set_party_remark(new_name, remarks[old_name])
+                        ws.store.set_party_remark(old_name, "")
 
-                # Carry over category metadata if canonical doesn't have one
+                # Carry over category metadata if canonical doesn't have one and always delete old_name
                 pcats = ws.state.setdefault("party_categories", {})
-                if old_name in pcats and new_name not in pcats:
-                    pcats[new_name] = pcats.pop(old_name)
+                if old_name in pcats:
+                    old_cat = pcats.pop(old_name)
+                    if new_name not in pcats:
+                        pcats[new_name] = old_cat
                     if ws.store is not None:
                         ws.store.rename_party_category_key(old_name, new_name)
 
@@ -3119,10 +3581,13 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/transaction/override")
     def api_txn_override():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         txn_id = str(data.get("txn_id") or "").strip()
         if not txn_id:
-            return HTTPResponse(status=400, body=json.dumps({"error": "txn_id is required"}))
+            return _json_error(400, "txn_id is required")
 
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
@@ -3131,6 +3596,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         with ws.lock:
             all_txns = ws.get_cleaned_transactions(include_duplicates=True)
             target_txn = next((t for t in all_txns if t.txn_id == txn_id), None)
+            manual_list = ws.state.setdefault("manual_transactions", [])
+            manual_entry = next((m for m in manual_list if m.get("txn_id") == txn_id), None)
+            if target_txn is None and manual_entry is None:
+                return _json_error(404, f"Transaction '{txn_id}' not found")
 
             if is_reset:
                 (ws.state.get("txn_overrides") or {}).pop(txn_id, None)
@@ -3141,13 +3610,23 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 acct_homes = ws.profile.get("account_home_branches") or {}
                 holder_aliases = ws._get_holder_aliases()
                 known_accounts = {s.metadata.account_no for s in ws.statements if s.metadata.account_no}
+                stmt_modes = ws.state.get("statement_modes") or {}
                 for st in ws.statements:
                     eff_meta = ws._effective_metadata(st)
                     st_home = acct_homes.get(eff_meta.account_no) or eff_meta.home_branch or default_home
+                    mode_cfg = stmt_modes.get(st.metadata.source_file) or {}
+                    swap_dr_cr = bool(mode_cfg.get("swap_dr_cr", False))
                     for raw in st.transactions:
                         if raw.txn_id == txn_id:
-                            cleaned_def = classify_transaction(
+                            raw_in = replace(
                                 raw,
+                                withdrawal=raw.deposit if swap_dr_cr else raw.withdrawal,
+                                deposit=raw.withdrawal if swap_dr_cr else raw.deposit,
+                                account_type=eff_meta.account_type,
+                                account_label=eff_meta.account_label,
+                            )
+                            cleaned_def = classify_transaction(
+                                raw_in,
                                 home_branch=st_home,
                                 account_holder=holder_aliases,
                                 known_accounts=known_accounts,
@@ -3176,39 +3655,69 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             has_group = "entity_group" in data
             has_remark = "remark" in data
             party_name = str(data.get("party_name") or "").strip().upper()
-            entity_group = str(data.get("entity_group") or "").strip()
+            entity_group = str(data.get("entity_group") or "").strip().upper()
+            if has_group and entity_group:
+                valid_codes = {c["code"] for c in get_category_definitions(ws.state)}
+                if entity_group not in valid_codes:
+                    return _json_error(400, f"Unknown category '{entity_group}'")
             remark = str(data.get("remark") or "").strip()
             apply_all_raw = bool(data.get("apply_to_all_raw", False))
             raw_party = str(data.get("raw_party") or (target_txn.raw_party if target_txn else "")).strip().upper()
 
             txn_type = str(data.get("txn_type") or "").strip().upper()
             amount_raw = data.get("amount")
+            has_recalc = "recalc_balance" in data
+            has_cascade = "cascade_balance" in data
             recalc_balance = bool(data.get("recalc_balance", False))
             cascade_balance = bool(data.get("cascade_balance", False))
 
+            def _apply_all_raw_sync(eff_party_val: str) -> None:
+                if not (apply_all_raw and raw_party and eff_party_val and raw_party != eff_party_val):
+                    return
+                _apply_safe_alias_mapping(ws, [raw_party], eff_party_val)
+                raw_match_ids = {
+                    t.txn_id for t in all_txns if str(t.raw_party or "").strip().upper() == raw_party
+                }
+                if raw_match_ids:
+                    for st in ws.statements:
+                        for raw in st.transactions:
+                            if raw.txn_id in raw_match_ids:
+                                raw.assigned_party = eff_party_val
+                                raw.party_locked = True
+                    ovs_all = ws.state.get("txn_overrides") or {}
+                    for tid in raw_match_ids:
+                        if tid in ovs_all and str(ovs_all[tid].get("party_name") or "").strip():
+                            ovs_all[tid]["party_name"] = eff_party_val
+                    for m_row in manual_list:
+                        if m_row.get("txn_id") in raw_match_ids:
+                            m_row["party_name"] = eff_party_val
+                            if ws.store is not None:
+                                ws.store.upsert_manual_transaction(m_row)
+                    if ws.store is not None:
+                        ws.store.update_txn_party_bulk(raw_match_ids, eff_party_val, new_category=None, lock_party=True)
+
             # If editing a manually added row, update its manual_transactions record directly
-            manual_list = ws.state.setdefault("manual_transactions", [])
-            manual_entry = next((m for m in manual_list if m.get("txn_id") == txn_id), None)
             if manual_entry is not None:
                 if "particulars" in data:
                     part_val = str(data.get("particulars") or "").strip()
                     if not part_val:
-                        return HTTPResponse(status=400, body=json.dumps({"error": "particulars cannot be empty"}))
+                        return _json_error(400, "particulars cannot be empty")
                     manual_entry["particulars"] = part_val
                 if data.get("date"):
                     try:
                         d_parsed = datetime.strptime(str(data["date"]).strip(), "%Y-%m-%d").date()
                         manual_entry["date"] = d_parsed.isoformat()
                     except ValueError:
-                        return HTTPResponse(status=400, body=json.dumps({"error": "Invalid date format (expected YYYY-MM-DD)"}))
+                        return _json_error(400, "Invalid date format (expected YYYY-MM-DD)")
                 if "chq_no" in data:
                     manual_entry["chq_no"] = str(data.get("chq_no") or "").strip()
-                if txn_type or (amount_raw is not None and str(amount_raw).strip() != ""):
+                has_amt_edit = bool(txn_type or (amount_raw is not None and str(amount_raw).strip() != ""))
+                if has_amt_edit:
                     if txn_type not in ("WITHDRAWAL", "DEPOSIT"):
-                        return HTTPResponse(status=400, body=json.dumps({"error": "txn_type must be WITHDRAWAL or DEPOSIT"}))
+                        return _json_error(400, "txn_type must be WITHDRAWAL or DEPOSIT")
                     amt_dec = _parse_money_input(amount_raw)
                     if amt_dec is None or amt_dec < Decimal("0.00"):
-                        return HTTPResponse(status=400, body=json.dumps({"error": "Invalid amount"}))
+                        return _json_error(400, "Invalid amount")
                     if txn_type == "DEPOSIT":
                         manual_entry["deposit"] = str(amt_dec)
                         manual_entry["withdrawal"] = "0.00"
@@ -3221,24 +3730,13 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     manual_entry["entity_group"] = entity_group
                 if has_remark:
                     manual_entry["remark"] = remark
-                if "recalc_balance" in data or txn_type or (amount_raw is not None and str(amount_raw).strip() != ""):
-                    manual_entry["recalc_balance"] = True if (recalc_balance or manual_entry.get("recalc_balance", True)) else False
-                if "cascade_balance" in data:
+                if has_recalc:
+                    manual_entry["recalc_balance"] = recalc_balance
+                elif has_amt_edit:
+                    manual_entry["recalc_balance"] = True
+                if has_cascade:
                     manual_entry["cascade_balance"] = cascade_balance
-                eff_party = str(manual_entry.get("party_name") or "").strip().upper()
-                if apply_all_raw and raw_party and eff_party and raw_party != eff_party:
-                    _apply_safe_alias_mapping(ws, [raw_party], eff_party)
-                    raw_match_ids = {
-                        t.txn_id for t in all_txns if str(t.raw_party or "").strip().upper() == raw_party
-                    }
-                    if raw_match_ids:
-                        for st in ws.statements:
-                            for raw in st.transactions:
-                                if raw.txn_id in raw_match_ids:
-                                    raw.assigned_party = eff_party
-                                    raw.party_locked = True
-                        if ws.store is not None:
-                            ws.store.update_txn_party_bulk(raw_match_ids, eff_party, new_category=None, lock_party=True)
+                _apply_all_raw_sync(str(manual_entry.get("party_name") or "").strip().upper())
                 if ws.store is not None:
                     ws.store.upsert_manual_transaction(manual_entry)
                     ws.store.set_txn_override(txn_id, None)
@@ -3253,7 +3751,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             prev_ov = (ws.state.get("txn_overrides") or {}).get(txn_id) or {}
             ov_entry: dict = {
                 "party_name": party_name if has_party else str(prev_ov.get("party_name") or "").strip().upper(),
-                "entity_group": entity_group if has_group else str(prev_ov.get("entity_group") or "").strip(),
+                "entity_group": entity_group if has_group else str(prev_ov.get("entity_group") or "").strip().upper(),
                 "remark": remark if has_remark else str(prev_ov.get("remark") or ""),
             }
             if "particulars" in data:
@@ -3264,25 +3762,35 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             elif prev_ov.get("particulars"):
                 ov_entry["particulars"] = prev_ov["particulars"]
 
-            if txn_type or (amount_raw is not None and str(amount_raw).strip() != ""):
+            has_amt_edit = bool(txn_type or (amount_raw is not None and str(amount_raw).strip() != ""))
+            if has_amt_edit:
                 if txn_type not in ("WITHDRAWAL", "DEPOSIT"):
-                    return HTTPResponse(status=400, body=json.dumps({"error": "txn_type must be WITHDRAWAL or DEPOSIT"}))
+                    return _json_error(400, "txn_type must be WITHDRAWAL or DEPOSIT")
                 amt_dec = _parse_money_input(amount_raw)
                 if amt_dec is None or amt_dec < Decimal("0.00"):
-                    return HTTPResponse(status=400, body=json.dumps({"error": "Invalid amount"}))
+                    return _json_error(400, "Invalid amount")
                 ov_entry["txn_type"] = txn_type
                 ov_entry["amount"] = str(amt_dec)
-                ov_entry["recalc_balance"] = True
-                if cascade_balance:
+                ov_entry["recalc_balance"] = recalc_balance if has_recalc else True
+                if has_cascade:
+                    if cascade_balance:
+                        ov_entry["cascade_balance"] = True
+                elif prev_ov.get("cascade_balance"):
                     ov_entry["cascade_balance"] = True
             else:
                 if prev_ov.get("txn_type"):
                     ov_entry["txn_type"] = prev_ov["txn_type"]
                 if prev_ov.get("amount"):
                     ov_entry["amount"] = prev_ov["amount"]
-                if recalc_balance or prev_ov.get("recalc_balance"):
+                if has_recalc:
+                    if recalc_balance:
+                        ov_entry["recalc_balance"] = True
+                elif prev_ov.get("recalc_balance"):
                     ov_entry["recalc_balance"] = True
-                if cascade_balance or prev_ov.get("cascade_balance"):
+                if has_cascade:
+                    if cascade_balance:
+                        ov_entry["cascade_balance"] = True
+                elif prev_ov.get("cascade_balance"):
                     ov_entry["cascade_balance"] = True
 
             if "opening_balance" in data and target_txn and target_txn.is_first_row_in_statement:
@@ -3294,36 +3802,22 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 else:
                     ob_dec = _parse_money_input(ob_raw)
                     if ob_dec is None:
-                        return HTTPResponse(status=400, body=json.dumps({"error": "Invalid opening_balance"}))
+                        return _json_error(400, "Invalid opening_balance")
                     ws.state.setdefault("statement_opening_overrides", {})[target_txn.source_file] = str(ob_dec)
                     if ws.store is not None:
                         ws.store.set_statement_opening_override(target_txn.source_file, str(ob_dec))
 
-            eff_party = ov_entry["party_name"]
-            if apply_all_raw and raw_party and eff_party and raw_party != eff_party:
-                _apply_safe_alias_mapping(ws, [raw_party], eff_party)
-                raw_match_ids = {
-                    t.txn_id for t in all_txns if str(t.raw_party or "").strip().upper() == raw_party
-                }
-                if raw_match_ids:
-                    for st in ws.statements:
-                        for raw in st.transactions:
-                            if raw.txn_id in raw_match_ids:
-                                raw.assigned_party = eff_party
-                                raw.party_locked = True
-                    if ws.store is not None:
-                        ws.store.update_txn_party_bulk(raw_match_ids, eff_party, new_category=None, lock_party=True)
+            _apply_all_raw_sync(ov_entry["party_name"])
 
             # Persist explicit frozen category / party onto raw_transactions as well
             if has_group and entity_group:
-                eg_u = entity_group.upper()
                 for st in ws.statements:
                     for raw in st.transactions:
                         if raw.txn_id == txn_id:
-                            raw.assigned_category = eg_u
+                            raw.assigned_category = entity_group
                             raw.category_locked = True
                 if ws.store is not None:
-                    ws.store.update_txn_category_bulk([txn_id], eg_u, lock=True)
+                    ws.store.update_txn_category_bulk([txn_id], entity_group, lock=True)
             if has_party and party_name:
                 for st in ws.statements:
                     for raw in st.transactions:
@@ -3380,23 +3874,26 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/transaction/add")
     def api_txn_add():
-        data = request.json or {}
-        source_file = Path(str(data.get("source_file") or "")).name
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
+        source_file = _safe_statement_name(str(data.get("source_file") or ""))
         date_raw = str(data.get("date") or "").strip()
         particulars = str(data.get("particulars") or "").strip()
         txn_type = str(data.get("txn_type") or "").strip().upper()
         amount_raw = data.get("amount")
         if not source_file or not particulars or not date_raw:
-            return HTTPResponse(status=400, body=json.dumps({"error": "source_file, date, and particulars are required"}))
+            return _json_error(400, "source_file, date, and particulars are required")
         try:
             txn_date = datetime.strptime(date_raw, "%Y-%m-%d").date()
         except ValueError:
-            return HTTPResponse(status=400, body=json.dumps({"error": "Invalid date format (expected YYYY-MM-DD)"}))
+            return _json_error(400, "Invalid date format (expected YYYY-MM-DD)")
         if txn_type not in ("WITHDRAWAL", "DEPOSIT"):
-            return HTTPResponse(status=400, body=json.dumps({"error": "txn_type must be WITHDRAWAL or DEPOSIT"}))
+            return _json_error(400, "txn_type must be WITHDRAWAL or DEPOSIT")
         amt_dec = _parse_money_input(amount_raw)
         if amt_dec is None or amt_dec < Decimal("0.00"):
-            return HTTPResponse(status=400, body=json.dumps({"error": "Invalid amount"}))
+            return _json_error(400, "Invalid amount")
 
         recalc_balance = bool(data.get("recalc_balance", True))
         bal_str: str | None = None
@@ -3404,17 +3901,22 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
         if not recalc_balance:
             bal_dec = _parse_money_input(data.get("balance"))
             if bal_dec is None:
-                return HTTPResponse(status=400, body=json.dumps({"error": "Valid balance is required when auto-calculate is off"}))
+                return _json_error(400, "Valid balance is required when auto-calculate is off")
             bal_str = str(bal_dec)
             bal_type = "Dr" if bal_dec < Decimal("0.00") else "Cr"
 
+        entity_group_u = str(data.get("entity_group") or "").strip().upper()
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
 
         with ws.lock:
+            if entity_group_u:
+                valid_codes = {c["code"] for c in get_category_definitions(ws.state)}
+                if entity_group_u not in valid_codes:
+                    return _json_error(400, f"Unknown category '{entity_group_u}'")
             target_st = next((s for s in ws.statements if s.metadata.source_file == source_file), None)
             if target_st is None:
-                return HTTPResponse(status=404, body=json.dumps({"error": f"Statement '{source_file}' not found"}))
+                return _json_error(404, f"Statement '{source_file}' not found")
 
             txn_id = f"manual_{uuid.uuid4().hex[:12]}"
             entry = {
@@ -3430,7 +3932,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 "page_no": 1,
                 "insert_after_txn_id": str(data.get("insert_after_txn_id") or "").strip(),
                 "party_name": str(data.get("party_name") or "").strip().upper(),
-                "entity_group": str(data.get("entity_group") or "").strip(),
+                "entity_group": entity_group_u,
                 "remark": str(data.get("remark") or "").strip(),
                 "recalc_balance": recalc_balance,
                 "cascade_balance": bool(data.get("cascade_balance", False)),
@@ -3471,13 +3973,18 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/settings/home-branch")
     def api_home_branch():
-        data = request.json or {}
+        try:
+            data = _json_body()
+        except ValueError as exc:
+            return _json_error(400, str(exc))
         branch = str(data.get("home_branch") or "").strip().upper()
         acct_no = str(data.get("account_no") or "").strip()
         if not branch:
-            return HTTPResponse(status=400, body=json.dumps({"error": "home_branch is required"}))
+            return _json_error(400, "home_branch is required")
         with ws.lock:
-            if acct_no and ws.client_id:
+            if not ws.client_id:
+                return _json_error(400, "No active client")
+            if acct_no:
                 acct_map = dict(ws.profile.get("account_home_branches") or {})
                 acct_map[acct_no] = branch
                 ws.profile = ws.cm.update_client(ws.client_id, {"account_home_branches": acct_map})
@@ -3485,28 +3992,41 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 ws.state["home_branch"] = branch
                 if ws.store is not None:
                     ws.store.set_setting("home_branch", branch)
-                if ws.client_id:
-                    ws.profile = ws.cm.update_client(ws.client_id, {"default_home_branch": branch})
+                ws.profile = ws.cm.update_client(ws.client_id, {"default_home_branch": branch})
 
             # Explicitly update unlocked Cash Deposit rows for affected account(s)
             default_home = (ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG").upper()
             acct_homes = ws.profile.get("account_home_branches") or {}
             holder_aliases = ws._get_holder_aliases()
             known_accounts = {s.metadata.account_no for s in ws.statements if s.metadata.account_no}
+            stmt_modes = ws.state.get("statement_modes") or {}
+            txn_overrides = ws.state.get("txn_overrides") or {}
             updates: list[tuple[str, str]] = []
             for st in ws.statements:
                 eff_meta = ws._effective_metadata(st)
                 if acct_no and eff_meta.account_no != acct_no and st.metadata.account_no != acct_no:
                     continue
                 eff_home = acct_homes.get(eff_meta.account_no) or default_home
+                mode_cfg = stmt_modes.get(st.metadata.source_file) or {}
+                swap_dr_cr = bool(mode_cfg.get("swap_dr_cr", False))
                 for raw in st.transactions:
                     if raw.category_locked:
                         continue
                     cur_cat = str(raw.assigned_category or "").strip().upper()
                     if cur_cat not in ("CASH_HOME_BRANCH", "CASH_OTHER_BRANCH"):
                         continue
-                    c = classify_transaction(
+                    ov = txn_overrides.get(raw.txn_id) or {}
+                    eff_part = str(ov.get("particulars") or "").strip()
+                    raw_in = replace(
                         raw,
+                        particulars=eff_part if (eff_part and eff_part != raw.particulars) else raw.particulars,
+                        withdrawal=raw.deposit if swap_dr_cr else raw.withdrawal,
+                        deposit=raw.withdrawal if swap_dr_cr else raw.deposit,
+                        account_type=eff_meta.account_type,
+                        account_label=eff_meta.account_label,
+                    )
+                    c = classify_transaction(
+                        raw_in,
                         home_branch=eff_home,
                         account_holder=holder_aliases,
                         known_accounts=known_accounts,
@@ -3611,22 +4131,25 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.post("/api/statement/manual")
     def api_create_manual_statement():
-        if not ws.client_id:
-            return HTTPResponse(status=400, body=json.dumps({"error": "No active client"}))
-        data = request.json or {}
-        default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
         try:
-            parsed, bal_mode = _build_manual_parsed_statement(data, default_home)
+            data = _json_body()
         except ValueError as exc:
-            return HTTPResponse(status=400, body=json.dumps({"error": str(exc)}))
-
-        src = parsed.metadata.source_file
+            return _json_error(400, str(exc))
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
 
         with ws.lock:
+            if not ws.client_id:
+                return _json_error(400, "No active client")
+            default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
+            try:
+                parsed, bal_mode = _build_manual_parsed_statement(data, default_home)
+            except ValueError as exc:
+                return _json_error(400, str(exc))
+
+            src = parsed.metadata.source_file
             if any(s.metadata.source_file == src for s in ws.statements):
-                return HTTPResponse(status=409, body=json.dumps({"error": f"A statement named '{src}' already exists"}))
+                return _json_error(409, f"A statement named '{src}' already exists")
 
             modes = dict(ws.state.get("statement_modes") or {})
             if bal_mode != "auto":
@@ -3649,30 +4172,38 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
 
     @app.put("/api/statement/manual/<source_file>")
     def api_update_manual_statement(source_file):
-        if not ws.client_id:
-            return HTTPResponse(status=400, body=json.dumps({"error": "No active client"}))
         old_name = _safe_statement_name(urllib.parse.unquote(source_file))
-        data = request.json or {}
-        default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
         try:
-            parsed, bal_mode = _build_manual_parsed_statement(data, default_home)
+            data = _json_body()
         except ValueError as exc:
-            return HTTPResponse(status=400, body=json.dumps({"error": str(exc)}))
-
-        new_name = parsed.metadata.source_file
+            return _json_error(400, str(exc))
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
 
         with ws.lock:
+            if not ws.client_id:
+                return _json_error(400, "No active client")
+            default_home = ws.state.get("home_branch") or ws.profile.get("default_home_branch") or "SHILLONG"
+            try:
+                parsed, bal_mode = _build_manual_parsed_statement(data, default_home)
+            except ValueError as exc:
+                return _json_error(400, str(exc))
+
+            new_name = parsed.metadata.source_file
             existing = next((s for s in ws.statements if s.metadata.source_file == old_name), None)
             if existing is None or existing.metadata.parser_used != "manual_entry":
-                return HTTPResponse(status=404, body=json.dumps({"error": f"Manual statement '{old_name}' not found"}))
+                return _json_error(404, f"Manual statement '{old_name}' not found")
 
             if new_name != old_name and any(s.metadata.source_file == new_name for s in ws.statements):
-                return HTTPResponse(status=409, body=json.dumps({"error": f"A statement named '{new_name}' already exists"}))
+                return _json_error(409, f"A statement named '{new_name}' already exists")
 
             prev_assignments = {
                 r.txn_id: (r.assigned_category, r.assigned_party, r.category_locked, r.party_locked)
+                for r in existing.transactions
+                if r.assigned_category or r.assigned_party
+            }
+            prev_by_row_idx = {
+                r.row_idx: (r.txn_id, r.assigned_category, r.assigned_party, r.category_locked, r.party_locked)
                 for r in existing.transactions
                 if r.assigned_category or r.assigned_party
             }
@@ -3713,10 +4244,43 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 }
             ws.state["statement_modes"] = modes
             ws._freeze_statement_initial_assignments(parsed)
+            txn_ovs = ws.state.setdefault("txn_overrides", {})
+            new_txn_ids = {r.txn_id for r in parsed.transactions}
+            old_to_new_id: dict[str, str] = {}
             for raw in parsed.transactions:
                 prev = prev_assignments.get(raw.txn_id)
                 if prev is not None:
                     raw.assigned_category, raw.assigned_party, raw.category_locked, raw.party_locked = prev
+                elif new_name != old_name:
+                    by_idx = prev_by_row_idx.get(raw.row_idx)
+                    if by_idx is not None:
+                        old_tid, p_cat, p_party, p_cl, p_pl = by_idx
+                        raw.assigned_category, raw.assigned_party, raw.category_locked, raw.party_locked = (
+                            p_cat,
+                            p_party,
+                            p_cl,
+                            p_pl,
+                        )
+                        if old_tid != raw.txn_id:
+                            old_to_new_id[old_tid] = raw.txn_id
+
+            if new_name != old_name:
+                old_ids = {r.txn_id for r in existing.transactions}
+                for old_tid, new_tid in old_to_new_id.items():
+                    if old_tid in txn_ovs:
+                        ov = txn_ovs.pop(old_tid)
+                        if new_tid not in txn_ovs:
+                            txn_ovs[new_tid] = ov
+                            if ws.store is not None:
+                                ws.store.set_txn_override(new_tid, ov)
+                        if ws.store is not None:
+                            ws.store.set_txn_override(old_tid, None)
+                for old_tid in old_ids - new_txn_ids:
+                    if old_tid in txn_ovs:
+                        txn_ovs.pop(old_tid, None)
+                        if ws.store is not None:
+                            ws.store.set_txn_override(old_tid, None)
+
             if ws.store is not None:
                 ws.store.set_setting("statement_modes", json.dumps(modes, ensure_ascii=False))
                 ws.store.upsert_statement(parsed, "MANUAL", 0, 0, "MANUAL", auto_merged_at="MANUAL")
@@ -3733,12 +4297,32 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             return json.dumps(res, ensure_ascii=False)
 
     # --- Exports (Excel, PDF, CSV) ---
+    def _safe_ascii_filename_part(text: str, fallback: str = "Report", max_len: int = 36) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "")).strip("._-")[:max_len]
+        return cleaned or fallback
+
+    def _export_balance_scope_txns(all_txns, params: dict):
+        scope_params = {
+            **params,
+            "party_mode": "ALL",
+            "search": "",
+            "exclude_self": False,
+            "exclude_categories": [],
+            "include_categories": [],
+            "amount_op": "",
+            "amount_val": "",
+            "amount_max": "",
+            "party_name": "",
+        }
+        return filter_transactions(all_txns, **scope_params)
+
     @app.get("/api/export/excel")
     def api_export_excel():
         with ws.lock:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
             filtered = filter_transactions(all_txns, **params)
+            scope_txns = _export_balance_scope_txns(all_txns, params)
             yc_all = filter_transactions(all_txns, **_non_date_filter_params(params))
             cat_labels = get_category_labels(ws.state)
             filter_desc = describe_filter(**params, category_labels=cat_labels)
@@ -3748,8 +4332,9 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 statements=ws.get_effective_statements(),
                 state=ws.state,
                 filter_desc=filter_desc,
+                balance_txns=scope_txns,
             )
-        cname = "".join(c if c.isalnum() else "_" for c in (ws.profile.get("name") or "Cleaned"))[:30]
+        cname = _safe_ascii_filename_part(ws.profile.get("name") or "Cleaned", "Cleaned", 30)
         response.content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         response.headers["Content-Disposition"] = f'attachment; filename="{cname}_Bank_Statements.xlsx"'
         return xlsx_bytes
@@ -3760,6 +4345,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
             filtered = filter_transactions(all_txns, **params)
+            scope_txns = _export_balance_scope_txns(all_txns, params)
             yc_all = filter_transactions(all_txns, **_non_date_filter_params(params))
             cat_labels = get_category_labels(ws.state)
             filter_desc = describe_filter(**params, category_labels=cat_labels)
@@ -3770,8 +4356,9 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 state=ws.state,
                 client_profile=ws.profile,
                 filter_desc=filter_desc,
+                balance_txns=scope_txns,
             )
-        cname = "".join(c if c.isalnum() else "_" for c in (ws.profile.get("name") or "Client"))[:30]
+        cname = _safe_ascii_filename_part(ws.profile.get("name") or "Client", "Report", 30)
         response.content_type = "application/pdf"
         response.headers["Content-Disposition"] = f'attachment; filename="{cname}_Reconciliation_Report.pdf"'
         return pdf_bytes
@@ -3785,6 +4372,7 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
             params = _extract_filter_params(request.query)
             all_txns = ws.get_cleaned_transactions()
             filtered = filter_transactions(all_txns, **params)
+            scope_txns = _export_balance_scope_txns(all_txns, params)
             yc_all = filter_transactions(all_txns, **_non_date_filter_params(params))
             fname, csv_bytes = export_csv_dataset(
                 dataset=dataset,
@@ -3793,9 +4381,10 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                 state=ws.state,
                 party_name=party,
                 group_by=group_by,
+                balance_txns=scope_txns,
             )
         response.content_type = "text/csv; charset=utf-8"
-        response.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+        response.headers["Content-Disposition"] = f'attachment; filename="{_safe_ascii_filename_part(fname, "export.csv", 60)}"'
         return csv_bytes
 
     @app.get("/api/export/party")
@@ -3820,19 +4409,26 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     group_by=group_by,
                 )
                 response.content_type = "text/csv; charset=utf-8"
-                response.headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+                response.headers["Content-Disposition"] = f'attachment; filename="{_safe_ascii_filename_part(fname, "party.csv", 60)}"'
                 return data_bytes
 
-            tallies = build_party_tallies(
-                filtered,
-                ws.state.get("party_remarks") or {},
-                category_labels=cat_labels,
-                party_tally_groups=tally_groups,
-            )
-            match = next((p for p in tallies if p["party_name"] == party), None)
-            if not match:
+            party_rows = [
+                t for t in filtered
+                if t.party_name.strip().upper() == party and t.entity_group in tally_groups
+            ]
+            if not party_rows:
+                party_rows = [t for t in filtered if t.party_name.strip().upper() == party]
+            if not party_rows:
                 return HTTPResponse(status=404, body="Party not found in active filter scope")
-            safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in party)[:40]
+            match = build_party_tallies(
+                party_rows,
+                ws.state.get("party_remarks") or {},
+                include_transactions=True,
+                include_period_breakdowns=True,
+                category_labels=cat_labels,
+                party_tally_groups={t.entity_group for t in party_rows},
+            )[0]
+            safe_name = _safe_ascii_filename_part(party, "Party", 40)
 
             if fmt == "pdf":
                 pdf_bytes = export_party_pdf(match, ws.profile, filter_desc=filter_desc, group_by=group_by)
@@ -3889,21 +4485,17 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
     def api_backup_inspect():
         upload = request.files.get("file")
         if upload is None:
-            return HTTPResponse(
-                status=400,
-                content_type="application/json; charset=utf-8",
-                body=json.dumps({"error": "No backup .zip file uploaded"}, ensure_ascii=False),
-            )
-        zip_bytes = upload.file.read()
+            return _json_error(400, "No backup .zip file uploaded")
+        if (request.content_length or 0) > _MAX_UPLOAD_BYTES:
+            return _json_error(413, "Backup file exceeds maximum upload size (100 MB)")
+        zip_bytes = upload.file.read(_MAX_UPLOAD_BYTES + 1)
+        if len(zip_bytes) > _MAX_UPLOAD_BYTES:
+            return _json_error(413, "Backup file exceeds maximum upload size (100 MB)")
         with ws.lock:
             try:
                 info = inspect_backup(zip_bytes, ws.cm)
-            except ValueError as exc:
-                return HTTPResponse(
-                    status=400,
-                    content_type="application/json; charset=utf-8",
-                    body=json.dumps({"error": str(exc)}, ensure_ascii=False),
-                )
+            except Exception as exc:
+                return _json_error(400, str(exc))
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(info, ensure_ascii=False)
 
@@ -3911,18 +4503,18 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
     def api_backup_import():
         upload = request.files.get("file")
         if upload is None:
-            return HTTPResponse(
-                status=400,
-                content_type="application/json; charset=utf-8",
-                body=json.dumps({"error": "No backup .zip file uploaded"}, ensure_ascii=False),
-            )
+            return _json_error(400, "No backup .zip file uploaded")
+        if (request.content_length or 0) > _MAX_UPLOAD_BYTES:
+            return _json_error(413, "Backup file exceeds maximum upload size (100 MB)")
         mode = str(request.forms.get("mode") or "overwrite_matching").strip().lower()
         target_client_id = str(request.forms.get("target_client_id") or "").strip()
         passphrase = str(request.forms.get("passphrase") or "")
         skip_vault = str(request.forms.get("skip_vault") or "").strip().lower() in ("1", "true", "yes")
         include_state = _wants_state()
         params = _extract_filter_params(request.query) if include_state else {}
-        zip_bytes = upload.file.read()
+        zip_bytes = upload.file.read(_MAX_UPLOAD_BYTES + 1)
+        if len(zip_bytes) > _MAX_UPLOAD_BYTES:
+            return _json_error(413, "Backup file exceeds maximum upload size (100 MB)")
 
         with ws.lock:
             try:
@@ -3935,22 +4527,15 @@ def create_app(ws: ActiveWorkspace) -> Bottle:
                     skip_vault=skip_vault,
                 )
                 ws.evict_client_cache()
+                ws.client_id = ""
                 ws.load_active_client(force_reload=True)
                 result["active_client_id"] = ws.client_id
                 if include_state:
                     result["state"] = _build_state_payload(ws, params)
             except ValueError as exc:
-                return HTTPResponse(
-                    status=400,
-                    content_type="application/json; charset=utf-8",
-                    body=json.dumps({"error": str(exc)}, ensure_ascii=False),
-                )
+                return _json_error(400, str(exc))
             except Exception as exc:
-                return HTTPResponse(
-                    status=500,
-                    content_type="application/json; charset=utf-8",
-                    body=json.dumps({"error": f"Failed to restore backup: {exc}"}, ensure_ascii=False),
-                )
+                return _json_error(500, f"Failed to restore backup: {exc}")
             response.content_type = "application/json; charset=utf-8"
             return json.dumps(result, ensure_ascii=False)
 

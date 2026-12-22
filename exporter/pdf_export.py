@@ -6,6 +6,7 @@ from datetime import datetime
 import io
 import os
 from pathlib import Path
+from xml.sax.saxutils import escape as _xml_escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -40,29 +41,78 @@ AMBER_FG = colors.HexColor("#92400E")
 _FONT_REG = "Helvetica"
 _FONT_BOLD = "Helvetica-Bold"
 _RUPEE_SYM = "Rs. "
+_FONTS_INITIALIZED = False
+
+_WINANSI_REPLACEMENTS = (
+    ("₹", "Rs. "),
+    ("≥", ">="),
+    ("≤", "<="),
+    ("↔", "<->"),
+    ("∞", "inf"),
+    ("—", "-"),
+    ("–", "-"),
+    ("•", "*"),
+    ("→", "->"),
+    ("←", "<-"),
+    ("“", '"'),
+    ("”", '"'),
+    ("‘", "'"),
+    ("’", "'"),
+)
 
 
 def _init_fonts() -> None:
-    global _FONT_REG, _FONT_BOLD, _RUPEE_SYM
-    if _FONT_REG != "Helvetica":
+    global _FONT_REG, _FONT_BOLD, _RUPEE_SYM, _FONTS_INITIALIZED
+    if _FONTS_INITIALIZED:
         return
+    _FONTS_INITIALIZED = True
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    reg_cand = win_fonts / "segoeui.ttf"
-    bold_cand = win_fonts / "segoeuib.ttf"
-    if reg_cand.exists() and bold_cand.exists():
-        try:
-            pdfmetrics.registerFont(TTFont("SegoeUI", str(reg_cand)))
-            pdfmetrics.registerFont(TTFont("SegoeUI-Bold", str(bold_cand)))
-            _FONT_REG = "SegoeUI"
-            _FONT_BOLD = "SegoeUI-Bold"
-            _RUPEE_SYM = "₹"
-        except Exception:
-            pass
+    candidates = [
+        ("SegoeUI", "SegoeUI-Bold", win_fonts / "segoeui.ttf", win_fonts / "segoeuib.ttf"),
+        ("DejaVuSans", "DejaVuSans-Bold", Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")),
+        ("LiberationSans", "LiberationSans-Bold", Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"), Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf")),
+        ("NotoSans", "NotoSans-Bold", Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"), Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf")),
+        ("ArialUnicode", "ArialUnicode-Bold", Path("/Library/Fonts/Arial Unicode.ttf"), Path("/Library/Fonts/Arial Unicode.ttf")),
+        ("ArialUnicode", "ArialUnicode-Bold", Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"), Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf")),
+    ]
+    for fam_reg, fam_bold, reg_cand, bold_cand in candidates:
+        if reg_cand.exists() and bold_cand.exists():
+            try:
+                pdfmetrics.registerFont(TTFont(fam_reg, str(reg_cand)))
+                if fam_bold != fam_reg:
+                    pdfmetrics.registerFont(TTFont(fam_bold, str(bold_cand)))
+                pdfmetrics.registerFontFamily(
+                    fam_reg,
+                    normal=fam_reg,
+                    bold=fam_bold,
+                    italic=fam_reg,
+                    boldItalic=fam_bold,
+                )
+                _FONT_REG = fam_reg
+                _FONT_BOLD = fam_bold
+                _RUPEE_SYM = "₹"
+                return
+            except Exception:
+                continue
+
+
+def _sanitize_pdf_text(val: object) -> str:
+    txt = "" if val is None else str(val)
+    if _FONT_REG == "Helvetica":
+        for src, dst in _WINANSI_REPLACEMENTS:
+            if src in txt:
+                txt = txt.replace(src, dst)
+        txt = txt.encode("latin-1", errors="replace").decode("latin-1")
+    return txt
+
+
+def _xml_esc(val: object) -> str:
+    return _xml_escape(_sanitize_pdf_text(val))
 
 
 def _fmt_inr(val: float | None) -> str:
     if val is None:
-        return "—"
+        return "-" if _FONT_REG == "Helvetica" else "—"
     num = float(val)
     abs_v = abs(num)
     # Indian comma formatting (e.g. 38,02,287.34)
@@ -86,7 +136,7 @@ def _fmt_inr(val: float | None) -> str:
 
 def _fmt_bal_inr(val: float | None, bal_type: str | None = None) -> str:
     if val is None:
-        return "—"
+        return "-" if _FONT_REG == "Helvetica" else "—"
     num = float(val)
     if abs(num) < 0.005:
         return _fmt_inr(0.0)
@@ -110,30 +160,45 @@ def _styles():
     }
 
 
-def _make_table(headers: list[str], rows: list[list], col_widths: list[float], right_cols: set[int], has_total_row: bool = False, st=None) -> Table:
+def _make_table(
+    headers: list[str],
+    rows: list[list],
+    col_widths: list[float],
+    right_cols: set[int],
+    has_total_row: bool = False,
+    st=None,
+    font_size: float | None = None,
+) -> Table:
     st = st or _styles()
-    data = [[Paragraph(str(h), st["th"]) for h in headers]]
+    if font_size is not None:
+        th_st = ParagraphStyle("TH_S", parent=st["th"], fontSize=font_size, leading=font_size + 1.5)
+        td_st = ParagraphStyle("TD_S", parent=st["td"], fontSize=font_size, leading=font_size + 1.5)
+        td_r_st = ParagraphStyle("TDR_S", parent=st["td_r"], fontSize=font_size, leading=font_size + 1.5)
+        td_b_st = ParagraphStyle("TDB_S", parent=st["td_b"], fontSize=font_size, leading=font_size + 1.5)
+        td_br_st = ParagraphStyle("TDBR_S", parent=st["td_br"], fontSize=font_size, leading=font_size + 1.5)
+    else:
+        th_st, td_st, td_r_st, td_b_st, td_br_st = st["th"], st["td"], st["td_r"], st["td_b"], st["td_br"]
+    data = [[Paragraph(_xml_esc(h), th_st) for h in headers]]
     for r_i, row in enumerate(rows):
         is_tot = has_total_row and r_i == len(rows) - 1
         formatted = []
         for c_i, val in enumerate(row):
             if is_tot:
-                style = st["td_br"] if c_i in right_cols else st["td_b"]
+                style = td_br_st if c_i in right_cols else td_b_st
             else:
-                style = st["td_r"] if c_i in right_cols else st["td"]
-            txt = str(val if val is not None else "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            formatted.append(Paragraph(txt, style))
+                style = td_r_st if c_i in right_cols else td_st
+            formatted.append(Paragraph(_xml_esc(val), style))
         data.append(formatted)
 
-    tbl = Table(data, colWidths=col_widths, repeatRows=1)
+    tbl = Table(data, colWidths=col_widths, repeatRows=1, splitInRow=1)
     cmds = [
         ("BACKGROUND", (0, 0), (-1, 0), NAVY),
         ("GRID", (0, 0), (-1, -1), 0.4, BORDER_CLR),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-        ("LEFTPADDING", (0, 0), (-1, -1), 5),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4 if (font_size and font_size < 7) else 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4 if (font_size and font_size < 7) else 5),
     ]
     for r_i in range(1, len(data)):
         if has_total_row and r_i == len(data) - 1:
@@ -149,7 +214,8 @@ def _add_page_footer(canvas, doc):
     canvas.saveState()
     canvas.setFont(_FONT_REG, 7.5)
     canvas.setFillColor(colors.HexColor("#64748B"))
-    canvas.drawString(12 * mm, 8 * mm, f"Generated locally (Offline) • {datetime.now().strftime('%d-%m-%Y %H:%M')}")
+    sep = "*" if _FONT_REG == "Helvetica" else "•"
+    canvas.drawString(12 * mm, 8 * mm, f"Generated locally (Offline) {sep} {datetime.now().strftime('%d-%m-%Y %H:%M')}")
     canvas.drawRightString(doc.pagesize[0] - 12 * mm, 8 * mm, f"Page {doc.page}")
     canvas.restoreState()
 
@@ -162,6 +228,7 @@ def export_full_pdf(
     client_profile: dict,
     filter_desc: str,
     out_path: str | Path | None = None,
+    balance_txns: list[CleanedTransaction] | None = None,
 ) -> bytes:
     """Generate a comprehensive Landscape A4 Reconciliation PDF Report."""
     st = _styles()
@@ -176,6 +243,7 @@ def export_full_pdf(
     )
     avail_w = landscape(A4)[0] - 24 * mm
 
+    bal_scope = balance_txns if balance_txns is not None else filtered_txns
     home_branch = (state.get("home_branch") or client_profile.get("default_home_branch") or "SHILLONG").upper()
     party_remarks = state.get("party_remarks") or {}
     from cleaner.classifier import get_category_labels, get_party_tally_groups
@@ -185,11 +253,11 @@ def export_full_pdf(
         filtered_txns, party_remarks, category_labels=cat_labels, party_tally_groups=tally_groups
     )
     cash_summary = build_cash_summary(filtered_txns, home_branch)
-    monthly_rows = build_monthly_summary(filtered_txns)
+    monthly_rows = build_monthly_summary(filtered_txns, balance_txns=bal_scope)
     yearly_comp = build_yearly_comparison(
         all_txns, party_remarks, home_branch, category_labels=cat_labels, party_tally_groups=tally_groups
     )
-    kpis = build_kpis(filtered_txns, party_tallies, cash_summary, category_labels=cat_labels)
+    kpis = build_kpis(filtered_txns, party_tallies, cash_summary, balance_txns=bal_scope, category_labels=cat_labels)
 
     client_name = client_profile.get("name") or "Client Workspace"
     meta_parts = [f"Client: {client_name}"]
@@ -200,12 +268,12 @@ def export_full_pdf(
     meta_parts.append(f"Scope: {filter_desc}")
 
     story = [
-        Paragraph("Bank Statement Cleaning &amp; Party Reconciliation Report", st["title"]),
-        Paragraph(" | ".join(meta_parts), st["sub"]),
+        Paragraph(_xml_esc("Bank Statement Cleaning & Party Reconciliation Report"), st["title"]),
+        Paragraph(_xml_esc(" | ".join(meta_parts)), st["sub"]),
     ]
 
     # 1. Statement Mathematical Verification
-    story.append(Paragraph("1. Loaded Statements &amp; 3-Layer Mathematical Verification", st["sec"]))
+    story.append(Paragraph(_xml_esc("1. Loaded Statements & 3-Layer Mathematical Verification"), st["sec"]))
     stmt_rows = []
     for s in statements:
         m, r = s.metadata, s.reconciliation
@@ -266,7 +334,7 @@ def export_full_pdf(
         story.append(Spacer(1, 6))
 
     # 2. Category Breakdown
-    story.append(Paragraph(f"2. Executive Category Breakdown ({filter_desc})", st["sec"]))
+    story.append(Paragraph(_xml_esc(f"2. Executive Category Breakdown ({filter_desc})"), st["sec"]))
     cat_rows = [
         [eb["label"], eb["count"], _fmt_inr(eb["deposits"]), _fmt_inr(eb["withdrawals"]), _fmt_inr(eb["net"])]
         for eb in kpis["entity_breakdown"]
@@ -398,19 +466,22 @@ def export_full_pdf(
     fys = yearly_comp["fys"]
     if fys:
         story.append(Spacer(1, 8))
-        story.append(Paragraph("6. Yearly Side-by-Side Cash Deposits (All Years)", st["sec"]))
+        story.append(Paragraph(_xml_esc("6. Yearly Side-by-Side Cash Deposits (All Years)"), st["sec"]))
         yc_h = ["Branch / Scope"] + [f"{fy}" for fy in fys] + ["All-Years Cash"]
         yc_r = [[cr["label"]] + [_fmt_inr(cr["by_fy"].get(fy, 0.0)) for fy in fys] + [_fmt_inr(cr["combined"])] for cr in yearly_comp["cash_rows"]]
         n_num = len(fys) + 1
-        w_each = 0.65 / n_num
+        label_frac = 0.35 if len(fys) <= 3 else (0.24 if len(fys) <= 6 else 0.18)
+        w_each = (1.0 - label_frac) / n_num
+        yc_fs = None if len(fys) <= 3 else (6.5 if len(fys) <= 6 else 5.5)
         story.append(
             _make_table(
                 yc_h,
                 yc_r,
-                [avail_w * 0.35] + [avail_w * w_each] * n_num,
+                [avail_w * label_frac] + [avail_w * w_each] * n_num,
                 set(range(1, 1 + n_num)),
                 has_total_row=True,
                 st=st,
+                font_size=yc_fs,
             )
         )
 
@@ -442,10 +513,11 @@ def export_party_pdf(
 
     party_name = party_tally["party_name"]
     client_name = client_profile.get("name") or "Client Workspace"
+    dash = "-" if _FONT_REG == "Helvetica" else "—"
     story = [
-        Paragraph(f"Party Reconciliation Statement: {party_name}", st["title"]),
+        Paragraph(_xml_esc(f"Party Reconciliation Statement: {party_name}"), st["title"]),
         Paragraph(
-            f"Client: {client_name} | Category: {party_tally['entity_group_label']} | Scope: {filter_desc}",
+            _xml_esc(f"Client: {client_name} | Category: {party_tally['entity_group_label']} | Scope: {filter_desc}"),
             st["sub"],
         ),
         _make_table(
@@ -456,7 +528,7 @@ def export_party_pdf(
                 _fmt_inr(party_tally["net_difference"]),
                 party_tally["status"],
                 party_tally["txn_count"],
-                party_tally["remark"] or "—",
+                party_tally["remark"] or dash,
             ]],
             [avail_w * w for w in (0.16, 0.16, 0.16, 0.11, 0.09, 0.32)],
             {0, 1, 2, 4},

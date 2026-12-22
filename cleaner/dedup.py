@@ -14,11 +14,30 @@ _DATE_FORMATS = ("%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%y", "%d/%m/%y", "%d
 
 
 def _norm_bank(bank_name: str) -> str:
-    return re.sub(r"\s+", " ", str(bank_name or "").strip().upper())
+    b = re.sub(r"\s+", " ", str(bank_name or "").strip().upper())
+    for key, canon in (
+        ("STATE BANK OF INDIA", "SBI"),
+        ("STATE BANK", "SBI"),
+        ("SBI", "SBI"),
+        ("SOUTH INDIAN BANK", "SIB"),
+        ("SOUTH INDIAN", "SIB"),
+        ("SIB", "SIB"),
+        ("HDFC", "HDFC"),
+        ("ICICI", "ICICI"),
+        ("IDFC", "IDFC"),
+        ("FEDERAL", "FEDERAL"),
+    ):
+        if key in b:
+            return canon
+    return b
 
 
 def _norm_acct(account_no: str) -> str:
-    return re.sub(r"[^A-Z0-9]", "", str(account_no or "").upper())
+    s = re.sub(r"[^A-Z0-9]", "", str(account_no or "").upper())
+    if not s:
+        return ""
+    stripped = s.lstrip("0")
+    return stripped or "0"
 
 
 def _normalize_particulars(text: str) -> str:
@@ -164,9 +183,9 @@ def analyze_overlaps_and_deduplicate(
                     continue
 
                 pair_windows[(hi_name, lo_name)] = (ov_start, ov_end)
-                # When spans are identical, the lower-ranked statement is the covered duplicate.
+                # Higher-ranked statement (winner) is never marked covered by a lower-ranked one.
                 lo_covered_by_hi = start_hi <= start_lo and end_hi >= end_lo
-                hi_covered_by_lo = (start_lo <= start_hi and end_lo >= end_hi) and not lo_covered_by_hi
+                hi_covered_by_lo = False
                 pair_meta_list.append((i, j, ov_start, ov_end, lo_covered_by_hi, hi_covered_by_lo))
 
         if not pair_meta_list:
@@ -248,7 +267,8 @@ def analyze_overlaps_and_deduplicate(
             per_file[hi_name]["has_overlap"] = True
             per_file[lo_name]["has_overlap"] = True
 
-            if lo_covered_by_hi:
+            lo_fully_matched = lo_covered_by_hi and (lo_rows_in_win == 0 or matched_cnt == lo_rows_in_win)
+            if lo_fully_matched:
                 lo_type = "full_covered"
                 hi_type = "covers_other"
                 per_file[lo_name]["is_fully_covered"] = True
@@ -256,14 +276,6 @@ def analyze_overlaps_and_deduplicate(
                     per_file[lo_name]["covered_by_file"] = hi_name
                 pair_type = "full"
                 covered_file = lo_name
-            elif hi_covered_by_lo:
-                lo_type = "covers_other"
-                hi_type = "full_covered"
-                per_file[hi_name]["is_fully_covered"] = True
-                if not per_file[hi_name]["covered_by_file"]:
-                    per_file[hi_name]["covered_by_file"] = lo_name
-                pair_type = "full"
-                covered_file = hi_name
             else:
                 lo_type = "partial"
                 hi_type = "partial"
@@ -278,7 +290,7 @@ def analyze_overlaps_and_deduplicate(
                     "overlap_from_iso": ov_from_iso,
                     "overlap_to_iso": ov_to_iso,
                     "overlap_type": lo_type,
-                    "is_fully_covered": lo_covered_by_hi,
+                    "is_fully_covered": lo_fully_matched,
                     "covers_other": hi_covered_by_lo,
                     "duplicate_rows_suppressed": suppressed_cnt,
                     "duplicate_rows_in_other": 0,
@@ -295,7 +307,7 @@ def analyze_overlaps_and_deduplicate(
                     "overlap_to_iso": ov_to_iso,
                     "overlap_type": hi_type,
                     "is_fully_covered": hi_covered_by_lo,
-                    "covers_other": lo_covered_by_hi,
+                    "covers_other": lo_fully_matched,
                     "duplicate_rows_suppressed": 0,
                     "duplicate_rows_in_other": suppressed_cnt,
                     "matched_rows_count": matched_cnt,

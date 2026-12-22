@@ -10,6 +10,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import time
 import uuid
 
 from cryptography.fernet import Fernet
@@ -26,38 +28,62 @@ def _dpapi_protect(raw: bytes) -> bytes:
     """Encrypt bytes using the current Windows user's DPAPI credentials."""
     if os.name != "nt":
         raise RuntimeError("DPAPI only available on Windows")
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
 
     in_buf = (ctypes.c_byte * len(raw)).from_buffer_copy(raw)
     blob_in = _DATA_BLOB(len(raw), in_buf)
     blob_out = _DATA_BLOB()
 
-    if not crypt32.CryptProtectData(ctypes.byref(blob_in), "TxnCleanerVault", None, None, None, 0x01, ctypes.byref(blob_out)):
-        raise ctypes.WinError()
+    if not crypt32.CryptProtectData(ctypes.byref(blob_in), "LedgerLensVault", None, None, None, 0x01, ctypes.byref(blob_out)):
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
-        kernel32.LocalFree(blob_out.pbData)
+        kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
 def _dpapi_unprotect(enc: bytes) -> bytes:
     """Decrypt DPAPI-protected bytes for the current Windows user."""
     if os.name != "nt":
         raise RuntimeError("DPAPI only available on Windows")
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
 
     in_buf = (ctypes.c_byte * len(enc)).from_buffer_copy(enc)
     blob_in = _DATA_BLOB(len(enc), in_buf)
     blob_out = _DATA_BLOB()
 
     if not crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0x01, ctypes.byref(blob_out)):
-        raise ctypes.WinError()
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
         return ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
-        kernel32.LocalFree(blob_out.pbData)
+        kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
 
 
 def _get_machine_username() -> str:
@@ -90,8 +116,17 @@ class PasswordVault:
         if not self.vault_path.exists():
             return {"version": 1, "protection": "", "wrapped_key": "", "salt": "", "entries": []}
         try:
-            return json.loads(self.vault_path.read_text(encoding="utf-8"))
+            data = json.loads(self.vault_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("vault.enc root is not an object")
+            return data
         except Exception:
+            try:
+                bak = self.vault_path.with_name(f"{self.vault_path.name}.corrupt.bak")
+                if not bak.exists():
+                    shutil.copy2(self.vault_path, bak)
+            except OSError:
+                pass
             return {"version": 1, "protection": "", "wrapped_key": "", "salt": "", "entries": []}
 
     def _get_or_create_fernet(self, data: dict) -> tuple[Fernet, dict]:
@@ -120,9 +155,34 @@ class PasswordVault:
 
     def _save_raw(self, data: dict) -> None:
         self.vault_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.vault_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(self.vault_path)
+        tmp = self.vault_path.with_name(f"{self.vault_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        payload = json.dumps(data, indent=2)
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            if os.name == "posix":
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, self.vault_path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05)
+            if os.name == "posix":
+                try:
+                    os.chmod(self.vault_path, 0o600)
+                except OSError:
+                    pass
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     def list_entries(self) -> list[dict]:
         """Return metadata (id, label, saved_at) ONLY — never returns plaintext passwords."""
@@ -142,7 +202,10 @@ class PasswordVault:
         entries = data.get("entries") or []
         if not entries:
             return []
-        fernet, _ = self._get_or_create_fernet(data)
+        try:
+            fernet, _ = self._get_or_create_fernet(data)
+        except Exception:
+            return []
         out: list[str] = []
         for e in entries:
             try:
@@ -159,7 +222,10 @@ class PasswordVault:
         entries = data.get("entries") or []
         if not entries:
             return []
-        fernet, _ = self._get_or_create_fernet(data)
+        try:
+            fernet, _ = self._get_or_create_fernet(data)
+        except Exception:
+            return []
         out: list[dict] = []
         for e in entries:
             try:
@@ -176,7 +242,7 @@ class PasswordVault:
                 continue
         return out
 
-    def save_password(self, label: str, password: str) -> dict:
+    def save_password(self, label: str, password: str, saved_at: str | None = None) -> dict:
         """Encrypt and persist a PDF password under the given label."""
         if not password:
             raise ValueError("Password cannot be empty")
@@ -184,23 +250,27 @@ class PasswordVault:
         fernet, data = self._get_or_create_fernet(data)
         entries = list(data.get("entries") or [])
 
+        clean_label = str(label or "").strip()
         # Deduplicate identical password if already stored
         for e in entries:
             try:
                 existing = fernet.decrypt(e["cipher"].encode("ascii")).decode("utf-8")
                 if existing == password:
-                    if label and label not in e.get("label", ""):
-                        e["label"] = f"{e['label']}, {label}".strip(", ")
-                        data["entries"] = entries
-                        self._save_raw(data)
+                    if clean_label:
+                        existing_tokens = [tok.strip() for tok in str(e.get("label") or "").split(",") if tok.strip()]
+                        if clean_label not in existing_tokens:
+                            existing_tokens.append(clean_label)
+                            e["label"] = ", ".join(existing_tokens)
+                            data["entries"] = entries
+                            self._save_raw(data)
                     return {"id": e["id"], "label": e["label"], "saved_at": e["saved_at"]}
             except Exception:
                 continue
 
         entry_id = uuid.uuid4().hex[:10]
         cipher = fernet.encrypt(password.encode("utf-8")).decode("ascii")
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        rec = {"id": entry_id, "label": label or "PDF Password", "saved_at": now_str, "cipher": cipher}
+        ts_str = saved_at or datetime.now().strftime("%Y-%m-%d %H:%M")
+        rec = {"id": entry_id, "label": clean_label or "PDF Password", "saved_at": ts_str, "cipher": cipher}
         entries.append(rec)
         data["entries"] = entries
         self._save_raw(data)

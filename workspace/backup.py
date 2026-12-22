@@ -18,13 +18,15 @@ import zipfile
 from cryptography.fernet import Fernet, InvalidToken
 
 from version import get_version
-from workspace.client_manager import ClientManager, _slugify
+from workspace.client_manager import ClientManager, _slugify, validate_client_id
 from workspace.store import SCHEMA_VERSION, WorkspaceStore
 from workspace.vault import PasswordVault
 
 BACKUP_FORMAT = "ledgerlens_backup"
 BACKUP_FORMAT_VERSION = 1
 _PBKDF2_ITERATIONS = 200_000
+_MIN_PBKDF2_ITERATIONS = 1_000
+_MAX_PBKDF2_ITERATIONS = 1_000_000
 _STATEMENT_EXTS = {".pdf", ".csv", ".xlsx", ".xlsm"}
 _MAX_ARCHIVE_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety limit
 
@@ -64,7 +66,11 @@ def _decrypt_vault_entries(raw: bytes, passphrase: str) -> list[dict]:
         envelope = json.loads(raw.decode("utf-8"))
         salt = base64.b64decode(envelope["salt"])
         iterations = int(envelope.get("iterations") or _PBKDF2_ITERATIONS)
+        if not (_MIN_PBKDF2_ITERATIONS <= iterations <= _MAX_PBKDF2_ITERATIONS):
+            raise ValueError(f"Unsupported PBKDF2 iteration count: {iterations}")
         token = envelope["cipher"].encode("ascii")
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError("Portable password vault data is invalid or corrupted") from exc
     try:
@@ -214,7 +220,7 @@ def export_backup(
         with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             for entry in selected:
                 cid = entry["id"]
-                p_path, uploads_dir, _, vault_path = cm.get_client_paths(cid)
+                p_path, uploads_dir, state_path, vault_path = cm.get_client_paths(cid)
                 db_path = cm.get_client_db_path(cid)
                 profile = cm.get_profile(cid) or {
                     "id": cid,
@@ -228,13 +234,15 @@ def export_backup(
                     "created_at": entry.get("created_at", ""),
                 }
 
-                # Snapshot SQLite DB atomically
+                # Snapshot SQLite DB atomically (or bundle legacy workspace_state.json if DB absent)
                 snap_db = tmp_root / f"{cid}.workspace.db"
                 stmt_count = 0
                 if db_path.exists():
                     _snapshot_sqlite_db(db_path, snap_db)
                     stmt_count = _count_db_statements(snap_db)
                     zf.write(snap_db, arcname=f"clients/{cid}/workspace.db")
+                elif state_path.exists():
+                    zf.write(state_path, arcname=f"clients/{cid}/workspace_state.json")
 
                 # Bundle uploaded files
                 file_count = 0
@@ -349,11 +357,16 @@ def inspect_backup(zip_bytes: bytes, cm: ClientManager) -> dict:
         existing_map = {c["id"]: c for c in cm.list_clients()}
         will_overwrite: list[str] = []
         new_ids: list[str] = []
+        seen_manifest_ids: set[str] = set()
         enriched_clients: list[dict] = []
         for c in clients:
-            cid = str(c.get("id") or "").strip()
-            if not cid:
+            raw_cid = str(c.get("id") or "").strip()
+            if not raw_cid:
                 continue
+            cid = validate_client_id(raw_cid)
+            if cid in seen_manifest_ids:
+                raise ValueError(f"Duplicate client ID in backup manifest: {cid}")
+            seen_manifest_ids.add(cid)
             is_existing = cid in existing_map
             if is_existing:
                 will_overwrite.append(cid)
@@ -373,6 +386,9 @@ def inspect_backup(zip_bytes: bytes, cm: ClientManager) -> dict:
                 }
             )
 
+        if not enriched_clients:
+            raise ValueError("Backup archive contains no valid clients")
+
         return {
             "ok": True,
             "format_version": fmt_ver,
@@ -390,7 +406,7 @@ def inspect_backup(zip_bytes: bytes, cm: ClientManager) -> dict:
 
 
 def _relink_restored_statements(db_path: Path, uploads_dir: Path) -> None:
-    """Update cached statement file_path, file_size, and file_mtime_ns to match extracted uploads/."""
+    """Update cached statement file_path, metadata_json, file_size, and file_mtime_ns to match extracted uploads/."""
     if not db_path.exists():
         return
     # Ensure additive schema migrations run first if backup is from an older schema version
@@ -404,34 +420,45 @@ def _relink_restored_statements(db_path: Path, uploads_dir: Path) -> None:
             st = f.stat()
             file_stats[f.name] = (str(f), st.st_size, st.st_mtime_ns)
 
-    if not file_stats:
-        return
-
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     try:
         rows = conn.execute(
-            "SELECT source_file FROM statements WHERE mapping_hash != 'MANUAL'"
+            "SELECT source_file, metadata_json FROM statements WHERE mapping_hash != 'MANUAL'"
         ).fetchall()
         updates = []
-        for (source_file,) in rows:
+        for source_file, meta_json in rows:
             if source_file in file_stats:
                 fp, fsz, fmt = file_stats[source_file]
-                updates.append((fp, fsz, fmt, 0, source_file))
-        if updates:
-            with conn:
+                new_meta_json = meta_json
+                if meta_json:
+                    try:
+                        meta_obj = json.loads(meta_json)
+                        if isinstance(meta_obj, dict):
+                            meta_obj["file_path"] = fp
+                            meta_obj["is_readonly"] = False
+                            new_meta_json = json.dumps(meta_obj, ensure_ascii=False)
+                    except Exception:
+                        pass
+                updates.append((fp, fsz, fmt, 0, new_meta_json, source_file))
+        with conn:
+            if updates:
                 conn.executemany(
                     """
                     UPDATE statements
-                    SET file_path = ?, file_size = ?, file_mtime_ns = ?, is_readonly = ?
+                    SET file_path = ?, file_size = ?, file_mtime_ns = ?, is_readonly = ?, metadata_json = ?
                     WHERE source_file = ?
                     """,
                     updates,
                 )
+            try:
+                conn.execute("DELETE FROM skipped_parse_cache")
+            except sqlite3.Error:
+                pass
     finally:
         conn.close()
 
 
-def _extract_client_folder(zf: zipfile.ZipFile, src_cid: str, dest_dir: Path) -> None:
+def _extract_client_folder(zf: zipfile.ZipFile, src_cid: str, dest_dir: Path, byte_budget: list[int] | None = None) -> None:
     prefix = f"clients/{src_cid}/"
     dest_dir.mkdir(parents=True, exist_ok=True)
     for info in zf.infolist():
@@ -450,7 +477,15 @@ def _extract_client_folder(zf: zipfile.ZipFile, src_cid: str, dest_dir: Path) ->
         target = dest_dir.joinpath(*rel_pp.parts)
         target.parent.mkdir(parents=True, exist_ok=True)
         with zf.open(info, "r") as src, target.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                if byte_budget is not None:
+                    byte_budget[0] += len(chunk)
+                    if byte_budget[0] > _MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                        raise ValueError("Backup archive exceeded maximum allowed uncompressed size during extraction")
+                dst.write(chunk)
 
 
 def _unique_client_id(base_name: str, existing_ids: set[str]) -> str:
@@ -489,10 +524,15 @@ def import_backup(
     if clean_mode in ("overwrite_client", "create_new") and len(manifest_clients) != 1:
         raise ValueError("Selected mode requires a single-client backup archive")
 
+    target_cid = ""
     if clean_mode == "overwrite_client":
         target_cid = (target_client_id or "").strip()
         if not target_cid:
             target_cid = manifest_clients[0]["id"]
+        target_cid = validate_client_id(target_cid)
+        existing_ids_check = {c["id"] for c in cm.list_clients()}
+        if target_cid not in existing_ids_check:
+            raise ValueError(f"Target client '{target_cid}' does not exist")
 
     stage_root = cm.data_root / f".restore_tmp_{uuid.uuid4().hex[:10]}"
     stage_root.mkdir(parents=True, exist_ok=True)
@@ -502,6 +542,7 @@ def import_backup(
         with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
             _validate_zip_members(zf)
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            byte_budget = [0]
 
             # Pre-validate and decrypt all portable vaults BEFORE touching any live data
             decrypted_vaults: dict[str, list[dict]] = {}
@@ -538,7 +579,7 @@ def import_backup(
             staged_dirs: list[tuple[str, str, Path, dict]] = []
             for src_cid, dst_cid, cmeta in plan:
                 sdir = stage_root / dst_cid
-                _extract_client_folder(zf, src_cid, sdir)
+                _extract_client_folder(zf, src_cid, sdir, byte_budget=byte_budget)
                 uploads_dir = sdir / "uploads"
                 uploads_dir.mkdir(parents=True, exist_ok=True)
 
@@ -568,7 +609,7 @@ def import_backup(
                     profile["linked_folders"] = []
                 p_path.write_text(json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8")
 
-                # Re-encrypt decrypted vault entries for THIS machine
+                # Re-encrypt decrypted vault entries for THIS machine (preserving saved_at)
                 if src_cid in decrypted_vaults:
                     target_vault = PasswordVault(sdir / "vault.enc")
                     target_vault.clear_all()
@@ -576,6 +617,7 @@ def import_backup(
                         target_vault.save_password(
                             str(ve.get("label") or "PDF Password"),
                             str(ve["password"]),
+                            saved_at=str(ve.get("saved_at") or "") or None,
                         )
                     vault_restored = True
 
@@ -588,6 +630,7 @@ def import_backup(
         bak_root.mkdir(parents=True, exist_ok=True)
 
         try:
+            moved_existing: set[str] = set()
             if clean_mode == "overwrite_all":
                 for existing in existing_clients:
                     ex_id = existing["id"]
@@ -596,6 +639,7 @@ def import_backup(
                         bak_dir = bak_root / ex_id
                         shutil.move(str(live_dir), str(bak_dir))
                         backup_swaps.append((live_dir, bak_dir))
+                        moved_existing.add(ex_id)
                         if ex_id in {dst for _, dst, _, _ in staged_dirs}:
                             overwritten_clients.append(ex_id)
 
@@ -606,11 +650,13 @@ def import_backup(
                     shutil.move(str(live_dir), str(bak_dir))
                     backup_swaps.append((live_dir, bak_dir))
                     overwritten_clients.append(dst_cid)
-                elif clean_mode != "overwrite_all":
+                elif dst_cid not in moved_existing:
                     backup_swaps.append((live_dir, None))
 
+                if live_dir.exists():
+                    shutil.rmtree(live_dir)
                 shutil.move(str(sdir), str(live_dir))
-                # Relink DB file_path/mtime/size to final live uploads/ path
+                # Relink DB file_path/metadata_json/mtime/size to final live uploads/ path
                 _relink_restored_statements(live_dir / "workspace.db", live_dir / "uploads")
                 imported_clients.append(dst_cid)
 
@@ -653,12 +699,15 @@ def import_backup(
 
             cm._save_index({"active_client_id": preferred_active, "clients": final_clients})
         except Exception:
-            # Roll back swapped directories on any failure
+            # Roll back swapped directories on any failure (never nest bak_dir inside live_dir)
             for live_dir, bak_dir in reversed(backup_swaps):
                 if live_dir.exists():
                     shutil.rmtree(live_dir, ignore_errors=True)
-                if bak_dir is not None and bak_dir.exists():
-                    shutil.move(str(bak_dir), str(live_dir))
+                if bak_dir is not None and bak_dir.exists() and not live_dir.exists():
+                    try:
+                        shutil.move(str(bak_dir), str(live_dir))
+                    except OSError:
+                        pass
             raise
         finally:
             if bak_root.exists():

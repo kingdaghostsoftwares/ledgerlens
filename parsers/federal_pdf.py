@@ -10,6 +10,7 @@ import re
 import pdfplumber
 from pypdf import PdfReader
 
+from .common import open_pypdf_reader
 from .detect_utils import extract_pdf_header_footer
 from .models import (
     ParsedStatement,
@@ -25,18 +26,14 @@ _DATE_FORMATS = ("%d-%m-%Y", "%d/%m/%Y", "%d-%m-%y", "%d/%m/%y", "%d-%b-%Y", "%d
 _DATE_TOKEN_RE = re.compile(r"^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{2}[-\s][A-Za-z]{3}[-\s]\d{4})$")
 _NUM_TOKEN_RE = re.compile(r"^-?[\d,]+\.\d{2}(?:\s*(?:Cr|Dr))?$", re.IGNORECASE)
 _EXACT_TWO_DEC_RE = re.compile(r"^[\d,]+\.\d{2}$")
+_FEDERAL_STOP_LINE_RE = re.compile(
+    r"^(?:GRAND\s+TOTAL|TOTAL\b|PAGE\s+\d+|THE\s+FEDERAL\s+BANK|FEDERAL\s+BANK\s+LTD|THIS\s+IS\s+A\s+(?:SYSTEM|COMPUTER))",
+    re.IGNORECASE,
+)
 
 
 def _check_pdf_unlocked(pdf_path: str | Path, password: str = "") -> None:
-    reader = PdfReader(str(pdf_path))
-    if reader.is_encrypted:
-        for cand in ([password] if password else []) + [""]:
-            try:
-                if reader.decrypt(cand):
-                    return
-            except Exception:
-                continue
-        raise PasswordRequiredError(Path(pdf_path).name, "Incorrect or missing PDF password")
+    open_pypdf_reader(pdf_path, password=password)
 
 
 def _parse_date(s: str):
@@ -104,8 +101,10 @@ def _detect_federal_acct_type(raw_type: str) -> str:
     up = raw_type.upper()
     if "CASH CREDIT" in up or re.search(r"\bCC\b", up):
         return "CC"
-    if "OVERDRAFT" in up or re.search(r"\bOD\b", up) or re.search(r"\bODE\b", up) or "LOAN" in up:
+    if "OVERDRAFT" in up or re.search(r"\bOD\b", up) or re.search(r"\bODE\b", up):
         return "OD"
+    if "LOAN" in up:
+        return "LOAN"
     if "CURRENT" in up or re.search(r"\bCA\b", up):
         return "CURRENT"
     if "SAVING" in up or re.search(r"\bSB\b", up):
@@ -305,6 +304,8 @@ def _parse_via_words_or_ocr(
     expected_w: Decimal | None = None
     expected_d: Decimal | None = None
     row_counter = 0
+    col_wd_x: float | None = None
+    col_dep_x: float | None = None
 
     for page_no, words in enumerate(pages_words, start=1):
         if not words:
@@ -317,8 +318,6 @@ def _parse_via_words_or_ocr(
             else:
                 lines[-1].append(w)
 
-        col_wd_x: float | None = None
-        col_dep_x: float | None = None
         header_y = -1.0
         for line in lines:
             joined = " ".join(w["text"].lower() for w in line)
@@ -362,14 +361,13 @@ def _parse_via_words_or_ocr(
 
         for di, (li, txn_date) in enumerate(date_lines):
             end_li = date_lines[di + 1][0] if di + 1 < len(date_lines) else len(lines)
-            chunk = [w for ln in lines[li:end_li] for w in ln]
-            # Stop before GRAND TOTAL / footer if on last transaction
-            clean_chunk = []
-            for w in chunk:
-                wu = w["text"].upper()
-                if wu in ("GRAND", "TOTAL") or wu.startswith("PAGE") or wu == "FEDERAL":
+            # Stop before standalone GRAND TOTAL / TOTAL / PAGE / FEDERAL / footer lines
+            clean_chunk: list[dict] = []
+            for ln in lines[li:end_li]:
+                ln_up = " ".join(w["text"] for w in ln).strip().upper()
+                if _FEDERAL_STOP_LINE_RE.match(ln_up):
                     break
-                clean_chunk.append(w)
+                clean_chunk.extend(ln)
 
             num_toks = [w for w in clean_chunk if _NUM_TOKEN_RE.match(w["text"].strip()) and w["x"] > 340]
             num_toks.sort(key=lambda w: w["x"])
@@ -392,10 +390,15 @@ def _parse_via_words_or_ocr(
                 btype_hint = "CR"
 
             bal, btype = _parse_bal(num_toks[-1]["text"], btype_hint)
-            amt_tok = num_toks[-2]
-            amt = _to_dec(amt_tok["text"])
             wd = Decimal("0.00")
             dep = Decimal("0.00")
+            amt_tok = num_toks[-2]
+            if len(num_toks) >= 3:
+                amt_cands = num_toks[:-1]
+                non_zero = [t for t in amt_cands if _to_dec(t["text"]) > Decimal("0.00")]
+                if non_zero:
+                    amt_tok = non_zero[0]
+            amt = _to_dec(amt_tok["text"])
 
             prev_bal = all_rows[-1].balance if all_rows else brought_forward
             if prev_bal is not None and bal is not None:
@@ -409,6 +412,8 @@ def _parse_via_words_or_ocr(
                         dep = amt
                     else:
                         wd = amt
+                else:
+                    wd = amt
             elif col_wd_x and col_dep_x:
                 cx = (amt_tok["x"] + amt_tok["x2"]) / 2.0
                 if abs(cx - col_dep_x) < abs(cx - col_wd_x):
@@ -531,8 +536,17 @@ def parse_federal_pdf(
                         particulars = _join_particulars(part_lines)
                         part_up = particulars.upper()
 
-                        # Opening Balance row
-                        if not d_raw and ("OPENING BALANCE" in part_up or "BROUGHT FORWARD" in part_up):
+                        # Opening Balance row (dated or undated)
+                        if (
+                            ("OPENING BALANCE" in part_up or "BROUGHT FORWARD" in part_up)
+                            and (
+                                not d_raw
+                                or (
+                                    (_to_dec(row[col_map["wd"]]) if "wd" in col_map else Decimal("0.00")) == Decimal("0.00")
+                                    and (_to_dec(row[col_map["dep"]]) if "dep" in col_map else Decimal("0.00")) == Decimal("0.00")
+                                )
+                            )
+                        ):
                             if "bal" in col_map:
                                 b_cell = str(row[col_map["bal"]] or "").strip()
                                 bt_cell = str(row[col_map["bal_type"]] or "").strip() if "bal_type" in col_map else ""
@@ -541,8 +555,8 @@ def parse_federal_pdf(
                                     brought_forward = bf_val
                             continue
 
-                        # Grand Total row
-                        if not d_raw and ("GRAND TOTAL" in part_up or part_up == "TOTAL"):
+                        # Grand Total row (dated or undated)
+                        if part_up in ("GRAND TOTAL", "TOTAL") or (not d_raw and "GRAND TOTAL" in part_up):
                             if "wd" in col_map:
                                 wd_cell = re.sub(r"\s+", "", str(row[col_map["wd"]] or ""))
                                 if _EXACT_TWO_DEC_RE.match(wd_cell):
@@ -661,6 +675,10 @@ def parse_federal_pdf(
 
     grand_w_ok = expected_w is None or tot_w == expected_w
     grand_d_ok = expected_d is None or tot_d == expected_d
+    if not grand_w_ok:
+        balance_errors.append(f"Grand Total withdrawal mismatch: computed {tot_w}, expected {expected_w}")
+    if not grand_d_ok:
+        balance_errors.append(f"Grand Total deposit mismatch: computed {tot_d}, expected {expected_d}")
     is_verified = len(all_rows) > 0 and len(balance_errors) == 0 and grand_w_ok and grand_d_ok
 
     ver_mode = "Federal Bank 3-Layer (Opening Bal + Running Bal + Grand Total)" + (" [OCR]" if used_ocr else "")

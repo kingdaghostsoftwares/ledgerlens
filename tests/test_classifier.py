@@ -48,7 +48,7 @@ class TestClassifier(unittest.TestCase):
         self.assertEqual(neft.channel, "NEFT")
         self.assertEqual(neft.raw_party, "MAHMUDUL HASSAN")
 
-        imps = classify_transaction(_mk_raw("IMPS/ICIC/314017200066/K G N GARMENTS/bryan", deposit="170000.00"))
+        imps = classify_transaction(_mk_raw("IMPS/ICIC/314017200066/K G N GARMENTS/client", deposit="170000.00"))
         self.assertEqual(imps.channel, "IMPS")
         self.assertEqual(imps.raw_party, "K G N GARMENTS")
 

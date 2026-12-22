@@ -23,8 +23,21 @@ from cleaner.aggregator import (
 from cleaner.classifier import CleanedTransaction
 from parsers.models import ParsedStatement
 
-INR_FMT = '[>=10000000]₹ ##\\,##\\,##\\,##0.00;[>=100000]₹ ##\\,##\\,##0.00;₹ #,##0.00'
+INR_FMT = '₹ #,##0.00;[Red]-₹ #,##0.00;₹ 0.00'
 INR_BAL_FMT = '₹ #,##0.00" Cr";[Red]₹ #,##0.00" Dr";₹ 0.00'
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_excel_value(val, allow_formula: bool = False):
+    if isinstance(val, str):
+        cleaned = _ILLEGAL_XML_RE.sub("", val)
+        if allow_formula and cleaned.startswith("="):
+            return cleaned
+        if cleaned and cleaned[0] in _FORMULA_PREFIXES:
+            return "'" + cleaned
+        return cleaned
+    return val
 HEADER_FILL = PatternFill("solid", fgColor="1B365D")
 SUBHEADER_FILL = PatternFill("solid", fgColor="2B4C7E")
 ZEBRA_FILL = PatternFill("solid", fgColor="F5F8FC")
@@ -62,16 +75,17 @@ TOTAL_BORDER = Border(
 def _style_header_row(ws, row_idx: int, headers: list[str], fill=HEADER_FILL) -> None:
     ws.row_dimensions[row_idx].height = 24
     for col_idx, text in enumerate(headers, start=1):
-        cell = ws.cell(row=row_idx, column=col_idx, value=text)
+        cell = ws.cell(row=row_idx, column=col_idx, value=_sanitize_excel_value(text))
         cell.font = FONT_HEADER
         cell.fill = fill
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = THIN_BORDER
 
 
-def _style_data_row(ws, row_idx: int, values: list, money_cols: set[int], zebra: bool = False) -> None:
+def _style_data_row(ws, row_idx: int, values: list, money_cols: set[int], zebra: bool = False, allow_formula: bool = False) -> None:
     for col_idx, val in enumerate(values, start=1):
-        cell = ws.cell(row=row_idx, column=col_idx, value=val)
+        is_intentional_formula = allow_formula and isinstance(val, str) and val.startswith("=")
+        cell = ws.cell(row=row_idx, column=col_idx, value=_sanitize_excel_value(val, allow_formula=is_intentional_formula))
         cell.font = FONT_BODY
         cell.border = THIN_BORDER
         if zebra:
@@ -79,17 +93,18 @@ def _style_data_row(ws, row_idx: int, values: list, money_cols: set[int], zebra:
         if col_idx in money_cols and isinstance(val, (int, float, Decimal)):
             cell.number_format = INR_FMT
             cell.alignment = Alignment(horizontal="right", vertical="center")
-        elif col_idx in money_cols and isinstance(val, str) and val.startswith("="):
+        elif col_idx in money_cols and is_intentional_formula:
             cell.number_format = INR_FMT
             cell.alignment = Alignment(horizontal="right", vertical="center")
         else:
             cell.alignment = Alignment(vertical="center")
 
 
-def _style_total_row(ws, row_idx: int, values: list, money_cols: set[int]) -> None:
+def _style_total_row(ws, row_idx: int, values: list, money_cols: set[int], allow_formula: bool = True) -> None:
     ws.row_dimensions[row_idx].height = 22
     for col_idx, val in enumerate(values, start=1):
-        cell = ws.cell(row=row_idx, column=col_idx, value=val)
+        is_intentional_formula = allow_formula and isinstance(val, str) and val.startswith("=")
+        cell = ws.cell(row=row_idx, column=col_idx, value=_sanitize_excel_value(val, allow_formula=is_intentional_formula))
         cell.font = FONT_BOLD
         cell.fill = TOTAL_FILL
         cell.border = TOTAL_BORDER
@@ -100,7 +115,7 @@ def _style_total_row(ws, row_idx: int, values: list, money_cols: set[int]) -> No
             cell.alignment = Alignment(vertical="center")
 
 
-def _auto_fit_columns(ws, min_width: int = 11, max_width: int = 44) -> None:
+def _auto_fit_columns(ws, min_width: int = 12, max_width: int = 48) -> None:
     for col in ws.columns:
         col_letter = get_column_letter(col[0].column)
         longest = 0
@@ -109,9 +124,9 @@ def _auto_fit_columns(ws, min_width: int = 11, max_width: int = 44) -> None:
                 continue
             v = str(cell.value or "")
             if v.startswith("="):
-                v = "₹ 99,99,999.99"
+                v = "₹ 99,99,99,999.99"
             longest = max(longest, len(v))
-        ws.column_dimensions[col_letter].width = max(min_width, min(max_width, longest + 4))
+        ws.column_dimensions[col_letter].width = max(min_width, min(max_width, longest + 6))
 
 
 def _style_status_cell(cell, status: str) -> None:
@@ -137,10 +152,12 @@ def export_full_workbook(
     state: dict,
     filter_desc: str,
     out_path: str | Path | None = None,
+    balance_txns: list[CleanedTransaction] | None = None,
 ) -> bytes:
     """Create a 7-sheet formatted Excel workbook and return bytes (also saves if out_path set)."""
     home_branch = (state.get("home_branch") or "SHILLONG").upper()
     party_remarks = state.get("party_remarks") or {}
+    bal_scope = balance_txns if balance_txns is not None else filtered_txns
 
     from cleaner.classifier import get_category_labels, get_party_tally_groups
     cat_labels = get_category_labels(state)
@@ -150,12 +167,12 @@ def export_full_workbook(
         filtered_txns, party_remarks, category_labels=cat_labels, party_tally_groups=tally_groups
     )
     cash_summary = build_cash_summary(filtered_txns, home_branch)
-    monthly_rows = build_monthly_summary(filtered_txns)
+    monthly_rows = build_monthly_summary(filtered_txns, balance_txns=bal_scope)
     yearly_comp = build_yearly_comparison(
         all_txns, party_remarks, home_branch, category_labels=cat_labels, party_tally_groups=tally_groups
     )
     self_other = build_self_and_other(filtered_txns, category_labels=cat_labels)
-    kpis = build_kpis(filtered_txns, party_tallies, cash_summary, category_labels=cat_labels)
+    kpis = build_kpis(filtered_txns, party_tallies, cash_summary, balance_txns=bal_scope, category_labels=cat_labels)
 
     wb = openpyxl.Workbook()
 
@@ -238,9 +255,8 @@ def export_full_workbook(
 
     # Section B: Active Scope KPIs & Entity Group Breakdown
     r += 1
-    ws1.cell(row=r, column=1, value=f"2. Entity Category Breakdown ({filter_desc})").font = FONT_SECTION
+    ws1.cell(row=r, column=1, value=_sanitize_excel_value(f"2. Entity Category Breakdown ({filter_desc})")).font = FONT_SECTION
     r += 1
-    ent_header = r
     _style_header_row(ws1, r, ["Category", "Txn Count", "Deposits (In)", "Withdrawals (Out)", "Net Flow"])
     r += 1
     ent_start = r
@@ -251,6 +267,7 @@ def export_full_workbook(
             [eb["label"], eb["count"], eb["deposits"], eb["withdrawals"], f"=C{r}-D{r}"],
             {3, 4, 5},
             zebra=(r % 2 == 1),
+            allow_formula=True,
         )
         r += 1
     if r > ent_start:
@@ -270,7 +287,7 @@ def export_full_workbook(
 
     # Section C: Channel Breakdown
     r += 1
-    ws1.cell(row=r, column=1, value=f"3. Channel Breakdown ({filter_desc})").font = FONT_SECTION
+    ws1.cell(row=r, column=1, value=_sanitize_excel_value(f"3. Channel Breakdown ({filter_desc})")).font = FONT_SECTION
     r += 1
     _style_header_row(ws1, r, ["Channel", "Txn Count", "Deposits (In)", "Withdrawals (Out)", "Net Flow"])
     r += 1
@@ -282,6 +299,7 @@ def export_full_workbook(
             [cb["channel"], cb["count"], cb["deposits"], cb["withdrawals"], f"=C{r}-D{r}"],
             {3, 4, 5},
             zebra=(r % 2 == 1),
+            allow_formula=True,
         )
         r += 1
     if r > ch_start:
@@ -305,7 +323,7 @@ def export_full_workbook(
     ws2 = wb.create_sheet("Party_Tally")
     ws2["A1"] = "Party Tally & Reconciliation Summary"
     ws2["A1"].font = FONT_TITLE
-    ws2["A2"] = f"Scope: {filter_desc}"
+    ws2["A2"] = _sanitize_excel_value(f"Scope: {filter_desc}")
     ws2["A2"].font = FONT_SUBTITLE
 
     headers_p = [
@@ -344,6 +362,7 @@ def export_full_workbook(
             ],
             {3, 4, 5},
             zebra=(idx % 2 == 1),
+            allow_formula=True,
         )
         _style_status_cell(ws2.cell(row=r, column=6), p["status"])
         r += 1
@@ -410,7 +429,7 @@ def export_full_workbook(
         net_formula = f"={get_column_letter(all_dep_col)}{r}-{get_column_letter(all_wd_col)}{r}"
         row_vals.extend([dep_formula, wd_formula, net_formula, pr["status"], pr["remark"]])
 
-        _style_data_row(ws3, r, row_vals, money_cols_yc, zebra=(idx % 2 == 1))
+        _style_data_row(ws3, r, row_vals, money_cols_yc, zebra=(idx % 2 == 1), allow_formula=True)
         _style_status_cell(ws3.cell(row=r, column=all_dep_col + 3), pr["status"])
         r += 1
 
@@ -443,7 +462,7 @@ def export_full_workbook(
         if cr["scope"] in ("HOME_SUMMARY", "OTHER_SUMMARY", "GRAND_TOTAL"):
             _style_total_row(ws3, r, vals, cash_money_cols)
         else:
-            _style_data_row(ws3, r, vals, cash_money_cols, zebra=(idx % 2 == 1))
+            _style_data_row(ws3, r, vals, cash_money_cols, zebra=(idx % 2 == 1), allow_formula=True)
         r += 1
     _auto_fit_columns(ws3)
 
@@ -453,7 +472,7 @@ def export_full_workbook(
     ws4 = wb.create_sheet("Monthly_Summary")
     ws4["A1"] = "Month-by-Month Transaction & Cash Deposit Summary"
     ws4["A1"].font = FONT_TITLE
-    ws4["A2"] = f"Scope: {filter_desc}"
+    ws4["A2"] = _sanitize_excel_value(f"Scope: {filter_desc}")
     ws4["A2"].font = FONT_SUBTITLE
 
     m_headers = [
@@ -489,6 +508,7 @@ def export_full_workbook(
             ],
             {4, 5, 6, 7, 8, 9, 10},
             zebra=(idx % 2 == 1),
+            allow_formula=True,
         )
         if m["month_end_balance"] is not None:
             ws4.cell(row=r, column=10).number_format = INR_BAL_FMT
@@ -518,9 +538,9 @@ def export_full_workbook(
     # SHEET 5: Cash_Deposits
     # =========================================================================
     ws5 = wb.create_sheet("Cash_Deposits")
-    ws5["A1"] = f"Cash Deposit Segregation — Home Branch ({home_branch}) vs Other Branches"
+    ws5["A1"] = _sanitize_excel_value(f"Cash Deposit Segregation — Home Branch ({home_branch}) vs Other Branches")
     ws5["A1"].font = FONT_TITLE
-    ws5["A2"] = f"Scope: {filter_desc}"
+    ws5["A2"] = _sanitize_excel_value(f"Scope: {filter_desc}")
     ws5["A2"].font = FONT_SUBTITLE
 
     ws5["A4"] = "1. Branch-Wise Summary"
@@ -532,33 +552,41 @@ def export_full_workbook(
         if b.get("source_files"):
             files_str = ", ".join(b["source_files"])
             acct_info = f"{acct_info} ({files_str})" if acct_info and files_str != acct_info else files_str
+        share_ratio = float(b.get("share_pct") or 0.0) / 100.0
         _style_data_row(
             ws5,
             r,
-            [b["cash_scope_label"], b["branch"], acct_info, b["count"], b["total_deposit"], f"{b['share_pct']}%"],
+            [b["cash_scope_label"], b["branch"], acct_info, b["count"], b["total_deposit"], share_ratio],
             {5},
             zebra=(idx % 2 == 1),
         )
+        pct_cell = ws5.cell(row=r, column=6)
+        pct_cell.number_format = "0.0%"
+        pct_cell.alignment = Alignment(horizontal="right", vertical="center")
         r += 1
     if cash_summary["branch_summary"]:
         _style_total_row(
             ws5,
             r,
-            ["TOTAL CASH DEPOSITS", "", "", f"=SUM(D6:D{r-1})", f"=SUM(E6:E{r-1})", "100.0%"],
+            ["TOTAL CASH DEPOSITS", "", "", f"=SUM(D6:D{r-1})", f"=SUM(E6:E{r-1})", 1.0],
             {5},
         )
+        tot_pct = ws5.cell(row=r, column=6)
+        tot_pct.number_format = "0.0%"
+        tot_pct.alignment = Alignment(horizontal="right", vertical="center")
         r += 2
     else:
         r += 1
 
     def _write_cash_table(title: str, txns_list: list[dict], amount_field: str = "deposit") -> None:
         nonlocal r
-        ws5.cell(row=r, column=1, value=title).font = FONT_SECTION
+        ws5.cell(row=r, column=1, value=_sanitize_excel_value(title)).font = FONT_SECTION
         r += 1
         _style_header_row(ws5, r, ["Date", "FY", "Statement", "Branch", "Amount", "Raw Particulars", "Remarks"], fill=SUBHEADER_FILL)
         r += 1
         start_r = r
         for idx, t in enumerate(txns_list):
+            branch_val = t["cash_branch"] or (home_branch if t.get("cash_scope") == "CASH_HOME_BRANCH" else "")
             _style_data_row(
                 ws5,
                 r,
@@ -566,7 +594,7 @@ def export_full_workbook(
                     t["date_display"],
                     t["fy"],
                     t["source_file"],
-                    t["cash_branch"] or home_branch,
+                    branch_val,
                     t[amount_field],
                     t["particulars"],
                     t["remark"],
@@ -593,7 +621,7 @@ def export_full_workbook(
     ws6 = wb.create_sheet("Self_Charges_Other")
     ws6["A1"] = "Self / Own Account, Bank Charges, Export Bills, ATM & CTS Clearing"
     ws6["A1"].font = FONT_TITLE
-    ws6["A2"] = f"Scope: {filter_desc}"
+    ws6["A2"] = _sanitize_excel_value(f"Scope: {filter_desc}")
     ws6["A2"].font = FONT_SUBTITLE
 
     ws6["A4"] = "1. Non-Third-Party Category Summary"
@@ -607,6 +635,7 @@ def export_full_workbook(
             [s["label"], s["count"], s["deposits"], s["withdrawals"], f"=C{r}-D{r}"],
             {3, 4, 5},
             zebra=(idx % 2 == 1),
+            allow_formula=True,
         )
         r += 1
     r += 1
@@ -615,7 +644,14 @@ def export_full_workbook(
     r += 1
     _style_header_row(ws6, r, ["Party / Self Label", "Deposits (In)", "Withdrawals (Out)", "Net Difference", "Count", "Channels", "Remarks"], fill=SUBHEADER_FILL)
     r += 1
-    self_parties = [p for p in party_tallies if p["entity_group"] == "SELF_OWN"]
+    self_parties = build_party_tallies(
+        filtered_txns,
+        party_remarks,
+        include_transactions=False,
+        include_period_breakdowns=False,
+        category_labels=cat_labels,
+        party_tally_groups={"SELF_OWN"},
+    )
     self_start = r
     for idx, p in enumerate(self_parties):
         ch_str = ", ".join(f"{c['channel']} ({c['count']})" for c in p["channel_breakdown"])
@@ -625,6 +661,7 @@ def export_full_workbook(
             [p["party_name"], p["total_deposits"], p["total_withdrawals"], f"=B{r}-C{r}", p["txn_count"], ch_str, p["remark"]],
             {2, 3, 4},
             zebra=(idx % 2 == 1),
+            allow_formula=True,
         )
         r += 1
     if self_parties:
@@ -642,11 +679,9 @@ def export_full_workbook(
     r += 1
     _style_header_row(ws6, r, ["Date", "FY", "Category", "Channel", "Party / Label", "Ref / Chq", "Withdrawal", "Deposit", "Raw Particulars"], fill=SUBHEADER_FILL)
     r += 1
-    other_txns = [
-        t for t in filtered_txns if t.entity_group in ("SELF_OWN", "BANK_CHARGES", "INTEREST_INCOME", "EXPORT_BILLS", "ATM_POS", "CTS_REVERSAL")
-    ]
+    other_txns = [t for t in filtered_txns if t.entity_group != "THIRD_PARTY"]
     for idx, t in enumerate(other_txns):
-        st = serialize_txn(t)
+        st = serialize_txn(t, category_labels=cat_labels)
         _style_data_row(
             ws6,
             r,
@@ -673,7 +708,7 @@ def export_full_workbook(
     ws7 = wb.create_sheet("Cleaned_Master_Ledger")
     ws7["A1"] = "Cleaned Master Transaction Ledger"
     ws7["A1"].font = FONT_TITLE
-    ws7["A2"] = f"Scope: {filter_desc} | Sorted Chronologically"
+    ws7["A2"] = _sanitize_excel_value(f"Scope: {filter_desc} | Sorted Chronologically")
     ws7["A2"].font = FONT_SUBTITLE
 
     ledger_headers = [
@@ -700,7 +735,7 @@ def export_full_workbook(
     ws7.freeze_panes = "A5"
     r = 5
     for idx, t in enumerate(filtered_txns):
-        st = serialize_txn(t)
+        st = serialize_txn(t, category_labels=cat_labels)
         _style_data_row(
             ws7,
             r,
@@ -778,9 +813,9 @@ def export_party_workbook(
     ws1.title = "Party_Summary"
     party_name = party_tally["party_name"]
 
-    ws1["A1"] = f"Party Audit Statement: {party_name}"
+    ws1["A1"] = _sanitize_excel_value(f"Party Audit Statement: {party_name}")
     ws1["A1"].font = FONT_TITLE
-    ws1["A2"] = f"Scope: {filter_desc} | Category: {party_tally['entity_group_label']}"
+    ws1["A2"] = _sanitize_excel_value(f"Scope: {filter_desc} | Category: {party_tally['entity_group_label']}")
     ws1["A2"].font = FONT_SUBTITLE
 
     _style_header_row(ws1, 4, ["Metric", "Value"])
@@ -794,7 +829,7 @@ def export_party_workbook(
         ("Reason / Remarks", party_tally["remark"]),
     ]
     for i, (k, v) in enumerate(summary_rows, start=5):
-        _style_data_row(ws1, i, [k, v], {2} if i in (5, 6, 7) else set(), zebra=(i % 2 == 1))
+        _style_data_row(ws1, i, [k, v], {2} if i in (5, 6, 7) else set(), zebra=(i % 2 == 1), allow_formula=(i == 7))
     _style_status_cell(ws1["B8"], party_tally["status"])
 
     # Channel Breakdown
@@ -804,7 +839,7 @@ def export_party_workbook(
     _style_header_row(ws1, r, ["Channel", "Txn Count", "Deposits (In)", "Withdrawals (Out)", "Net Difference"], fill=SUBHEADER_FILL)
     r += 1
     for idx, ch in enumerate(party_tally["channel_breakdown"]):
-        _style_data_row(ws1, r, [ch["channel"], ch["count"], ch["deposits"], ch["withdrawals"], f"=C{r}-D{r}"], {3, 4, 5}, zebra=(idx % 2 == 1))
+        _style_data_row(ws1, r, [ch["channel"], ch["count"], ch["deposits"], ch["withdrawals"], f"=C{r}-D{r}"], {3, 4, 5}, zebra=(idx % 2 == 1), allow_formula=True)
         r += 1
 
     # Yearly Breakdown
@@ -814,7 +849,7 @@ def export_party_workbook(
     _style_header_row(ws1, r, ["Financial Year", "Txn Count", "Deposits (In)", "Withdrawals (Out)", "Net Difference"], fill=SUBHEADER_FILL)
     r += 1
     for idx, yb in enumerate(party_tally["yearly_breakdown"]):
-        _style_data_row(ws1, r, [yb["fy"], yb["count"], yb["deposits"], yb["withdrawals"], f"=C{r}-D{r}"], {3, 4, 5}, zebra=(idx % 2 == 1))
+        _style_data_row(ws1, r, [yb["fy"], yb["count"], yb["deposits"], yb["withdrawals"], f"=C{r}-D{r}"], {3, 4, 5}, zebra=(idx % 2 == 1), allow_formula=True)
         r += 1
 
     # Monthly Breakdown
@@ -824,15 +859,15 @@ def export_party_workbook(
     _style_header_row(ws1, r, ["Month", "FY", "Txn Count", "Deposits (In)", "Withdrawals (Out)", "Net Difference"], fill=SUBHEADER_FILL)
     r += 1
     for idx, mb in enumerate(party_tally["monthly_breakdown"]):
-        _style_data_row(ws1, r, [mb["month_label"], mb["fy"], mb["count"], mb["deposits"], mb["withdrawals"], f"=D{r}-E{r}"], {4, 5, 6}, zebra=(idx % 2 == 1))
+        _style_data_row(ws1, r, [mb["month_label"], mb["fy"], mb["count"], mb["deposits"], mb["withdrawals"], f"=D{r}-E{r}"], {4, 5, 6}, zebra=(idx % 2 == 1), allow_formula=True)
         r += 1
     _auto_fit_columns(ws1)
 
     # Sheet 2: Party_Ledger (with optional Month or Year grouping subtotals)
     ws2 = wb.create_sheet("Party_Ledger")
-    ws2["A1"] = f"Transaction Ledger: {party_name}"
+    ws2["A1"] = _sanitize_excel_value(f"Transaction Ledger: {party_name}")
     ws2["A1"].font = FONT_TITLE
-    ws2["A2"] = f"Scope: {filter_desc} | Grouping: {group_by.title()}"
+    ws2["A2"] = _sanitize_excel_value(f"Scope: {filter_desc} | Grouping: {group_by.title()}")
     ws2["A2"].font = FONT_SUBTITLE
 
     headers = ["Date", "FY", "Month", "Statement", "Channel", "Sub-Tag", "Ref / Chq No", "Deposit (In)", "Withdrawal (Out)", "Running Party Net", "Raw Particulars", "Remarks"]

@@ -164,7 +164,8 @@ function esc(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function showToast(msg, undoFn = null) {
@@ -197,16 +198,56 @@ function askConfirm(title, msg, okLabel = "Confirm", okClass = "btn-danger-solid
     okBtn.className = "btn " + okClass;
     modal.classList.remove("hidden");
 
+    let settled = false;
     const cleanup = (val) => {
+      if (settled) return;
+      settled = true;
       modal.classList.add("hidden");
       okBtn.onclick = null;
+      modal._onDismiss = null;
       resolve(val);
     };
+    modal._onDismiss = () => cleanup(false);
     okBtn.onclick = () => cleanup(true);
     modal.querySelectorAll(".modal-close").forEach((b) => {
       b.onclick = () => cleanup(false);
     });
   });
+}
+
+async function downloadViaFetch(url, fallbackFilename = "LedgerLens_Export") {
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) {
+      let errMsg = `Export failed (HTTP ${res.status})`;
+      const ct = res.headers.get("Content-Type") || "";
+      if (ct.includes("application/json")) {
+        const errJson = await res.json().catch(() => null);
+        if (errJson && errJson.error) errMsg = errJson.error;
+      } else {
+        const errTxt = (await res.text().catch(() => "")).trim();
+        if (errTxt) errMsg = errTxt.slice(0, 200);
+      }
+      showToast(errMsg);
+      return false;
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get("Content-Disposition") || "";
+    const m = cd.match(/filename="([^"]+)"/);
+    const filename = m ? m[1] : fallbackFilename;
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+    return true;
+  } catch (err) {
+    showToast("Export error: " + ((err && err.message) || "network error"));
+    return false;
+  }
 }
 
 function getAllCategories() {
@@ -379,8 +420,19 @@ function syncFilterControls() {
   selAcctType.innerHTML = `<option value="">All Types</option>` + opts.account_types.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join("");
   selAcctType.value = state.filter.account_type;
 
-  selAccount.innerHTML = `<option value="">All Accounts</option>` + opts.accounts.map((a) => `<option value="${esc(a.account_no)}">${esc(a.account_label)}</option>`).join("");
-  selAccount.value = state.filter.account_no;
+  selAccount.innerHTML = `<option value="">All Accounts</option>` + opts.accounts.map((a) => {
+    const val = a.account_no || a.account_key || "";
+    return `<option value="${esc(val)}" data-is-key="${a.account_no ? "0" : "1"}">${esc(a.account_label)}</option>`;
+  }).join("");
+  if (state.filter.account_no) {
+    selAccount.value = state.filter.account_no;
+  } else if (state.filter.account_keys && state.filter.account_keys.length === 1) {
+    const onlyKey = state.filter.account_keys[0];
+    const matchOpt = Array.from(selAccount.options).find((o) => o.value === onlyKey);
+    selAccount.value = matchOpt ? onlyKey : "";
+  } else {
+    selAccount.value = "";
+  }
 
   selChannel.innerHTML = `<option value="">All Channels</option>` + opts.channels.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
   selChannel.value = state.filter.channel;
@@ -691,22 +743,22 @@ function renderAuditStrip() {
   }
   const chips = [];
   if (aa.sec_269st && aa.sec_269st.length) {
-    chips.push(`<button class="audit-chip" onclick="jumpToAudit('cash')">Sec 269ST Cash ≥ ₹2L: ${aa.sec_269st.length} txn(s)</button>`);
+    chips.push(`<button type="button" class="audit-chip" data-audit-jump="cash">Sec 269ST Cash ≥ ₹2L: ${aa.sec_269st.length} txn(s)</button>`);
   }
   if (aa.sft_cash && aa.sft_cash.length) {
-    chips.push(`<button class="audit-chip chip-danger" onclick="jumpToAudit('cash')">SFT Annual Cash Threshold: ${aa.sft_cash.length} alert(s)</button>`);
+    chips.push(`<button type="button" class="audit-chip chip-danger" data-audit-jump="cash">SFT Annual Cash Threshold: ${aa.sft_cash.length} alert(s)</button>`);
   }
   if (aa.missing_remarks && aa.missing_remarks.length) {
-    chips.push(`<button class="audit-chip chip-info" onclick="jumpToAudit('remarks')">Large Party Diffs (≥ ₹1L) Missing Remarks: ${aa.missing_remarks.length}</button>`);
+    chips.push(`<button type="button" class="audit-chip chip-info" data-audit-jump="remarks">Large Party Diffs (≥ ₹1L) Missing Remarks: ${aa.missing_remarks.length}</button>`);
   }
   if (aa.unverified_or_locked && aa.unverified_or_locked.length) {
-    chips.push(`<button class="audit-chip chip-danger" onclick="jumpToAudit('mismatches')">Locked / Unverified Files: ${aa.unverified_or_locked.length}</button>`);
+    chips.push(`<button type="button" class="audit-chip chip-danger" data-audit-jump="mismatches">Locked / Unverified Files: ${aa.unverified_or_locked.length}</button>`);
   }
   if (aa.overlapping_statements && aa.overlapping_statements.length) {
     const dedupOn = state.data && state.data.deduplicate_overlaps !== false;
     const supCnt = aa.suppressed_duplicate_total || 0;
     const suffix = dedupOn ? ` · ${supCnt} duplicate(s) suppressed` : " · dedup disabled";
-    chips.push(`<button class="audit-chip" onclick="jumpToAudit('overlaps')">Overlapping Statements: ${aa.overlapping_statements.length} pair(s)${suffix}</button>`);
+    chips.push(`<button type="button" class="audit-chip" data-audit-jump="overlaps">Overlapping Statements: ${aa.overlapping_statements.length} pair(s)${suffix}</button>`);
   }
   if (!chips.length) {
     strip.classList.add("hidden");
@@ -753,7 +805,7 @@ window.jumpToMismatchFilter = function (sourceFile = "") {
 function renderPartyCategoryPills() {
   const host = document.getElementById("partyCategoryPills");
   const ycHost = document.getElementById("ycCategoryPills");
-  const cats = getAllCategories().filter((c) => c.include_in_party_tally !== false || c.txn_count > 0);
+  const cats = getAllCategories().filter((c) => c.include_in_party_tally !== false);
   const activeMode = (state.filter.party_mode || "ALL").toUpperCase();
 
   if (host) {
@@ -1075,7 +1127,7 @@ function renderMonthlySummary() {
     return;
   }
   body.innerHTML = rows.map((m) => `
-    <tr class="clickable" onclick="jumpToMonth('${esc(m.month_key)}')" title="Click to filter dashboard to ${esc(m.month_label)}">
+    <tr class="clickable" data-month-jump="${esc(m.month_key)}" title="Click to filter dashboard to ${esc(m.month_label)}">
       <td><strong>${esc(m.month_label)}</strong></td>
       <td>${esc(m.fy)}</td>
       <td class="num">${m.txn_count}</td>
@@ -1156,7 +1208,7 @@ function renderCashDeposits() {
     <div style="display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap">
       <span style="min-width:200px"><strong>${esc(s.account_label || s.account_no)}</strong></span>
       <input type="text" class="control control-sm acct-hb-inp" data-acct="${esc(s.account_no)}" value="${esc(s.home_branch || cs.home_branch)}" />
-      <button class="btn btn-secondary btn-sm" onclick="saveAccountHomeBranch('${esc(s.account_no)}', this)">Save</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-save-hb="${esc(s.account_no)}">Save</button>
     </div>
   `).join("") || `<span class="hint">Import a statement to configure per-account home branches.</span>`;
   document.getElementById("accountHomeBranchRows").innerHTML = acctHtml;
@@ -1283,7 +1335,7 @@ async function renderAllTxns() {
           <div>${fmtBalHtml(t.balance, t.balance_type)}</div>
           ${t.has_balance_mismatch && t.expected_balance !== null ? `<span class="mismatch-inline">⚠ Exp ${fmtBalText(t.expected_balance)}</span>` : ""}
         </td>
-        <td><button class="btn btn-secondary btn-xs" onclick="openEditTxn('${esc(t.txn_id)}')">Edit</button></td>
+        <td><button type="button" class="btn btn-secondary btn-xs" data-edit-txn="${esc(t.txn_id)}">Edit</button></td>
       </tr>
     `;
   }).join("") || `<tr><td colspan="8" class="hint" style="text-align:center;padding:24px">${emptyMsg}</td></tr>`;
@@ -1340,9 +1392,12 @@ async function renderSelfCharges() {
               : "Use Auto-Pair to unify unlocked inter-account self-transfers across already-imported statements.")}
         </div>
         <div class="contra-rec-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btnOpenSelfTransferModalSelf">Find &amp; Review Self Transfers</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btnPairContraSelf">Auto-Pair Existing Contra Transfers</button>
         </div>
       `;
+      const reviewBtn = document.getElementById("btnOpenSelfTransferModalSelf");
+      if (reviewBtn) reviewBtn.onclick = () => openSelfTransferModal();
       const pairBtn = document.getElementById("btnPairContraSelf");
       if (pairBtn) pairBtn.onclick = () => pairExistingContraTransfers();
       contraEl.classList.remove("hidden");
@@ -1362,7 +1417,13 @@ async function renderSelfCharges() {
     </div>
   `).join("");
 
-  const groups = so.summary.map((s) => s.entity_group).join(",");
+  const groups = (so.summary || []).map((s) => s.entity_group).filter(Boolean).join(",");
+  const totalSummaryCount = (so.summary || []).reduce((acc, s) => acc + Number(s.count || 0), 0);
+  if (!groups || totalSummaryCount === 0) {
+    document.getElementById("selfOtherBody").innerHTML = `<tr><td colspan="7" class="hint" style="text-align:center;padding:20px">No transactions in selected scope.</td></tr>`;
+    renderPager("selfOtherPager", { page: 1, totalPages: 1, total: 0, pageSize: 100 });
+    return;
+  }
   const data = await fetchPagedTransactions({ entity_groups: groups, page: state.selfPage, page_size: 100 });
   if (!data) return;
   state.selfPage = data.page;
@@ -1455,8 +1516,8 @@ function renderRulesAndFiles() {
     lockBanner.innerHTML = `<strong>Locked PDF(s) Need Password:</strong> ` +
       d.locked_files.map((fn) => `
         <span class="locked-file-chip">
-          <button class="btn btn-primary btn-sm" onclick="promptUnlockExisting('${esc(fn)}')">Unlock ${esc(fn)}</button>
-          <button class="btn btn-danger btn-xs" title="Remove ${esc(fn)}" onclick="confirmDeleteUploadedFile('${esc(fn)}')">✕</button>
+          <button type="button" class="btn btn-primary btn-sm" data-unlock-file="${esc(fn)}">Unlock ${esc(fn)}</button>
+          <button type="button" class="btn btn-danger btn-xs" title="Remove ${esc(fn)}" data-delete-file="${esc(fn)}">✕</button>
         </span>
       `).join("");
   } else {
@@ -1478,15 +1539,15 @@ function renderRulesAndFiles() {
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <label class="file-toggle" title="Include or exclude this statement from tallies &amp; exports">
-            <input type="checkbox" ${s.is_excluded ? "" : "checked"} onchange="toggleStatementExcluded('${esc(s.source_file)}', !this.checked)" />
+            <input type="checkbox" data-toggle-file="${esc(s.source_file)}" ${s.is_excluded ? "" : "checked"} />
             <span>${s.is_excluded ? "Excluded" : "Included"}</span>
           </label>
           ${ovMsg ? `<span class="tag badge-overlap" title="${esc(ovMsg)}">Overlap</span>` : ""}
           <span class="tag ${s.is_excluded ? "status-excluded" : (s.is_verified ? "status-tallied" : "status-paid")}">
             ${s.is_excluded ? "Excluded" : (s.is_verified ? "Verified" : "Mismatch")}
           </span>
-          ${s.is_manual ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openManualStatementModal('${esc(s.source_file)}')">Edit Statement</button>` : ""}
-          ${s.is_readonly ? '<span class="tag">Source Folder</span>' : `<button class="btn btn-danger btn-sm" onclick="confirmDeleteUploadedFile('${esc(s.source_file)}')">Remove</button>`}
+          ${s.is_manual ? `<button type="button" class="btn btn-secondary btn-sm" data-edit-manual-stmt="${esc(s.source_file)}">Edit Statement</button>` : ""}
+          ${s.is_readonly ? '<span class="tag">Source Folder</span>' : `<button type="button" class="btn btn-danger btn-sm" data-delete-file="${esc(s.source_file)}">Remove</button>`}
         </div>
       </div>
       <div class="stmt-mode-bar" data-file="${esc(s.source_file)}">
@@ -1511,7 +1572,7 @@ function renderRulesAndFiles() {
           <input type="checkbox" class="stmt-swap-drcr" ${swapChecked} />
           <span>Swap Debit ↔ Credit</span>
         </label>
-        <button type="button" class="btn btn-secondary btn-xs" onclick="saveStatementMode(this)">Apply</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-save-stmt-mode="1">Apply</button>
       </div>
     </div>
   `;
@@ -1522,7 +1583,7 @@ function renderRulesAndFiles() {
     <tr>
       <td><strong>${esc(v.label)}</strong></td>
       <td>${esc(v.saved_at)}</td>
-      <td><button class="btn btn-danger btn-sm" onclick="confirmDeleteVaultEntry('${esc(v.id)}','${esc(v.label)}')">Forget</button></td>
+      <td><button type="button" class="btn btn-danger btn-sm" data-vault-del-id="${esc(v.id)}" data-vault-del-label="${esc(v.label)}">Forget</button></td>
     </tr>
   `).join("") || `<tr><td colspan="3" class="hint">No passwords stored in this client's vault.</td></tr>`;
 
@@ -1584,8 +1645,14 @@ function renderDrawerBody(p) {
       `</tbody></table>`;
     renderPager("drawerPager", { page: 1, totalPages: 1, total: 0, pageSize: 100 });
   } else {
-    wrap.innerHTML = `<table class="data-table"><colgroup><col style="width:11%"/><col style="width:16%"/><col style="width:11%"/><col style="width:11%"/><col style="width:11%"/><col style="width:12%"/><col style="width:28%"/></colgroup><thead><tr><th>Date</th><th>Account</th><th>Channel</th><th class="num">In</th><th class="num">Out</th><th class="num">Party Net</th><th>Particulars</th></tr></thead><tbody>` +
-      p.transactions.map((t) => `<tr><td>${esc(t.date_display)}</td><td>${esc(t.account_label || t.source_file)}</td><td><span class="tag">${esc(t.channel)}</span></td><td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td><td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td><td class="num"><strong>${fmtINR(t.running_party_net)}</strong></td><td>${esc(t.particulars)}</td></tr>`).join("") +
+    wrap.innerHTML = `<table class="data-table"><colgroup><col style="width:10%"/><col style="width:14%"/><col style="width:10%"/><col style="width:10%"/><col style="width:10%"/><col style="width:11%"/><col style="width:23%"/><col style="width:12%"/></colgroup><thead><tr><th>Date</th><th>Account</th><th>Channel</th><th class="num">In</th><th class="num">Out</th><th class="num">Party Net</th><th>Particulars</th><th>Action</th></tr></thead><tbody>` +
+      p.transactions.map((t) => {
+        const rawDiff = t.raw_party && String(t.raw_party).trim().toUpperCase() !== String(t.party_name || "").trim().toUpperCase();
+        const rmTitle = rawDiff
+          ? `Remove from this party and restore '${String(t.raw_party).trim().toUpperCase()}'`
+          : "Remove from this party (split into its own party)";
+        return `<tr><td>${esc(t.date_display)}</td><td>${esc(t.account_label || t.source_file)}</td><td><span class="tag">${esc(t.channel)}</span></td><td class="num text-green">${t.deposit > 0 ? fmtINR(t.deposit) : ""}</td><td class="num text-red">${t.withdrawal > 0 ? fmtINR(t.withdrawal) : ""}</td><td class="num"><strong>${fmtINR(t.running_party_net)}</strong></td><td>${esc(t.particulars)}</td><td style="white-space:nowrap"><button type="button" class="btn btn-xs btn-secondary" data-drawer-edit-txn="${esc(t.txn_id)}" title="Edit transaction (party, category, particulars, amount)">Edit</button> <button type="button" class="btn btn-xs btn-danger" data-drawer-remove-txn="${esc(t.txn_id)}" title="${esc(rmTitle)}">Remove</button></td></tr>`;
+      }).join("") +
       `</tbody></table>`;
     renderPager("drawerPager", {
       page: p.page,
@@ -1693,6 +1760,55 @@ function closePartyDrawer() {
   document.getElementById("partyModal").classList.add("hidden");
 }
 
+async function removeTxnFromPartyDrawer(txnId) {
+  const t = state.txnById.get(txnId);
+  if (!t) return;
+  const curParty = String(t.party_name || state.drawerParty || "").trim().toUpperCase();
+  const rawParty = String(t.raw_party || "").trim().toUpperCase();
+  const hasDistinctRaw = Boolean(rawParty && rawParty !== curParty);
+  const targetParty = hasDistinctRaw ? rawParty : suggestSplitPartyName(curParty);
+
+  const ok = await askConfirm(
+    "Remove Transaction from Party",
+    `Move this ${t.date_display} transaction (${t.deposit > 0 ? fmtINR(t.deposit) : fmtINR(t.withdrawal)}) out of "${curParty}" into "${targetParty}"?\n\nOnly this transaction will be moved and locked so it stays separated. Other transactions in "${curParty}" will not be changed.`,
+    `Move to ${targetParty}`,
+    "btn-danger-solid"
+  );
+  if (!ok) return;
+
+  try {
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/transaction/override?" + qs, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        txn_id: t.txn_id,
+        party_name: targetParty,
+        entity_group: t.entity_group,
+        apply_to_all_raw: false,
+      }),
+    });
+    const out = await res.json();
+    if (!res.ok) {
+      showToast(out.error || "Failed to remove transaction from party");
+      return;
+    }
+    if (hasDistinctRaw) {
+      // Dismiss this pair so it is not re-suggested in Merge Suggestions
+      fetch("/api/rules/dismiss-suggestion", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ a: curParty, b: rawParty }),
+      }).catch(() => {});
+    }
+    showToast(`Moved transaction to "${targetParty}"`);
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+  } catch (err) {
+    showToast("Failed to remove transaction from party");
+  }
+}
+
 function openClientModal(mode = "create") {
   state.clientModalMode = mode;
   const isOnboarding = mode === "onboarding";
@@ -1719,13 +1835,24 @@ function openClientModal(mode = "create") {
 }
 
 window.toggleStatementExcluded = async function (fileName, excluded) {
-  await fetch("/api/files/toggle", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ file_name: fileName, excluded }),
-  });
-  showToast(excluded ? `Excluded ${fileName}` : `Included ${fileName}`);
-  fetchState();
+  try {
+    const res = await fetch("/api/files/toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_name: fileName, excluded }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || `Failed to update ${fileName}`);
+      fetchState();
+      return;
+    }
+    showToast(excluded ? `Excluded ${fileName}` : `Included ${fileName}`);
+    fetchState();
+  } catch (err) {
+    showToast("Failed to update statement: " + ((err && err.message) || "network error"));
+    fetchState();
+  }
 };
 
 window.saveStatementMode = async function (btn) {
@@ -1749,7 +1876,7 @@ window.saveStatementMode = async function (btn) {
         swap_dr_cr: swapDrCr,
       }),
     });
-    const out = await res.json();
+    const out = await res.json().catch(() => ({}));
     if (!res.ok) {
       showToast(out.error || "Failed to update statement mode");
       return;
@@ -1757,6 +1884,8 @@ window.saveStatementMode = async function (btn) {
     if (out.state) applyStatePayload(out.state);
     else await fetchState();
     showToast(`Updated account/sign mode for ${sourceFile}`);
+  } catch (err) {
+    showToast("Failed to update statement mode: " + ((err && err.message) || "network error"));
   } finally {
     btn.disabled = false;
   }
@@ -1769,30 +1898,57 @@ window.confirmDeleteUploadedFile = async function (fn) {
     "Remove Statement"
   );
   if (!ok) return;
-  await fetch("/api/files/" + encodeURIComponent(fn), { method: "DELETE" });
-  showToast("Removed " + fn + " and its transactions");
-  fetchState();
+  try {
+    const res = await fetch("/api/files/" + encodeURIComponent(fn), { method: "DELETE" });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || `Failed to remove ${fn}`);
+      return;
+    }
+    showToast("Removed " + fn + " and its transactions");
+    fetchState();
+  } catch (err) {
+    showToast("Failed to remove statement: " + ((err && err.message) || "network error"));
+  }
 };
 
 window.confirmDeleteVaultEntry = async function (id, label) {
   const ok = await askConfirm("Forget Saved Password?", `Remove stored password for "${label}" from this client's encrypted vault?`, "Forget Password");
   if (!ok) return;
-  await fetch("/api/vault/" + encodeURIComponent(id), { method: "DELETE" });
-  showToast("Stored password forgotten");
-  fetchState();
+  try {
+    const res = await fetch("/api/vault/" + encodeURIComponent(id), { method: "DELETE" });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || "Failed to delete stored password");
+      return;
+    }
+    showToast("Stored password forgotten");
+    fetchState();
+  } catch (err) {
+    showToast("Failed to delete stored password: " + ((err && err.message) || "network error"));
+  }
 };
 
 window.saveAccountHomeBranch = async function (acctNo, btn) {
   const inp = btn.parentElement.querySelector(".acct-hb-inp");
   const branch = inp ? inp.value.trim() : "";
   if (!branch) return;
-  await fetch("/api/settings/home-branch", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ account_no: acctNo, home_branch: branch }),
-  });
-  showToast(`Home branch updated for ..${acctNo.slice(-4)}`);
-  fetchState();
+  try {
+    const res = await fetch("/api/settings/home-branch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account_no: acctNo, home_branch: branch }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || "Failed to update home branch");
+      return;
+    }
+    showToast(`Home branch updated for ..${acctNo.slice(-4)}`);
+    fetchState();
+  } catch (err) {
+    showToast("Failed to update home branch: " + ((err && err.message) || "network error"));
+  }
 };
 
 window.jumpToMonth = function (monthKey) {
@@ -1817,7 +1973,7 @@ async function acceptSuggestionByIdx(idx, btn) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sources: [s.a, s.b], canonical: s.suggested_canonical }),
     });
-    const out = await res.json();
+    const out = await res.json().catch(() => ({}));
     if (!res.ok) {
       showToast(out.error || "Merge failed");
       return;
@@ -1835,15 +1991,25 @@ async function dismissSuggestionByIdx(idx, btn) {
   const s = sugs[idx];
   if (!s) return;
   if (btn) btn.disabled = true;
-  const qs = buildFilterQuery() + "&include_state=1";
-  const res = await fetch("/api/rules/dismiss-suggestion?" + qs, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ a: s.a, b: s.b }),
-  });
-  const out = await res.json();
-  if (out.state) applyStatePayload(out.state);
-  else await fetchState();
+  try {
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch("/api/rules/dismiss-suggestion?" + qs, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ a: s.a, b: s.b }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (btn) btn.disabled = false;
+      showToast(out.error || "Failed to ignore suggestion");
+      return;
+    }
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    showToast("Failed to ignore suggestion: " + ((err && err.message) || "network error"));
+  }
 }
 
 async function mergeAllSuggestions(btn) {
@@ -2399,13 +2565,22 @@ async function saveManualStatement() {
 }
 
 async function savePartyRemark(party, remark) {
-  await fetch("/api/party/remark", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ party, remark }),
-  });
-  showToast("Saved note for " + party);
-  fetchState();
+  try {
+    const res = await fetch("/api/party/remark", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ party, remark }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(out.error || "Failed to save note for " + party);
+      return;
+    }
+    showToast("Saved note for " + party);
+    fetchState();
+  } catch (err) {
+    showToast("Failed to save note: " + ((err && err.message) || "network error"));
+  }
 }
 
 function switchTab(tabId) {
@@ -2643,15 +2818,30 @@ async function processUploadQueue() {
             account_no: meta.account_no || "",
             account_type: meta.account_type || "UNKNOWN",
           }));
-          const uRes = await fetch("/api/upload", { method: "POST", body: ufd });
-          const uData = await uRes.json();
+          let uRes = await fetch("/api/upload", { method: "POST", body: ufd });
+          let uData = await uRes.json().catch(() => ({}));
+          if (uRes.status === 409 && uData.duplicate) {
+            const keepAnyway = await askConfirm(
+              "Duplicate Statement Detected",
+              `${uData.message} Import anyway as a separate file?`,
+              "Import Anyway",
+              "btn-primary"
+            );
+            if (keepAnyway) {
+              ufd.append("force", "true");
+              uRes = await fetch("/api/upload", { method: "POST", body: ufd });
+              uData = await uRes.json().catch(() => ({}));
+            } else {
+              continue;
+            }
+          }
           if (!uRes.ok) {
             showToast(uData.error || "Import failed for " + file.name);
           } else {
             showToast(`Imported ${file.name} (${meta.bank_name || "Statement"})`);
           }
         } else {
-          openMappingModal(file, info);
+          await openMappingModal(file, info);
         }
       }
     }
@@ -2692,62 +2882,108 @@ function enqueueFiles(fileList) {
 }
 
 function openMappingModal(file, info) {
-  const fields = [
-    ["date", "Date Column *"],
-    ["particulars", "Particulars / Narration *"],
-    ["withdrawal", "Withdrawals / Debit"],
-    ["deposit", "Deposits / Credit"],
-    ["amount", "Single Amount (if combined)"],
-    ["dr_cr", "Dr/Cr Type (if single amount)"],
-    ["balance", "Running Balance"],
-    ["chq_no", "Cheque / Ref No"],
-  ];
-  const optsHtml = (selectedIdx) =>
-    `<option value="">-- None --</option>` +
-    info.headers.map((h, i) => `<option value="${i}" ${selectedIdx === i ? "selected" : ""}>${esc(h || "Col " + (i + 1))}</option>`).join("");
+  return new Promise((resolve) => {
+    const modal = document.getElementById("mapModal");
+    let settled = false;
+    const finish = (imported) => {
+      if (settled) return;
+      settled = true;
+      modal.classList.add("hidden");
+      modal._onDismiss = null;
+      resolve(imported);
+    };
+    modal._onDismiss = () => finish(false);
+    modal.querySelectorAll(".modal-close").forEach((b) => {
+      b.onclick = () => finish(false);
+    });
 
-  const meta = info.detected_metadata || {};
-  const body = document.getElementById("mapModalBody");
-  body.innerHTML = `
-    <p><strong>${esc(file.name)}</strong> (detected header row #${info.header_row_index + 1})</p>
-    <div class="two-col" style="margin-bottom:12px">
-      ${fields.map(([k, lbl]) => `
-        <div><label><strong>${lbl}</strong></label>
-        <select class="control map-sel" data-field="${k}" style="width:100%">${optsHtml(info.suggested_mapping[k])}</select></div>
-      `).join("")}
-    </div>
-    <div class="two-col" style="margin-bottom:12px">
-      <div><label><strong>Bank Name:</strong></label><input id="inpMapBankName" class="control" value="${esc(meta.bank_name || "Imported Statement")}" style="width:100%;margin-top:4px" /></div>
-      <div><label><strong>Account Type:</strong></label>
+    const fields = [
+      ["date", "Date Column *"],
+      ["particulars", "Particulars / Narration *"],
+      ["withdrawal", "Withdrawals / Debit"],
+      ["deposit", "Deposits / Credit"],
+      ["amount", "Single Amount (if combined)"],
+      ["dr_cr", "Dr/Cr Type (if single amount)"],
+      ["balance", "Running Balance"],
+      ["chq_no", "Cheque / Ref No"],
+    ];
+    const optsHtml = (selectedIdx) =>
+      `<option value="">-- None --</option>` +
+      info.headers.map((h, i) => `<option value="${i}" ${selectedIdx === i ? "selected" : ""}>${esc(h || "Col " + (i + 1))}</option>`).join("");
+
+    const meta = info.detected_metadata || {};
+    const body = document.getElementById("mapModalBody");
+    body.innerHTML = `
+      <p><strong>${esc(file.name)}</strong> (detected header row #${info.header_row_index + 1})</p>
+      <div class="two-col" style="margin-bottom:12px">
+        ${fields.map(([k, lbl]) => `
+          <div><label><strong>${lbl}</strong></label>
+          <select class="control map-sel" data-field="${k}" style="width:100%">${optsHtml(info.suggested_mapping[k])}</select></div>
+        `).join("")}
+      </div>
+      <div class="two-col" style="margin-bottom:12px">
+        <div><label><strong>Bank Name:</strong></label><input id="inpMapBankName" class="control" value="${esc(meta.bank_name || "Imported Statement")}" style="width:100%;margin-top:4px" /></div>
+        <div><label><strong>Account Number:</strong></label><input id="inpMapAcctNo" class="control" value="${esc(meta.account_no || "")}" placeholder="Optional" style="width:100%;margin-top:4px" /></div>
+      </div>
+      <div style="margin-bottom:12px">
+        <label><strong>Account Type:</strong></label>
         <select id="inpMapAcctType" class="control" style="width:100%;margin-top:4px">
-          <option value="SAVINGS" ${meta.account_type === "SAVINGS" ? "selected" : ""}>Savings</option><option value="CURRENT" ${meta.account_type === "CURRENT" ? "selected" : ""}>Current</option><option value="CC" ${meta.account_type === "CC" ? "selected" : ""}>CC</option><option value="OD" ${meta.account_type === "OD" ? "selected" : ""}>OD</option>
+          <option value="SAVINGS" ${meta.account_type === "SAVINGS" ? "selected" : ""}>Savings</option>
+          <option value="CURRENT" ${meta.account_type === "CURRENT" ? "selected" : ""}>Current</option>
+          <option value="CC" ${meta.account_type === "CC" ? "selected" : ""}>CC</option>
+          <option value="OD" ${meta.account_type === "OD" ? "selected" : ""}>OD</option>
+          <option value="LOAN" ${meta.account_type === "LOAN" ? "selected" : ""}>Loan</option>
         </select>
       </div>
-    </div>
-    <div class="modal-actions"><button id="btnConfirmMapImport" class="btn btn-primary">Import Statement</button></div>
-  `;
-  document.getElementById("mapModal").classList.remove("hidden");
+      <div class="modal-actions">
+        <button type="button" id="btnCancelMapImport" class="btn btn-secondary">Cancel</button>
+        <button type="button" id="btnConfirmMapImport" class="btn btn-primary">Import Statement</button>
+      </div>
+    `;
+    modal.classList.remove("hidden");
 
-  document.getElementById("btnConfirmMapImport").onclick = async () => {
-    const cmap = {};
-    body.querySelectorAll(".map-sel").forEach((s) => {
-      cmap[s.dataset.field] = s.value === "" ? null : Number(s.value);
-    });
-    const fd = new FormData();
-    fd.append("file", file);
-    fd.append("mapping", JSON.stringify({
-      header_row_index: info.header_row_index,
-      column_map: cmap,
-      bank_name: document.getElementById("inpMapBankName").value || "Imported Statement",
-      account_type: document.getElementById("inpMapAcctType").value || "UNKNOWN",
-    }));
-    const res = await fetch("/api/upload", { method: "POST", body: fd });
-    const data = await res.json();
-    if (!res.ok) return showToast(data.error || "Import failed");
-    document.getElementById("mapModal").classList.add("hidden");
-    showToast("Imported " + file.name);
-    fetchState();
-  };
+    const cancelBtn = document.getElementById("btnCancelMapImport");
+    if (cancelBtn) cancelBtn.onclick = () => finish(false);
+
+    document.getElementById("btnConfirmMapImport").onclick = async () => {
+      const cmap = {};
+      body.querySelectorAll(".map-sel").forEach((s) => {
+        cmap[s.dataset.field] = s.value === "" ? null : Number(s.value);
+      });
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("mapping", JSON.stringify({
+        header_row_index: info.header_row_index,
+        column_map: cmap,
+        bank_name: document.getElementById("inpMapBankName").value || "Imported Statement",
+        account_no: document.getElementById("inpMapAcctNo").value.trim(),
+        account_type: document.getElementById("inpMapAcctType").value || "UNKNOWN",
+      }));
+      let res = await fetch("/api/upload", { method: "POST", body: fd });
+      let data = await res.json().catch(() => ({}));
+      if (res.status === 409 && data.duplicate) {
+        const keepAnyway = await askConfirm(
+          "Duplicate Statement Detected",
+          `${data.message} Import anyway as a separate file?`,
+          "Import Anyway",
+          "btn-primary"
+        );
+        if (!keepAnyway) {
+          finish(false);
+          return;
+        }
+        fd.append("force", "true");
+        res = await fetch("/api/upload", { method: "POST", body: fd });
+        data = await res.json().catch(() => ({}));
+      }
+      if (!res.ok) {
+        showToast(data.error || "Import failed");
+        return;
+      }
+      showToast("Imported " + file.name);
+      finish(true);
+    };
+  });
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -2783,13 +3019,86 @@ document.addEventListener("DOMContentLoaded", () => {
     const pair = entries[Number(btn.dataset.undoIdx)];
     if (!pair) return;
     btn.disabled = true;
-    const qs = buildFilterQuery() + "&include_state=1&raw=" + encodeURIComponent(pair[0]);
-    const res = await fetch("/api/rules/alias?" + qs, { method: "DELETE" });
-    const out = await res.json();
-    showToast("Alias undone & marked ignored");
-    if (out.state) applyStatePayload(out.state);
-    else fetchState();
+    try {
+      const qs = buildFilterQuery() + "&include_state=1&raw=" + encodeURIComponent(pair[0]);
+      const res = await fetch("/api/rules/alias?" + qs, { method: "DELETE" });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(out.error || `Failed to undo alias (HTTP ${res.status})`);
+        return;
+      }
+      showToast("Alias undone & marked ignored");
+      if (out.state) applyStatePayload(out.state);
+      else fetchState();
+    } catch (err) {
+      showToast("Failed to undo alias: " + ((err && err.message) || "network error"));
+    } finally {
+      btn.disabled = false;
+    }
   });
+
+  // Delegated listeners for dynamically rendered data-* controls (no inline onclick quotes)
+  const auditStripChips = document.getElementById("auditStripChips");
+  if (auditStripChips) {
+    auditStripChips.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-audit-jump]");
+      if (btn) window.jumpToAudit(btn.dataset.auditJump);
+    });
+  }
+  const monthlySummaryBody = document.getElementById("monthlySummaryBody");
+  if (monthlySummaryBody) {
+    monthlySummaryBody.addEventListener("click", (e) => {
+      const tr = e.target.closest("[data-month-jump]");
+      if (tr) window.jumpToMonth(tr.dataset.monthJump);
+    });
+  }
+  const accountHomeBranchRows = document.getElementById("accountHomeBranchRows");
+  if (accountHomeBranchRows) {
+    accountHomeBranchRows.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-save-hb]");
+      if (btn) window.saveAccountHomeBranch(btn.dataset.saveHb, btn);
+    });
+  }
+  const lockedFilesBanner = document.getElementById("lockedFilesBanner");
+  if (lockedFilesBanner) {
+    lockedFilesBanner.addEventListener("click", (e) => {
+      const uBtn = e.target.closest("[data-unlock-file]");
+      if (uBtn) {
+        window.promptUnlockExisting(uBtn.dataset.unlockFile);
+        return;
+      }
+      const dBtn = e.target.closest("[data-delete-file]");
+      if (dBtn) window.confirmDeleteUploadedFile(dBtn.dataset.deleteFile);
+    });
+  }
+  const loadedFilesList = document.getElementById("loadedFilesList");
+  if (loadedFilesList) {
+    loadedFilesList.addEventListener("change", (e) => {
+      const chk = e.target.closest("[data-toggle-file]");
+      if (chk) window.toggleStatementExcluded(chk.dataset.toggleFile, !chk.checked);
+    });
+    loadedFilesList.addEventListener("click", (e) => {
+      const editBtn = e.target.closest("[data-edit-manual-stmt]");
+      if (editBtn) {
+        openManualStatementModal(editBtn.dataset.editManualStmt);
+        return;
+      }
+      const delBtn = e.target.closest("[data-delete-file]");
+      if (delBtn) {
+        window.confirmDeleteUploadedFile(delBtn.dataset.deleteFile);
+        return;
+      }
+      const modeBtn = e.target.closest("[data-save-stmt-mode]");
+      if (modeBtn) window.saveStatementMode(modeBtn);
+    });
+  }
+  const vaultBody = document.getElementById("vaultBody");
+  if (vaultBody) {
+    vaultBody.addEventListener("click", (e) => {
+      const delBtn = e.target.closest("[data-vault-del-id]");
+      if (delBtn) window.confirmDeleteVaultEntry(delBtn.dataset.vaultDelId, delBtn.dataset.vaultDelLabel || "");
+    });
+  }
 
   // Delegated listeners for Party Tally table & Yearly Comparison party click
   const partyTallyBody = document.getElementById("partyTallyBody");
@@ -2818,6 +3127,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const allTxnsBody = document.getElementById("allTxnsBody");
   if (allTxnsBody) {
+    allTxnsBody.addEventListener("click", (e) => {
+      const editBtn = e.target.closest("[data-edit-txn]");
+      if (editBtn) window.openEditTxn(editBtn.dataset.editTxn);
+    });
     allTxnsBody.addEventListener("change", (e) => {
       if (e.target.classList.contains("txn-cat-sel")) {
         assignTxnCategory(e.target.dataset.txnId, e.target.value, e.target.dataset.prevCat || "", e.target);
@@ -2829,6 +3142,21 @@ document.addEventListener("DOMContentLoaded", () => {
     selfOtherBody.addEventListener("change", (e) => {
       if (e.target.classList.contains("txn-cat-sel")) {
         assignTxnCategory(e.target.dataset.txnId, e.target.value, e.target.dataset.prevCat || "", e.target);
+      }
+    });
+  }
+
+  const drawerTableWrap = document.getElementById("drawerTableWrap");
+  if (drawerTableWrap) {
+    drawerTableWrap.addEventListener("click", (e) => {
+      const editBtn = e.target.closest("[data-drawer-edit-txn]");
+      if (editBtn) {
+        window.openEditTxn(editBtn.dataset.drawerEditTxn);
+        return;
+      }
+      const removeBtn = e.target.closest("[data-drawer-remove-txn]");
+      if (removeBtn) {
+        removeTxnFromPartyDrawer(removeBtn.dataset.drawerRemoveTxn);
       }
     });
   }
@@ -2899,8 +3227,23 @@ document.addEventListener("DOMContentLoaded", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) return showToast("Failed to save client");
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) return showToast(out.error || "Failed to save client");
     document.getElementById("clientModal").classList.add("hidden");
+    if (!isEdit) {
+      state.filter = defaultFilterState();
+      state.partyFilter = "ALL";
+      state.partyStatusFilter = "";
+      state.ycFilter = "ALL";
+      state.txnFilter = "ALL";
+      state.selectedParties.clear();
+      state.txnById.clear();
+      state.clientsSignature = "";
+      const sInp = document.getElementById("inpSearch");
+      if (sInp) sInp.value = "";
+      closePartyDrawer();
+      resetPages();
+    }
     showToast(isEdit ? "Updated client profile" : "Created workspace for " + name);
     await fetchState();
     if (!isEdit) switchTab("rules-import");
@@ -2923,11 +3266,28 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnConfirmDeleteClient").addEventListener("click", async () => {
     const cid = state.data && state.data.active_client_id;
     if (!cid) return;
-    await fetch(`/api/clients/${encodeURIComponent(cid)}`, { method: "DELETE" });
-    document.getElementById("deleteClientModal").classList.add("hidden");
-    closePartyDrawer();
-    showToast("Client workspace deleted");
-    fetchState();
+    try {
+      const res = await fetch(`/api/clients/${encodeURIComponent(cid)}`, { method: "DELETE" });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) return showToast(out.error || `Failed to delete client (HTTP ${res.status})`);
+      document.getElementById("deleteClientModal").classList.add("hidden");
+      state.filter = defaultFilterState();
+      state.partyFilter = "ALL";
+      state.partyStatusFilter = "";
+      state.ycFilter = "ALL";
+      state.txnFilter = "ALL";
+      state.selectedParties.clear();
+      state.txnById.clear();
+      state.clientsSignature = "";
+      const sInp = document.getElementById("inpSearch");
+      if (sInp) sInp.value = "";
+      closePartyDrawer();
+      resetPages();
+      showToast("Client workspace deleted");
+      fetchState();
+    } catch (err) {
+      showToast("Failed to delete client: " + ((err && err.message) || "network error"));
+    }
   });
 
   // PDF Password Submit, Skip, Cancel & Enter-key handling
@@ -2988,7 +3348,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Scope & Filter controls
-  document.querySelectorAll(".scope-pill").forEach((b) => {
+  document.querySelectorAll(".scope-pill[data-scope]").forEach((b) => {
     b.addEventListener("click", () => { state.filter.scope = b.dataset.scope; resetPages(); fetchState(); });
   });
   document.getElementById("selFy").addEventListener("change", (e) => { state.filter.fy = e.target.value; resetPages(); fetchState(); });
@@ -2998,7 +3358,19 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("inpTo").addEventListener("change", (e) => { state.filter.date_to = e.target.value; resetPages(); fetchState(); });
   document.getElementById("selBank").addEventListener("change", (e) => { state.filter.bank = e.target.value; resetPages(); fetchState(); });
   document.getElementById("selAcctType").addEventListener("change", (e) => { state.filter.account_type = e.target.value; resetPages(); fetchState(); });
-  document.getElementById("selAccount").addEventListener("change", (e) => { state.filter.account_no = e.target.value; state.filter.account_keys = []; resetPages(); fetchState(); });
+  document.getElementById("selAccount").addEventListener("change", (e) => {
+    const selOpt = e.target.options && e.target.options[e.target.selectedIndex];
+    const val = e.target.value;
+    if (val && selOpt && selOpt.dataset.isKey === "1") {
+      state.filter.account_no = "";
+      state.filter.account_keys = [val];
+    } else {
+      state.filter.account_no = val;
+      state.filter.account_keys = [];
+    }
+    resetPages();
+    fetchState();
+  });
   document.getElementById("selChannel").addEventListener("change", (e) => { state.filter.channel = e.target.value; resetPages(); fetchState(); });
 
   let searchTimer = null;
@@ -3150,18 +3522,23 @@ document.addEventListener("DOMContentLoaded", () => {
       document.getElementById("mergeModal").classList.add("hidden");
       return;
     }
-    const qs = buildFilterQuery() + "&include_state=1";
-    const res = await fetch("/api/rules/merge?" + qs, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sources, canonical }),
-    });
-    const out = await res.json();
-    state.selectedParties.clear();
-    document.getElementById("mergeModal").classList.add("hidden");
-    showToast(`Merged into "${canonical}"`);
-    if (out.state) applyStatePayload(out.state);
-    else fetchState();
+    try {
+      const qs = buildFilterQuery() + "&include_state=1";
+      const res = await fetch("/api/rules/merge?" + qs, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sources, canonical }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) return showToast(out.error || `Failed to merge parties (HTTP ${res.status})`);
+      state.selectedParties.clear();
+      document.getElementById("mergeModal").classList.add("hidden");
+      showToast(`Merged into "${canonical}"`);
+      if (out.state) applyStatePayload(out.state);
+      else fetchState();
+    } catch (err) {
+      showToast("Failed to merge parties: " + ((err && err.message) || "network error"));
+    }
   });
 
   // Party Modal controls + Click-outside-to-close on all non-onboarding modals
@@ -3174,6 +3551,10 @@ document.addEventListener("DOMContentLoaded", () => {
       if (m.id === "clientModal" && state.data && state.data.pick_client_required) {
         m.classList.add("hidden");
         openPickClientModal(state.data);
+        return;
+      }
+      if (typeof m._onDismiss === "function") {
+        m._onDismiss();
         return;
       }
       if (m.id === "partyModal") {
@@ -3201,29 +3582,35 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnExportPartyPdf").addEventListener("click", () => {
     if (!state.drawerParty) return;
     const grp = state.drawerMode === "month" ? "month" : (state.drawerMode === "year" ? "year" : "none");
-    window.location.href = `/api/export/party?party=${encodeURIComponent(state.drawerParty)}&format=pdf&group_by=${grp}&` + buildFilterQuery();
+    downloadViaFetch(`/api/export/party?party=${encodeURIComponent(state.drawerParty)}&format=pdf&group_by=${grp}&` + buildFilterQuery(), "Party_Ledger.pdf");
   });
   document.getElementById("btnExportPartyXlsx").addEventListener("click", () => {
     if (!state.drawerParty) return;
     const grp = state.drawerMode === "month" ? "month" : (state.drawerMode === "year" ? "year" : "none");
-    window.location.href = `/api/export/party?party=${encodeURIComponent(state.drawerParty)}&format=xlsx&group_by=${grp}&` + buildFilterQuery();
+    downloadViaFetch(`/api/export/party?party=${encodeURIComponent(state.drawerParty)}&format=xlsx&group_by=${grp}&` + buildFilterQuery(), "Party_Ledger.xlsx");
   });
   document.getElementById("btnExportPartyCsv").addEventListener("click", () => {
     if (!state.drawerParty) return;
     const grp = state.drawerMode === "month" ? "month" : (state.drawerMode === "year" ? "year" : "none");
-    window.location.href = `/api/export/party?party=${encodeURIComponent(state.drawerParty)}&format=csv&group_by=${grp}&` + buildFilterQuery();
+    downloadViaFetch(`/api/export/party?party=${encodeURIComponent(state.drawerParty)}&format=csv&group_by=${grp}&` + buildFilterQuery(), "Party_Ledger.csv");
   });
 
   document.getElementById("btnSaveHomeBranch").addEventListener("click", async () => {
     const branch = document.getElementById("inpHomeBranch").value.trim();
     if (!branch) return;
-    await fetch("/api/settings/home-branch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ home_branch: branch }),
-    });
-    showToast("Default Home Branch set to " + branch.toUpperCase());
-    fetchState();
+    try {
+      const res = await fetch("/api/settings/home-branch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ home_branch: branch }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) return showToast(out.error || `Failed to save home branch (HTTP ${res.status})`);
+      showToast("Default Home Branch set to " + branch.toUpperCase());
+      fetchState();
+    } catch (err) {
+      showToast("Failed to save home branch: " + ((err && err.message) || "network error"));
+    }
   });
 
   // Export dropdown
@@ -3234,16 +3621,16 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("click", () => document.getElementById("exportDropdown").classList.add("hidden"));
   document.getElementById("dlPdfFull").addEventListener("click", (e) => {
     e.preventDefault();
-    window.location.href = "/api/export/pdf?" + buildFilterQuery();
+    downloadViaFetch("/api/export/pdf?" + buildFilterQuery(), "LedgerLens_Audit_Report.pdf");
   });
   document.getElementById("dlExcelFull").addEventListener("click", (e) => {
     e.preventDefault();
-    window.location.href = "/api/export/excel?" + buildFilterQuery();
+    downloadViaFetch("/api/export/excel?" + buildFilterQuery(), "Cleaned_Bank_Statements.xlsx");
   });
   document.querySelectorAll(".dl-csv").forEach((a) => {
     a.addEventListener("click", (e) => {
       e.preventDefault();
-      window.location.href = `/api/export/csv?dataset=${a.dataset.csv}&` + buildFilterQuery();
+      downloadViaFetch(`/api/export/csv?dataset=${encodeURIComponent(a.dataset.csv)}&` + buildFilterQuery(), `${a.dataset.csv}.csv`);
     });
   });
 
@@ -3395,11 +3782,17 @@ document.addEventListener("DOMContentLoaded", () => {
       txn_id: t.txn_id,
       raw_party: t.raw_party,
       particulars: particularsVal,
-      party_name: (!particularsChanged || partyChanged || (existingOv && existingOv.party_name)) ? partyInput : (orig.party_name || partyInput),
-      entity_group: groupInput || (orig.entity_group || ""),
       remark: document.getElementById("editTxnRemark").value,
       apply_to_all_raw: document.getElementById("editTxnApplyAll").checked,
     };
+    if (partyChanged) {
+      payload.party_name = partyInput;
+    } else if (existingOv && existingOv.party_name && !particularsChanged) {
+      payload.party_name = existingOv.party_name;
+    }
+    if (groupChanged) {
+      payload.entity_group = groupInput;
+    }
     if (shouldRecalc || t.is_manual_row) {
       payload.txn_type = typeVal;
       payload.amount = amtRaw;
@@ -3482,17 +3875,22 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnResetTxnOverride").addEventListener("click", async () => {
     const t = state.editingTxn;
     if (!t) return;
-    const qs = buildFilterQuery() + "&include_state=1";
-    const res = await fetch("/api/transaction/override?" + qs, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ txn_id: t.txn_id, reset: true }),
-    });
-    const out = await res.json();
-    document.getElementById("editTxnModal").classList.add("hidden");
-    showToast("Restored original parsed values");
-    if (out.state) applyStatePayload(out.state);
-    else fetchState();
+    try {
+      const qs = buildFilterQuery() + "&include_state=1";
+      const res = await fetch("/api/transaction/override?" + qs, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ txn_id: t.txn_id, reset: true }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) return showToast(out.error || `Failed to reset transaction (HTTP ${res.status})`);
+      document.getElementById("editTxnModal").classList.add("hidden");
+      showToast("Restored original parsed values");
+      if (out.state) applyStatePayload(out.state);
+      else fetchState();
+    } catch (err) {
+      showToast("Failed to reset transaction: " + ((err && err.message) || "network error"));
+    }
   });
 
   document.getElementById("btnDeleteManualTxn").addEventListener("click", async () => {
@@ -3665,39 +4063,61 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".modal-close").forEach((b) => {
     b.addEventListener("click", () => {
       const m = b.closest(".modal");
-      if (m && m.id === "passwordModal") {
+      if (!m) return;
+      if (m.id === "passwordModal") {
         cancelPasswordPrompt();
         return;
       }
-      if (m && m.id === "clientModal" && state.data && state.data.pick_client_required) {
+      if (m.id === "clientModal" && state.data && state.data.pick_client_required) {
         m.classList.add("hidden");
         openPickClientModal(state.data);
         return;
       }
-      if (m) m.classList.add("hidden");
+      if (typeof m._onDismiss === "function") {
+        m._onDismiss();
+        return;
+      }
+      m.classList.add("hidden");
     });
   });
 
   bindFilterModalControls();
 
-  // Keyboard shortcuts: Esc closes drawer/modals, '/' focuses Search, 'f' opens Filters modal
+  // Keyboard shortcuts: Esc closes topmost modal/drawer, '/' focuses Search, 'f' opens Filters modal
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      document.querySelectorAll(".modal:not(.hidden)").forEach((m) => {
-        if (m.id === "pickClientModal" && state.data && state.data.pick_client_required) return;
-        if (m.id === "clientModal" && state.data && state.data.needs_onboarding) return;
-        if (m.id === "clientModal" && state.data && state.data.pick_client_required) {
-          m.classList.add("hidden");
+      const openModals = Array.from(document.querySelectorAll(".modal:not(.hidden)"));
+      if (openModals.length) {
+        let top = openModals[0];
+        let topZ = Number.parseInt(window.getComputedStyle(top).zIndex, 10) || 0;
+        for (let i = 1; i < openModals.length; i += 1) {
+          const z = Number.parseInt(window.getComputedStyle(openModals[i]).zIndex, 10) || 0;
+          if (z >= topZ) {
+            top = openModals[i];
+            topZ = z;
+          }
+        }
+        if (top.id === "pickClientModal" && state.data && state.data.pick_client_required) return;
+        if (top.id === "clientModal" && state.data && state.data.needs_onboarding) return;
+        if (top.id === "clientModal" && state.data && state.data.pick_client_required) {
+          top.classList.add("hidden");
           openPickClientModal(state.data);
           return;
         }
-        if (m.id === "passwordModal") {
+        if (top.id === "passwordModal") {
           cancelPasswordPrompt();
           return;
         }
-        m.classList.add("hidden");
-      });
-      closePartyDrawer();
+        if (typeof top._onDismiss === "function") {
+          top._onDismiss();
+          return;
+        }
+        if (top.id === "partyModal") {
+          closePartyDrawer();
+          return;
+        }
+        top.classList.add("hidden");
+      }
     } else if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
       e.preventDefault();
       document.getElementById("inpSearch").focus();
@@ -4052,23 +4472,21 @@ function askTxnCategoryScope({ partyName, txnCount, newCategory, prevCategory })
     inpSplit.focus();
     inpSplit.select();
 
-    const onKeyDown = (e) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        cleanup({ action: "cancel" });
-      }
-    };
+    let settled = false;
     const cleanup = (result) => {
+      if (settled) return;
+      settled = true;
       modal.classList.add("hidden");
+      delete modal._onDismiss;
       btnAll.onclick = null;
       btnRename.onclick = null;
       btnSingle.onclick = null;
       inpSplit.onkeydown = null;
-      document.removeEventListener("keydown", onKeyDown);
+      modal.querySelectorAll(".modal-close").forEach((b) => { b.onclick = null; });
       resolve(result);
     };
 
-    document.addEventListener("keydown", onKeyDown);
+    modal._onDismiss = () => cleanup({ action: "cancel" });
     btnAll.onclick = () => cleanup({ action: "move_all" });
     btnSingle.onclick = () => cleanup({ action: "single_only" });
     const confirmRename = () => {
@@ -4166,26 +4584,9 @@ async function assignTxnCategory(txnId, categoryCode, prevCode = "", selectEl = 
   }
 }
 
-async function quickRenameParty(oldName) {
-  const next = window.prompt(`Rename party "${oldName}" to:`, oldName);
-  if (next === null) return;
-  const trimmed = next.trim().toUpperCase();
-  if (!trimmed || trimmed === oldName.toUpperCase()) return;
-  try {
-    const res = await fetch("/api/party/rename?" + buildFilterQuery() + "&include_state=1", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ old_name: oldName, new_name: trimmed }),
-    });
-    const out = await res.json();
-    if (!res.ok) { showToast(out.error || "Rename failed"); return; }
-    showToast(`Renamed → ${trimmed}`);
-    state.selectedParties.delete(oldName);
-    if (out.state) applyStatePayload(out.state);
-    else await fetchState();
-  } catch (err) {
-    showToast("Failed to rename party");
-  }
+function quickRenameParty(oldName) {
+  if (!oldName) return;
+  openManualMergeModal([oldName]);
 }
 
 // =========================================================================
@@ -4382,7 +4783,7 @@ function _buildFilterFromModal() {
 
 function applyDatePreset(kind) {
   const today = new Date();
-  const iso = (d) => d.toISOString().slice(0, 10);
+  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   const fromEl = document.getElementById("fmDateFrom");
   const toEl = document.getElementById("fmDateTo");
   if (kind === "all") { fromEl.value = ""; toEl.value = ""; return; }
@@ -4453,9 +4854,11 @@ function bindFilterModalControls() {
       const k = (state.data && state.data.kpis) || {};
       const avail = k.available_account_summaries || k.account_summaries || [];
       const q = (state.fmAcctSearch || "").trim().toLowerCase();
-      avail.filter((a) => !q || (a.account_label || "").toLowerCase().includes(q)).forEach((a) => {
-        state.fmSelectedAccts.add(a.account_key || a.account_no || a.account_label);
-      });
+      avail
+        .filter((a) => !q || (a.account_label || "").toLowerCase().includes(q) || (a.account_no || "").toLowerCase().includes(q))
+        .forEach((a) => {
+          state.fmSelectedAccts.add(a.account_key || a.account_no || a.account_label);
+        });
       renderFmAccounts();
     });
   }
@@ -4680,7 +5083,8 @@ function initBackupControls() {
         pendingInspect = data;
         const clients = data.clients || [];
         const isSingle = clients.length === 1;
-        if (optOverwriteActive) optOverwriteActive.classList.toggle("hidden", !isSingle);
+        const hasActiveClient = Boolean(state.data && state.data.active_client_id);
+        if (optOverwriteActive) optOverwriteActive.classList.toggle("hidden", !isSingle || !hasActiveClient);
         if (optCreateNew) optCreateNew.classList.toggle("hidden", !isSingle);
         if (selMode) selMode.value = "overwrite_matching";
 
@@ -4728,13 +5132,23 @@ function initBackupControls() {
         return;
       }
 
+      const activeCid = (state.data && state.data.active_client_id) || "";
+      const activeName = (state.data && state.data.client_profile && state.data.client_profile.name) || activeCid || "current client";
       const overwriteCount = (pendingInspect.will_overwrite_ids || []).length;
       const confirmMsg = mode === "overwrite_all"
         ? "This will REPLACE your entire local workspace with the backup (removing local clients not in the backup). Continue?"
-        : overwriteCount > 0
-          ? `This will OVERWRITE ${overwriteCount} existing local client(s) with the backup data (unrelated clients will be kept). Continue?`
-          : "Import this backup into your workspace?";
-      if (!window.confirm(confirmMsg)) return;
+        : mode === "overwrite_client"
+          ? `This will OVERWRITE the active client "${activeName}" (${activeCid}) with the backup data. Continue?`
+          : overwriteCount > 0
+            ? `This will OVERWRITE ${overwriteCount} existing local client(s) with the backup data (unrelated clients will be kept). Continue?`
+            : "Import this backup into your workspace?";
+      const ok = await askConfirm(
+        "Restore Workspace Backup",
+        confirmMsg,
+        "Restore",
+        mode === "overwrite_all" ? "btn-danger-solid" : "btn-primary"
+      );
+      if (!ok) return;
 
       btnRestore.disabled = true;
       if (importStatus) importStatus.textContent = "Restoring backup...";
@@ -4742,7 +5156,7 @@ function initBackupControls() {
         const fd = new FormData();
         fd.append("file", pendingBackupFile);
         fd.append("mode", mode);
-        fd.append("target_client_id", (state.data && state.data.active_client_id) || "");
+        fd.append("target_client_id", activeCid);
         fd.append("passphrase", passphrase);
         fd.append("skip_vault", skipVault ? "1" : "0");
 
@@ -4760,7 +5174,17 @@ function initBackupControls() {
         const msg = `Restored ${imp} client(s)${ov ? ` (${ov} overwritten)` : ""}.`;
         if (importStatus) importStatus.textContent = msg;
         showToast(msg);
+        state.filter = defaultFilterState();
+        state.partyFilter = "ALL";
+        state.partyStatusFilter = "";
+        state.ycFilter = "ALL";
+        state.txnFilter = "ALL";
+        state.selectedParties.clear();
+        state.txnById.clear();
         state.clientsSignature = "";
+        const sInp = document.getElementById("inpSearch");
+        if (sInp) sInp.value = "";
+        resetPages();
         closePartyDrawer();
         if (data.state) applyStatePayload(data.state);
         else fetchState();
@@ -4774,3 +5198,395 @@ function initBackupControls() {
     });
   }
 }
+
+/* --- SELF / OWN TRANSFER FINDER & REVIEW MODAL --- */
+const _stModalState = {
+  data: null,
+  tab: "pairs",
+  selected: new Set(),
+  edits: new Map(), // pair_id -> { party_name, entity_group }
+  unmatchedEdits: new Map(), // txn_id -> { party_name, entity_group }
+  bound: false,
+  searchTimer: null,
+};
+
+function _stConfMeta(conf) {
+  if (conf === "high") return { cls: "st-conf-high", cardCls: "st-card-high", label: "High" };
+  if (conf === "medium") return { cls: "st-conf-med", cardCls: "st-card-med", label: "Medium" };
+  return { cls: "st-conf-low", cardCls: "st-card-low", label: "Amount + Date Only" };
+}
+
+function _stUpdateSelectedHint() {
+  const el = document.getElementById("stSelectedHint");
+  if (el) el.textContent = `${_stModalState.selected.size} selected`;
+}
+
+function _stBindOnce() {
+  if (_stModalState.bound) return;
+  _stModalState.bound = true;
+
+  const openBtn = document.getElementById("btnOpenSelfTransferModal");
+  if (openBtn) openBtn.addEventListener("click", () => openSelfTransferModal());
+
+  const refreshBtn = document.getElementById("btnStRefresh");
+  if (refreshBtn) refreshBtn.addEventListener("click", () => fetchSelfTransferCandidates());
+
+  ["selStMaxDays", "selStScope", "chkStOnlyUnclassified", "chkStAmountOnly"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", () => fetchSelfTransferCandidates());
+  });
+
+  const inpSearch = document.getElementById("inpStSearch");
+  if (inpSearch) {
+    inpSearch.addEventListener("input", () => {
+      if (_stModalState.searchTimer) clearTimeout(_stModalState.searchTimer);
+      _stModalState.searchTimer = setTimeout(() => fetchSelfTransferCandidates(), 220);
+    });
+  }
+
+  ["btnStTabPairs", "btnStTabUnmatched"].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (btn) {
+      btn.addEventListener("click", () => {
+        _stModalState.tab = btn.dataset.sttab || "pairs";
+        renderSelfTransferModal();
+      });
+    }
+  });
+
+  const selHighMed = document.getElementById("btnStSelectHighMed");
+  if (selHighMed) {
+    selHighMed.addEventListener("click", () => {
+      _stModalState.selected.clear();
+      const pairs = (_stModalState.data && _stModalState.data.pairs) || [];
+      pairs.forEach((p) => {
+        if ((p.confidence === "high" || p.confidence === "medium") && p.needs_review) {
+          _stModalState.selected.add(p.pair_id);
+        }
+      });
+      renderSelfTransferModal();
+    });
+  }
+
+  const selNone = document.getElementById("btnStSelectNone");
+  if (selNone) {
+    selNone.addEventListener("click", () => {
+      _stModalState.selected.clear();
+      renderSelfTransferModal();
+    });
+  }
+
+  const btnApplySel = document.getElementById("btnStApplySelected");
+  if (btnApplySel) {
+    btnApplySel.addEventListener("click", async () => {
+      const pairs = (_stModalState.data && _stModalState.data.pairs) || [];
+      const bulkParty = String((document.getElementById("inpStBulkParty") || {}).value || "").trim().toUpperCase();
+      const bulkCat = String((document.getElementById("selStBulkCat") || {}).value || "").trim().toUpperCase();
+      const owLock = Boolean((document.getElementById("chkStOverwriteLocked") || {}).checked);
+      const items = [];
+      pairs.forEach((p) => {
+        if (!_stModalState.selected.has(p.pair_id)) return;
+        const ed = _stModalState.edits.get(p.pair_id) || {};
+        items.push({
+          debit_txn_id: p.debit.txn_id,
+          credit_txn_id: p.credit.txn_id,
+          party_name: bulkParty || ed.party_name || p.suggested_party_name,
+          entity_group: bulkCat || ed.entity_group || p.suggested_category || "SELF_OWN",
+          overwrite_locked: owLock,
+        });
+      });
+      if (!items.length) {
+        showToast("Select at least one pair to apply");
+        return;
+      }
+      await applySelfTransferUpdates({ items });
+    });
+  }
+
+  const modal = document.getElementById("selfTransferModal");
+  if (modal) {
+    modal.addEventListener("click", async (e) => {
+      const applyPairBtn = e.target.closest("[data-st-apply-pair]");
+      if (applyPairBtn) {
+        const pid = applyPairBtn.dataset.stApplyPair;
+        const pairs = (_stModalState.data && _stModalState.data.pairs) || [];
+        const p = pairs.find((x) => x.pair_id === pid);
+        if (!p) return;
+        const ed = _stModalState.edits.get(pid) || {};
+        const owLock = Boolean((document.getElementById("chkStOverwriteLocked") || {}).checked);
+        await applySelfTransferUpdates({
+          items: [{
+            debit_txn_id: p.debit.txn_id,
+            credit_txn_id: p.credit.txn_id,
+            party_name: ed.party_name || p.suggested_party_name,
+            entity_group: ed.entity_group || p.suggested_category || "SELF_OWN",
+            overwrite_locked: owLock,
+          }],
+        });
+        return;
+      }
+      const applySingleBtn = e.target.closest("[data-st-apply-single]");
+      if (applySingleBtn) {
+        const tid = applySingleBtn.dataset.stApplySingle;
+        const rows = (_stModalState.data && _stModalState.data.unmatched_self) || [];
+        const row = rows.find((x) => x.txn_id === tid);
+        if (!row) return;
+        const ed = _stModalState.unmatchedEdits.get(tid) || {};
+        await applySelfTransferUpdates({
+          single_updates: [{
+            txn_id: tid,
+            party_name: ed.party_name || row.party_name,
+            entity_group: ed.entity_group || row.entity_group,
+            overwrite_locked: true,
+          }],
+        });
+      }
+    });
+
+    modal.addEventListener("change", (e) => {
+      const chk = e.target.closest("[data-st-select]");
+      if (chk) {
+        const pid = chk.dataset.stSelect;
+        if (chk.checked) _stModalState.selected.add(pid);
+        else _stModalState.selected.delete(pid);
+        _stUpdateSelectedHint();
+        return;
+      }
+      const catSel = e.target.closest("[data-st-cat]");
+      if (catSel) {
+        const pid = catSel.dataset.stCat;
+        const cur = _stModalState.edits.get(pid) || {};
+        cur.entity_group = catSel.value;
+        _stModalState.edits.set(pid, cur);
+        return;
+      }
+      const uCatSel = e.target.closest("[data-st-ucat]");
+      if (uCatSel) {
+        const tid = uCatSel.dataset.stUcat;
+        const cur = _stModalState.unmatchedEdits.get(tid) || {};
+        cur.entity_group = uCatSel.value;
+        _stModalState.unmatchedEdits.set(tid, cur);
+      }
+    });
+
+    modal.addEventListener("input", (e) => {
+      const pInp = e.target.closest("[data-st-party]");
+      if (pInp) {
+        const pid = pInp.dataset.stParty;
+        const cur = _stModalState.edits.get(pid) || {};
+        cur.party_name = pInp.value;
+        _stModalState.edits.set(pid, cur);
+        return;
+      }
+      const uInp = e.target.closest("[data-st-uparty]");
+      if (uInp) {
+        const tid = uInp.dataset.stUparty;
+        const cur = _stModalState.unmatchedEdits.get(tid) || {};
+        cur.party_name = uInp.value;
+        _stModalState.unmatchedEdits.set(tid, cur);
+      }
+    });
+  }
+}
+
+async function openSelfTransferModal() {
+  _stBindOnce();
+  const modal = document.getElementById("selfTransferModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  _stModalState.tab = "pairs";
+  const bulkCat = document.getElementById("selStBulkCat");
+  if (bulkCat) {
+    bulkCat.innerHTML = `<option value="">Keep row category</option>${buildCategoryOptionsHtml("SELF_OWN").replace(/ selected/g, "")}`;
+  }
+  await fetchSelfTransferCandidates();
+}
+
+async function fetchSelfTransferCandidates() {
+  const pairsEl = document.getElementById("stPairsView");
+  if (pairsEl) pairsEl.innerHTML = `<div class="hint" style="padding:18px;text-align:center">Scanning statements for self/own transfers...</div>`;
+  const maxDays = (document.getElementById("selStMaxDays") || {}).value || "3";
+  const scope = (document.getElementById("selStScope") || {}).value || "all";
+  const onlyUn = Boolean((document.getElementById("chkStOnlyUnclassified") || {}).checked);
+  const incAmt = Boolean((document.getElementById("chkStAmountOnly") || {}).checked);
+  const search = String((document.getElementById("inpStSearch") || {}).value || "").trim();
+
+  let qs = `max_days=${encodeURIComponent(maxDays)}&include_amount_only=${incAmt ? "1" : "0"}&only_unclassified=${onlyUn ? "1" : "0"}`;
+  if (search) qs += `&search=${encodeURIComponent(search)}`;
+  if (scope === "filtered") {
+    qs += `&respect_filter=1&${buildFilterQuery()}`;
+  }
+
+  try {
+    const res = await fetch(`/api/self-transfers/candidates?${qs}`);
+    const out = await res.json();
+    if (!res.ok) {
+      showToast(out.error || "Failed to scan self-transfers");
+      return;
+    }
+    _stModalState.data = out;
+    _stModalState.selected.clear();
+    _stModalState.edits.clear();
+    _stModalState.unmatchedEdits.clear();
+    (out.pairs || []).forEach((p) => {
+      _stModalState.edits.set(p.pair_id, {
+        party_name: p.suggested_party_name,
+        entity_group: p.suggested_category || "SELF_OWN",
+      });
+      if ((p.confidence === "high" || p.confidence === "medium") && p.needs_review) {
+        _stModalState.selected.add(p.pair_id);
+      }
+    });
+    renderSelfTransferModal();
+  } catch (err) {
+    showToast("Failed to scan self-transfers");
+    if (pairsEl) pairsEl.innerHTML = `<div class="hint" style="padding:18px;text-align:center">Scan failed. Please try again.</div>`;
+  }
+}
+
+function _stRenderLeg(leg, dirLabel) {
+  const isOut = dirLabel === "OUT";
+  const amtCls = isOut ? "text-red" : "text-green";
+  const lockBadges = [];
+  if (leg.category_locked) lockBadges.push('<span class="tag" title="Category locked">Cat 🔒</span>');
+  if (leg.party_locked) lockBadges.push('<span class="tag" title="Party locked">Party 🔒</span>');
+  return `
+    <div class="st-leg">
+      <div class="st-leg-head">
+        <span>${esc(dirLabel)} · ${esc(leg.date_display)} · ${esc(leg.account_label)}</span>
+        <span class="${amtCls}">${fmtINR(leg.amount)}</span>
+      </div>
+      <div class="st-leg-part">${esc(leg.particulars)}</div>
+      <div class="st-leg-sub">
+        <span>Party: <strong>${esc(leg.party_name || "—")}</strong></span>
+        <span class="tag">${esc(leg.entity_group_label || leg.entity_group)}</span>
+        ${leg.reference_no ? `<span>Ref: ${esc(leg.reference_no)}</span>` : ""}
+        ${lockBadges.join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderSelfTransferModal() {
+  const data = _stModalState.data;
+  if (!data) return;
+  const s = data.summary || {};
+  const pairs = data.pairs || [];
+  const unmatched = data.unmatched_self || [];
+
+  const pillsEl = document.getElementById("stSummaryPills");
+  if (pillsEl) {
+    pillsEl.innerHTML = `
+      <span class="tag">${s.total_pairs || 0} Pairs</span>
+      <span class="tag ${s.needs_review_count > 0 ? "st-conf-med" : "st-conf-high"}">${s.needs_review_count || 0} Needs Review</span>
+      <span class="tag st-conf-low">${s.low_confidence_count || 0} Amount-Only</span>
+      <span class="tag">${s.unmatched_self_count || 0} Unmatched Self (Net ${fmtINR(s.unmatched_self_net || 0)})</span>
+    `;
+  }
+  const pcEl = document.getElementById("stPairsCount");
+  if (pcEl) pcEl.textContent = String(pairs.length);
+  const ucEl = document.getElementById("stUnmatchedCount");
+  if (ucEl) ucEl.textContent = String(unmatched.length);
+
+  const isPairs = _stModalState.tab === "pairs";
+  document.getElementById("btnStTabPairs")?.classList.toggle("active", isPairs);
+  document.getElementById("btnStTabUnmatched")?.classList.toggle("active", !isPairs);
+  document.getElementById("stPairsView")?.classList.toggle("hidden", !isPairs);
+  document.getElementById("stUnmatchedView")?.classList.toggle("hidden", isPairs);
+  document.getElementById("stPairsFooter")?.classList.toggle("hidden", !isPairs);
+
+  const pairsView = document.getElementById("stPairsView");
+  if (pairsView) {
+    if (!pairs.length) {
+      pairsView.innerHTML = `<div class="hint" style="padding:24px;text-align:center">No matching pairs found for the current filters. Try widening the day window or turning off "Needs Review Only".</div>`;
+    } else {
+      pairsView.innerHTML = pairs.map((p) => {
+        const cm = _stConfMeta(p.confidence);
+        const checked = _stModalState.selected.has(p.pair_id) ? "checked" : "";
+        const ed = _stModalState.edits.get(p.pair_id) || { party_name: p.suggested_party_name, entity_group: p.suggested_category || "SELF_OWN" };
+        return `
+          <div class="st-pair-card ${cm.cardCls}">
+            <div class="st-pair-top">
+              <div class="st-pair-meta">
+                <input type="checkbox" data-st-select="${esc(p.pair_id)}" ${checked} />
+                <span class="tag ${cm.cls}">${esc(cm.label)}</span>
+                <span class="tag">${esc(p.match_detail)}</span>
+                <strong>${fmtINR(p.amount)}</strong>
+                ${p.needs_review ? '<span class="tag status-paid">Needs Review</span>' : '<span class="tag status-tallied">Unified</span>'}
+                ${p.has_locked_leg ? '<span class="tag">🔒 Locked</span>' : ""}
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" data-st-apply-pair="${esc(p.pair_id)}">Apply Pair</button>
+            </div>
+            <div class="st-legs-grid">
+              ${_stRenderLeg(p.debit, "OUT")}
+              ${_stRenderLeg(p.credit, "IN")}
+            </div>
+            <div class="st-pair-edit">
+              <label class="st-ctrl-label">Party Name
+                <input type="text" class="control control-sm" style="min-width:290px" data-st-party="${esc(p.pair_id)}" value="${esc(ed.party_name)}" />
+              </label>
+              <label class="st-ctrl-label">Category
+                <select class="control control-sm" data-st-cat="${esc(p.pair_id)}">${buildCategoryOptionsHtml(ed.entity_group)}</select>
+              </label>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  const unView = document.getElementById("stUnmatchedView");
+  if (unView) {
+    if (!unmatched.length) {
+      unView.innerHTML = `<div class="hint" style="padding:24px;text-align:center">No unmatched Self / Own rows! All Self / Own transfers in this scope are paired.</div>`;
+    } else {
+      unView.innerHTML = unmatched.map((u) => {
+        const ed = _stModalState.unmatchedEdits.get(u.txn_id) || { party_name: u.party_name, entity_group: u.entity_group };
+        const amtCls = u.direction === "OUT" ? "text-red" : "text-green";
+        return `
+          <div class="st-unmatched-row">
+            <div style="flex:1;min-width:260px">
+              <div><strong>${esc(u.date_display)}</strong> · ${esc(u.account_label)} · <span class="${amtCls}"><strong>${esc(u.direction)} ${fmtINR(u.amount)}</strong></span></div>
+              <div class="st-leg-part">${esc(u.particulars)}</div>
+              ${u.reference_no ? `<div class="st-leg-sub">Ref: ${esc(u.reference_no)}</div>` : ""}
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+              <input type="text" class="control control-sm" style="width:190px" data-st-uparty="${esc(u.txn_id)}" value="${esc(ed.party_name)}" />
+              <select class="control control-sm" data-st-ucat="${esc(u.txn_id)}">${buildCategoryOptionsHtml(ed.entity_group)}</select>
+              <button type="button" class="btn btn-secondary btn-sm" data-st-apply-single="${esc(u.txn_id)}">Save</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+  _stUpdateSelectedHint();
+}
+
+async function applySelfTransferUpdates(payload) {
+  try {
+    const qs = buildFilterQuery() + "&include_state=1";
+    const res = await fetch(`/api/self-transfers/apply?${qs}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const out = await res.json();
+    if (!res.ok) {
+      showToast(out.error || "Failed to apply self-transfer changes");
+      return;
+    }
+    const lockNote = out.skipped_locked_rows ? ` (${out.skipped_locked_rows} locked field(s) skipped)` : "";
+    showToast(`Updated ${out.updated_rows || 0} row(s)${lockNote}`);
+    if (out.state) applyStatePayload(out.state);
+    else await fetchState();
+    await fetchSelfTransferCandidates();
+  } catch (err) {
+    showToast("Failed to apply self-transfer changes");
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  _stBindOnce();
+});
+

@@ -6,11 +6,14 @@ from dataclasses import dataclass
 import gc
 import hashlib
 import json
+import os
 from pathlib import Path
 import threading
 from typing import Any
+import uuid
 
 _OCR_SINGLETON: Any = None
+_OCR_LOCK = threading.Lock()
 _OCR_PROGRESS_LOCAL = threading.local()
 
 
@@ -22,18 +25,21 @@ def set_ocr_progress_callback(cb) -> None:
 def get_ocr_engine() -> Any:
     global _OCR_SINGLETON
     if _OCR_SINGLETON is None:
-        from rapidocr_onnxruntime import RapidOCR
+        with _OCR_LOCK:
+            if _OCR_SINGLETON is None:
+                from rapidocr_onnxruntime import RapidOCR
 
-        _OCR_SINGLETON = RapidOCR()
+                _OCR_SINGLETON = RapidOCR()
     return _OCR_SINGLETON
 
 
 def release_ocr_engine() -> None:
     """Free the ONNX Runtime OCR singleton to reclaim RAM after parsing completes."""
     global _OCR_SINGLETON
-    if _OCR_SINGLETON is not None:
-        _OCR_SINGLETON = None
-        gc.collect()
+    with _OCR_LOCK:
+        if _OCR_SINGLETON is not None:
+            _OCR_SINGLETON = None
+            gc.collect()
 
 
 @dataclass
@@ -76,14 +82,17 @@ def ocr_pdf_pages(
     sha = file_sha256(path)
 
     cache_file: Path | None = None
-    if cache_dir is not None and max_pages is None:
+    if cache_dir is not None:
         cdir = Path(cache_dir)
         cdir.mkdir(parents=True, exist_ok=True)
         cache_file = cdir / f"{sha}_s{scale:.1f}.json"
         if cache_file.exists():
             try:
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                return cached["pages"], True
+                pages = cached["pages"]
+                if max_pages is not None:
+                    return pages[:max_pages], True
+                return pages, True
             except Exception:
                 pass
 
@@ -97,48 +106,60 @@ def ocr_pdf_pages(
         total = len(doc) if max_pages is None else min(len(doc), max_pages)
         for idx in range(total):
             page = doc[idx]
-            w_pt, h_pt = page.get_size()
-            bitmap = page.render(scale=scale)
-            pil_img = bitmap.to_pil()
-            img_np = np.array(pil_img)
-            result, _ = engine(img_np)
-            boxes: list[dict] = []
-            if result:
-                for poly, text, conf in result:
-                    xs = [pt[0] / scale for pt in poly]
-                    ys = [pt[1] / scale for pt in poly]
-                    t = str(text or "").strip()
-                    if t:
-                        boxes.append(
-                            {
-                                "x": round(min(xs), 2),
-                                "y": round(min(ys), 2),
-                                "x2": round(max(xs), 2),
-                                "y2": round(max(ys), 2),
-                                "text": t,
-                                "conf": round(float(conf), 3),
-                            }
-                        )
-            pages_out.append({"page_no": idx + 1, "width": w_pt, "height": h_pt, "boxes": boxes})
+            bitmap = None
+            pil_img = None
+            img_np = None
+            try:
+                w_pt, h_pt = page.get_size()
+                bitmap = page.render(scale=scale)
+                pil_img = bitmap.to_pil()
+                img_np = np.array(pil_img)
+                result, _ = engine(img_np)
+                boxes: list[dict] = []
+                if result:
+                    for poly, text, conf in result:
+                        xs = [pt[0] / scale for pt in poly]
+                        ys = [pt[1] / scale for pt in poly]
+                        t = str(text or "").strip()
+                        if t:
+                            boxes.append(
+                                {
+                                    "x": round(min(xs), 2),
+                                    "y": round(min(ys), 2),
+                                    "x2": round(max(xs), 2),
+                                    "y2": round(max(ys), 2),
+                                    "text": t,
+                                    "conf": round(float(conf), 3),
+                                }
+                            )
+                pages_out.append({"page_no": idx + 1, "width": w_pt, "height": h_pt, "boxes": boxes})
+            finally:
+                if bitmap is not None and hasattr(bitmap, "close"):
+                    bitmap.close()
+                if hasattr(page, "close"):
+                    page.close()
+                del pil_img, img_np, bitmap, page
             cb = getattr(_OCR_PROGRESS_LOCAL, "cb", None)
             if cb is not None and max_pages is None:
                 try:
                     cb(idx + 1, total)
                 except Exception:
                     pass
-            if hasattr(bitmap, "close"):
-                bitmap.close()
-            if hasattr(page, "close"):
-                page.close()
-            del pil_img, img_np, bitmap, page
             if (idx + 1) % 10 == 0:
                 gc.collect()
     finally:
         doc.close()
 
-    if cache_file is not None:
-        tmp = cache_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"sha256": sha, "pages": pages_out}, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(cache_file)
+    if cache_file is not None and max_pages is None:
+        tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps({"sha256": sha, "pages": pages_out}, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache_file)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     return pages_out, False

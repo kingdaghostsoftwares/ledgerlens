@@ -11,6 +11,7 @@ import re
 import pdfplumber
 from pypdf import PdfReader
 
+from .common import detect_account_type, open_pypdf_reader
 from .detect_utils import extract_pdf_header_footer
 from .models import (
     PageCheck,
@@ -99,19 +100,7 @@ def _parse_signed_balance(text: str) -> tuple[Decimal | None, str]:
 
 
 def _open_icici_reader(pdf_path: Path, password: str) -> PdfReader:
-    reader = PdfReader(str(pdf_path))
-    if reader.is_encrypted:
-        ok = False
-        for cand in ([password] if password else []) + [""]:
-            try:
-                if reader.decrypt(cand):
-                    ok = True
-                    break
-            except Exception:
-                continue
-        if not ok:
-            raise PasswordRequiredError(pdf_path.name, "Incorrect or missing PDF password")
-    return reader
+    return open_pypdf_reader(pdf_path, password=password)
 
 
 def is_icici_pdf(pdf_path: str | Path, password: str = "") -> bool:
@@ -132,6 +121,8 @@ def is_icici_pdf(pdf_path: str | Path, password: str = "") -> bool:
         ):
             return True
         return False
+    except PasswordRequiredError:
+        raise
     except Exception:
         return False
 
@@ -153,20 +144,12 @@ def _extract_icici_metadata(header_text: str, default_home_branch: str) -> dict[
         if m_row:
             acct_no = m_row.group(1)
 
-    acct_type = "UNKNOWN"
     m_type = re.search(
-        r"\bIN\s+(CURRENT|SAVINGS|SAVING|OVERDRAFT|OD|CASH\s*CREDIT|CC)\s+ACCOUNT\b",
+        r"\bIN\s+(CURRENT|SAVINGS|SAVING|OVERDRAFT|OD|CASH\s*CREDIT|CC|LOAN)\s+ACCOUNT\b",
         up,
     )
-    type_hint = m_type.group(1) if m_type else up
-    if "CASH CREDIT" in type_hint or re.search(r"\bCC\b", type_hint):
-        acct_type = "CC"
-    elif "OVERDRAFT" in type_hint or re.search(r"\bOD\b", type_hint):
-        acct_type = "OD"
-    elif "CURRENT" in type_hint:
-        acct_type = "CURRENT"
-    elif "SAVING" in type_hint:
-        acct_type = "SAVINGS"
+    type_hint = m_type.group(1) if m_type else re.sub(r"\bCURRENT\s+BALANCE\b", "", up)
+    acct_type = detect_account_type(type_hint)
 
     ifsc = ""
     m_ifsc = re.search(r"\b(ICIC0[A-Z0-9]{6})\b", up)
@@ -244,8 +227,14 @@ def _detect_footer_y(page, words: list[dict], min_y: float) -> float:
     footer_y = h - 15.0
 
     for r in getattr(page, "rects", ()) or ():
-        if float(r.get("width", 0.0)) > 450.0 and float(r.get("top", 0.0)) > max(min_y + 20.0, h * 0.72):
-            footer_y = min(footer_y, float(r["top"]) - 2.0)
+        r_top = float(r.get("top", 0.0))
+        r_h = float(r.get("height", 0.0))
+        if (
+            float(r.get("width", 0.0)) > 450.0
+            and r_top > max(min_y + 20.0, h * 0.72)
+            and (r_h <= 4.0 or r_top > h * 0.85)
+        ):
+            footer_y = min(footer_y, r_top - 2.0)
 
     # Also detect disclaimer text lines near bottom of page (or in OCR mode)
     sorted_ws = sorted(words, key=lambda w: (w["y"], w["x"]))
@@ -319,11 +308,18 @@ def _detect_icici_columns(
 
     col_centers: dict[str, float] = {}
     all_hdr_xs: list[float] = []
-    for w in sorted(hdr_line, key=lambda z: z["x"]):
+    sorted_hdr = sorted(hdr_line, key=lambda z: z["x"])
+    for wi, w in enumerate(sorted_hdr):
         wl = w["text"].lower()
         cx = (w["x"] + w["x2"]) / 2.0
         all_hdr_xs.append(cx)
-        if "date" in wl and "value" not in wl and "date" not in col_centers:
+        prev_w = sorted_hdr[wi - 1] if wi > 0 else None
+        is_value_date = (
+            prev_w is not None
+            and prev_w["text"].lower() == "value"
+            and (w["x"] - prev_w["x2"]) <= 15.0
+        )
+        if "date" in wl and "value" not in wl and not is_value_date and "date" not in col_centers:
             col_centers["date"] = cx
         elif any(k in wl for k in ("particular", "remark", "description", "narration")):
             col_centers.setdefault("particulars", cx)
@@ -358,8 +354,10 @@ def _detect_icici_columns(
 
     if "particulars" not in bounds:
         d_hi = bounds["date"][1]
-        next_x = min(b[0] for k, b in bounds.items() if k != "date" and b[0] > d_hi)
-        bounds["particulars"] = (d_hi, next_x)
+        right_xs = [b[0] for k, b in bounds.items() if k != "date" and b[0] > d_hi]
+        if not right_xs:
+            return None
+        bounds["particulars"] = (d_hi, min(right_xs))
 
     return hdr_top, hdr_bot, bounds
 
@@ -381,8 +379,9 @@ def _find_page_total(
             lines[-1].append(w)
 
     for line in lines:
-        joined = " ".join(w["text"].lower() for w in line)
-        if "page total" in joined or re.search(r"\btotal\s*:", joined):
+        line.sort(key=lambda z: z["x"])
+        joined = " ".join(w["text"].lower() for w in line).strip()
+        if re.match(r"^(?:page\s+total|total\s*:)", joined):
             y_ref = min(w["y"] for w in line)
             row_words = [w for w in candidates if y_ref - 3.5 <= ((w["y"] + w["y2"]) / 2.0) <= y_ref + 12.0]
             wd_val: Decimal | None = None
@@ -448,8 +447,26 @@ def _reconcile_icici(
 
     if page_totals:
         last_pt = page_totals[-1]
-        is_cumulative = len(page_totals) == 1 or (
-            last_pt.withdrawals == comp_w and last_pt.deposits == comp_d
+        is_monotonic_cum = (
+            len(page_totals) >= 2
+            and all(
+                (pt.withdrawals is not None and prev.withdrawals is not None and pt.withdrawals >= prev.withdrawals)
+                and (pt.deposits is not None and prev.deposits is not None and pt.deposits >= prev.deposits)
+                for prev, pt in zip(page_totals, page_totals[1:])
+            )
+            and (
+                (last_pt.withdrawals is not None and last_pt.withdrawals >= comp_w * Decimal("0.8"))
+                or (last_pt.deposits is not None and last_pt.deposits >= comp_d * Decimal("0.8"))
+            )
+            and (
+                sum((pt.withdrawals or Decimal("0.00")) for pt in page_totals) > comp_w
+                or sum((pt.deposits or Decimal("0.00")) for pt in page_totals) > comp_d
+            )
+        )
+        is_cumulative = (
+            len(page_totals) == 1
+            or (last_pt.withdrawals == comp_w and last_pt.deposits == comp_d)
+            or is_monotonic_cum
         )
         if is_cumulative:
             exp_w = last_pt.withdrawals
@@ -535,7 +552,7 @@ def _reconcile_icici(
         brought_forward=brought_forward,
         page_checks=page_checks,
         balance_errors=balance_errors,
-        is_verified=len(transactions) > 0 and len(balance_errors) == 0,
+        is_verified=len(transactions) > 0 and len(balance_errors) == 0 and all(pc.ok for pc in page_checks),
         verification_mode=mode,
     )
 
@@ -579,6 +596,7 @@ def parse_icici_pdf(
                 {
                     "top": float(r.get("top", 0.0)),
                     "width": float(r.get("width", 0.0)),
+                    "height": float(r.get("height", 0.0)),
                 }
                 for r in (p.rects or ())
             ]
@@ -600,7 +618,8 @@ def parse_icici_pdf(
         pages_dims = [(float(pg.get("width", 612.0)), float(pg.get("height", 792.0))) for pg in ocr_pages]
         pages_pages = [[] for _ in ocr_pages]
         if ocr_pages:
-            p1_header_text = "\n".join(b["text"] for b in ocr_pages[0]["boxes"][:120])
+            sorted_p1 = sorted(ocr_pages[0]["boxes"], key=lambda b: (round(b["y"] / 5.0), b["x"]))
+            p1_header_text = "\n".join(b["text"] for b in sorted_p1[:120])
 
     meta_info = _extract_icici_metadata(p1_header_text, default_home_branch)
     acct_no = str(meta_info["account_no"])
@@ -756,8 +775,8 @@ def parse_icici_pdf(
                 )
             )
 
-    p_from = str(meta_info["period_from"]) or (transactions[0].date.strftime("%d-%m-%Y") if transactions else "")
-    p_to = str(meta_info["period_to"]) or (transactions[-1].date.strftime("%d-%m-%Y") if transactions else "")
+    p_from = str(meta_info["period_from"]) or (min(t.date for t in transactions).strftime("%d-%m-%Y") if transactions else "")
+    p_to = str(meta_info["period_to"]) or (max(t.date for t in transactions).strftime("%d-%m-%Y") if transactions else "")
 
     report = _reconcile_icici(
         transactions=transactions,

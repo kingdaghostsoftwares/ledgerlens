@@ -4,9 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LedgerLens — Transaction Cleaner &amp; Party Reconciliation</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -157,6 +154,7 @@
           <div class="toolbar-right">
             <input type="search" id="inpPartyQuickSearch" class="control control-sm" style="min-width:190px" placeholder="Filter parties to merge..." />
             <button type="button" id="btnPartyOpenFilter" class="btn btn-secondary btn-sm">Filters <span class="filter-badge-count hidden" id="partyFilterCount">0</span></button>
+            <button type="button" id="btnOpenSelfTransferModal" class="btn btn-secondary btn-sm" title="Search and review inter-account Self/Own transfers (including sparse SBI UTR/amount matches)">Find Self Transfers</button>
             <button type="button" id="btnPartyManageCats" class="btn btn-secondary btn-sm">+ Categories</button>
             <button id="btnClearPartySelection" class="btn btn-ghost btn-sm hidden">Clear</button>
             <button id="btnBulkAssignCat" class="btn btn-secondary btn-sm hidden">Assign Category (0)</button>
@@ -701,7 +699,7 @@
       <div class="modal-body">
         <p id="clientModalIntro" class="hint">Each client gets an isolated workspace, ruleset, and encrypted password vault.</p>
         <label><strong>Client / Business Name *</strong></label>
-        <input type="text" id="inpClientName" class="control" style="width:100%;margin:4px 0 10px" placeholder="e.g., Bryan Kingsley Khongdeit or ABC Traders" />
+        <input type="text" id="inpClientName" class="control" style="width:100%;margin:4px 0 10px" placeholder="e.g., Sample Client or ABC Traders" />
         <div class="two-col" style="grid-template-columns:1fr 1fr;gap:8px">
           <div>
             <label><strong>PAN (Optional)</strong></label>
@@ -1321,6 +1319,69 @@
           <div style="display:flex;gap:8px">
             <button type="button" class="btn btn-secondary modal-close">Cancel</button>
             <button type="button" id="btnFmApply" class="btn btn-primary">Apply Filters (Updates Header)</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SELF / OWN TRANSFER FINDER & REVIEW MODAL -->
+  <div id="selfTransferModal" class="modal hidden">
+    <div class="modal-card modal-xl st-modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>Find &amp; Review Self / Own Transfers</h3>
+          <div id="stSummaryPills" class="st-summary-pills"></div>
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost modal-close" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body st-modal-body">
+        <div class="st-modal-toolbar">
+          <input type="search" id="inpStSearch" class="control control-sm" style="flex:1;min-width:200px" placeholder="Search UTR, narration, party, account, or amount..." />
+          <label class="st-ctrl-label">
+            <span>Window</span>
+            <select id="selStMaxDays" class="control control-sm">
+              <option value="0">±0 days</option>
+              <option value="1">±1 day</option>
+              <option value="3" selected>±3 days</option>
+              <option value="7">±7 days</option>
+              <option value="15">±15 days</option>
+            </select>
+          </label>
+          <label class="st-ctrl-label">
+            <span>Scope</span>
+            <select id="selStScope" class="control control-sm">
+              <option value="all" selected>All Loaded Statements</option>
+              <option value="filtered">Active Dashboard Filter</option>
+            </select>
+          </label>
+          <button type="button" id="btnStRefresh" class="btn btn-secondary btn-sm">Scan</button>
+        </div>
+
+        <div class="st-toggles-row">
+          <label class="st-check"><input type="checkbox" id="chkStOnlyUnclassified" checked /> <span>Needs Review Only (not yet unified as Self / Own)</span></label>
+          <label class="st-check"><input type="checkbox" id="chkStAmountOnly" checked /> <span>Include Amount + Date Only (for sparse SBI statements)</span></label>
+          <label class="st-check"><input type="checkbox" id="chkStOverwriteLocked" /> <span>Overwrite locked rows</span></label>
+        </div>
+
+        <div class="st-view-tabs">
+          <button type="button" class="pill active" data-sttab="pairs" id="btnStTabPairs">Candidate Pairs (<span id="stPairsCount">0</span>)</button>
+          <button type="button" class="pill" data-sttab="unmatched" id="btnStTabUnmatched">Unmatched Self / Own (<span id="stUnmatchedCount">0</span>)</button>
+        </div>
+
+        <div id="stPairsView" class="st-list-wrap"></div>
+        <div id="stUnmatchedView" class="st-list-wrap hidden"></div>
+
+        <div id="stPairsFooter" class="st-modal-footer">
+          <div class="st-footer-left">
+            <button type="button" id="btnStSelectHighMed" class="btn btn-ghost btn-sm">Select High/Med</button>
+            <button type="button" id="btnStSelectNone" class="btn btn-ghost btn-sm">Select None</button>
+            <span class="hint" id="stSelectedHint">0 selected</span>
+          </div>
+          <div class="st-footer-right">
+            <input type="text" id="inpStBulkParty" class="control control-sm" style="width:210px" placeholder="Bulk party override (optional)" />
+            <select id="selStBulkCat" class="control control-sm" style="width:165px"></select>
+            <button type="button" id="btnStApplySelected" class="btn btn-primary btn-sm">Apply Selected Changes</button>
           </div>
         </div>
       </div>

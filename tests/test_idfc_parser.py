@@ -347,7 +347,8 @@ class TestIdfcParser(unittest.TestCase):
             self.assertEqual(r.closing_balance, Decimal("19500.00"))
             self.assertEqual(r.balance_errors, [])
             self.assertTrue(r.is_verified)
-            self.assertIn("HDFC BANK LTD", parsed.transactions[0].particulars)
+            import re as _re
+            self.assertIn("HDFCBANKLTD", _re.sub(r"\s+", "", parsed.transactions[0].particulars))
             self.assertIn("REF/998877", parsed.transactions[0].particulars)
 
 

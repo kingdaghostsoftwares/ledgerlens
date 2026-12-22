@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from pypdf import PdfReader
 
+from .common import detect_account_type, open_pypdf_reader
 from .detect_utils import extract_pypdf_header_footer
 from .models import (
     PageCheck,
@@ -20,9 +21,9 @@ from .models import (
 )
 
 DATE_RE = re.compile(r"^\d{2}-\d{2}-\d{2}$")
-AMT_BAL_RE = re.compile(r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})(Cr|Dr)\s*$")
+AMT_BAL_RE = re.compile(r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*(Cr|Dr)\s*$", re.IGNORECASE)
 TOTAL_LINE_RE = re.compile(
-    r"^(Page Total|Grand Total)\s*:\s*([\d,]+\.\d{2})\s*([\d,]+\.\d{2})\s*([\d,]+\.\d{2})(Cr|Dr)",
+    r"^(Page Total|Grand Total)\s*:\s*([\d,]+\.\d{2})\s*([\d,]+\.\d{2})\s*([\d,]+\.\d{2})\s*(Cr|Dr)",
     re.IGNORECASE,
 )
 
@@ -52,16 +53,7 @@ def _join_particulars(lines: list[str]) -> str:
 
 
 def _open_sib_reader(pdf_path: str | Path, password: str = "") -> PdfReader:
-    reader = PdfReader(str(pdf_path))
-    if reader.is_encrypted:
-        for cand in ([password] if password else []) + [""]:
-            try:
-                if reader.decrypt(cand):
-                    return reader
-            except Exception:
-                continue
-        raise PasswordRequiredError(Path(pdf_path).name, "Incorrect or missing PDF password")
-    return reader
+    return open_pypdf_reader(pdf_path, password=password)
 
 
 def is_sib_pdf(pdf_path: str | Path, password: str = "") -> bool:
@@ -90,7 +82,12 @@ def is_sib_pdf(pdf_path: str | Path, password: str = "") -> bool:
         return False
 
 
-def _extract_metadata(reader: PdfReader, pdf_path: Path, is_readonly: bool) -> StatementMetadata:
+def _extract_metadata(
+    reader: PdfReader,
+    pdf_path: Path,
+    is_readonly: bool,
+    default_home_branch: str = "SHILLONG",
+) -> StatementMetadata:
     p0 = reader.pages[0]
     tokens: list[tuple[float, float, str]] = []
 
@@ -118,17 +115,9 @@ def _extract_metadata(reader: PdfReader, pdf_path: Path, is_readonly: bool) -> S
         acct_no = m_acct.group(1)
 
     acct_type = "UNKNOWN"
-    m_type = re.search(r"TYPE\s*:\s*([A-Z\s]+)", layout_top, re.IGNORECASE)
+    m_type = re.search(r"TYPE\s*:\s*([A-Z ]+)", layout_top, re.IGNORECASE)
     if m_type:
-        t_up = m_type.group(1).upper()
-        if "CURRENT" in t_up:
-            acct_type = "CURRENT"
-        elif "SAVING" in t_up:
-            acct_type = "SAVINGS"
-        elif "CASH CREDIT" in t_up or "CC" in t_up:
-            acct_type = "CC"
-        elif "OVERDRAFT" in t_up or "OD" in t_up:
-            acct_type = "OD"
+        acct_type = detect_account_type(m_type.group(1))
 
     period_from = ""
     period_to = ""
@@ -153,7 +142,7 @@ def _extract_metadata(reader: PdfReader, pdf_path: Path, is_readonly: bool) -> S
         and y > 680
         and not any(k in t.upper() for k in ("IFSC", "SIBL0", "DATE:", "CUSTOMER ID", "TYPE :", "A/C NO", "MODE OF", "CURRENCY"))
     ]
-    home_branch = "SHILLONG"
+    home_branch = (default_home_branch or "SHILLONG").upper()
     if len(right_addr) >= 2:
         # Usually line 0 is street address, line 1 is city/branch (e.g., SHILLONG)
         for cand in right_addr[1:]:
@@ -196,18 +185,23 @@ def _find_layout_column_bounds(layout_text: str) -> tuple[int, int, dict[int, tu
             dep_end = line.index("DEPOSITS") + len("DEPOSITS")
         if re.match(r"^\s*\d{2}-\d{2}-\d{2}\s+", line):
             date_line_indices.append(idx)
-            m = re.search(r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})(Cr|Dr)", line)
+            m = re.search(r"([\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*(Cr|Dr)", line, re.IGNORECASE)
             if m:
                 row_amount_cols[len(date_line_indices) - 1] = (m.end(1), wd_end)
 
     return wd_end, dep_end, row_amount_cols
 
 
-def parse_sib_pdf(pdf_path: str | Path, is_readonly: bool = False, password: str = "") -> ParsedStatement:
+def parse_sib_pdf(
+    pdf_path: str | Path,
+    is_readonly: bool = False,
+    password: str = "",
+    default_home_branch: str = "SHILLONG",
+) -> ParsedStatement:
     """Parse a South Indian Bank PDF statement and verify running balances, Page Totals, and Grand Total."""
     path = Path(pdf_path)
     reader = _open_sib_reader(path, password=password)
-    metadata = _extract_metadata(reader, path, is_readonly=is_readonly)
+    metadata = _extract_metadata(reader, path, is_readonly=is_readonly, default_home_branch=default_home_branch)
 
     all_rows: list[RawTransaction] = []
     page_checks: list[PageCheck] = []
@@ -234,14 +228,16 @@ def parse_sib_pdf(pdf_path: str | Path, is_readonly: bool = False, password: str
 
         # Locate table header Y and Page Total / Grand Total Y
         header_y = 550.0
+        header_found = False
         footer_y = 60.0
         expected_page_w: Decimal | None = None
         expected_page_d: Decimal | None = None
         expected_page_bal: Decimal | None = None
 
         for y, x, t in tokens:
-            if ("WITHDRAWALS" in t and "DEPOSITS" in t) or t.strip() == "WITHDRAWALS":
+            if not header_found and (("WITHDRAWALS" in t and "DEPOSITS" in t) or t.strip() == "WITHDRAWALS"):
                 header_y = y
+                header_found = True
             if t.startswith("Page Total") or t.startswith("Grand Total"):
                 footer_y = max(footer_y, y)
             m_tot = TOTAL_LINE_RE.match(t)
@@ -259,13 +255,13 @@ def parse_sib_pdf(pdf_path: str | Path, is_readonly: bool = False, password: str
         for line in layout_text.splitlines():
             stripped = line.strip()
             if stripped.startswith("Page Total"):
-                nums = re.findall(r"([\d,]+\.\d{2})(Cr|Dr)?", stripped)
+                nums = re.findall(r"([\d,]+\.\d{2})\s*(Cr|Dr)?", stripped, re.IGNORECASE)
                 if len(nums) >= 3:
                     expected_page_w = _to_decimal(nums[0][0])
                     expected_page_d = _to_decimal(nums[1][0])
                     expected_page_bal = _signed_balance(_to_decimal(nums[2][0]), nums[2][1] or "Cr")
             elif stripped.startswith("Grand Total"):
-                nums = re.findall(r"([\d,]+\.\d{2})(Cr|Dr)?", stripped)
+                nums = re.findall(r"([\d,]+\.\d{2})\s*(Cr|Dr)?", stripped, re.IGNORECASE)
                 if len(nums) >= 3:
                     expected_grand_w = _to_decimal(nums[0][0])
                     expected_grand_d = _to_decimal(nums[1][0])
@@ -350,7 +346,7 @@ def parse_sib_pdf(pdf_path: str | Path, is_readonly: bool = False, password: str
                 continue
 
             # Determine deposit vs withdrawal (prefer running balance cross-check if prior row exists)
-            prev_bal = all_rows[-1].balance if all_rows else (page_rows[-1].balance if page_rows else None)
+            prev_bal = page_rows[-1].balance if page_rows else (all_rows[-1].balance if all_rows else None)
             if prev_bal is not None:
                 if prev_bal + amt_val == bal_val:
                     is_deposit = True
@@ -363,7 +359,10 @@ def parse_sib_pdf(pdf_path: str | Path, is_readonly: bool = False, password: str
 
             withdrawal = Decimal("0.00") if is_deposit else amt_val
             deposit = amt_val if is_deposit else Decimal("0.00")
-            txn_date = datetime.strptime(date_str, "%d-%m-%y").date()
+            try:
+                txn_date = datetime.strptime(date_str, "%d-%m-%y").date()
+            except ValueError:
+                continue
             particulars = _join_particulars(particulars_parts)
 
             row = RawTransaction(
@@ -429,6 +428,12 @@ def parse_sib_pdf(pdf_path: str | Path, is_readonly: bool = False, password: str
     grand_w_ok = expected_grand_w is None or total_w == expected_grand_w
     grand_d_ok = expected_grand_d is None or total_d == expected_grand_d
     grand_b_ok = expected_grand_bal is None or final_bal == expected_grand_bal
+    if not grand_w_ok:
+        balance_errors.append(f"Grand Total withdrawal mismatch: computed {total_w}, expected {expected_grand_w}")
+    if not grand_d_ok:
+        balance_errors.append(f"Grand Total deposit mismatch: computed {total_d}, expected {expected_grand_d}")
+    if not grand_b_ok:
+        balance_errors.append(f"Grand Total closing balance mismatch: computed {final_bal}, expected {expected_grand_bal}")
 
     is_verified = (
         len(all_rows) > 0

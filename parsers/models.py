@@ -20,11 +20,20 @@ class PasswordRequiredError(Exception):
 def make_account_label(bank_name: str, account_type: str, account_no: str, fallback_file: str = "") -> str:
     """Create a concise readable account label such as 'SBI Current (..0992)'."""
     bank_short = (
-        bank_name.replace("South Indian Bank", "SIB")
+        (bank_name or "")
+        .replace("South Indian Bank", "SIB")
         .replace("State Bank of India", "SBI")
         .replace("HDFC Bank", "HDFC")
         .replace("IDFC FIRST Bank", "IDFC")
+        .replace("ICICI Bank", "ICICI")
         .replace("Federal Bank", "Federal")
+        .replace("Axis Bank", "Axis")
+        .replace("Kotak Mahindra Bank", "Kotak")
+        .replace("Punjab National Bank", "PNB")
+        .replace("Bank of Baroda", "BOB")
+        .replace("Canara Bank", "Canara")
+        .replace("Union Bank of India", "Union")
+        .replace("IndusInd Bank", "IndusInd")
         .strip()
     )
     type_lbl = {
@@ -101,9 +110,10 @@ class RawTransaction:
         particulars: str,
     ) -> str:
         """Create a deterministic short SHA-1 identifier for a statement row."""
+        bal_str = f"{balance:.2f}" if balance is not None else "NA"
         raw = (
             f"{source_file}|{page_no}|{row_idx}|{txn_date.isoformat()}|"
-            f"{withdrawal:.2f}|{deposit:.2f}|{balance if balance is not None else 'NA'}|"
+            f"{withdrawal:.2f}|{deposit:.2f}|{bal_str}|"
             f"{particulars[:40]}"
         )
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:14]
@@ -141,6 +151,8 @@ class ReconciliationReport:
     is_verified: bool = False
     verification_mode: str = "3-Layer (Row + Page + Grand Total)"
     brought_forward: Decimal | None = None
+    expected_dr_count: int | None = None
+    expected_cr_count: int | None = None
 
 
 @dataclass

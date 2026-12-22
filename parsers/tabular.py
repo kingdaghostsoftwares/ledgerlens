@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
 
+from .common import detect_account_type
 from .models import (
     ParsedStatement,
     RawTransaction,
@@ -76,6 +77,8 @@ def _parse_date(val: object) -> date | None:
             return datetime.strptime(s, fmt).date()
         except ValueError:
             continue
+    if re.fullmatch(r"[\d.,+-]+", s):
+        return None
     try:
         from dateutil import parser as date_parser
 
@@ -98,26 +101,38 @@ def _load_raw_grid(file_path: Path) -> list[list[object]]:
         import openpyxl
 
         wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-        ws = wb.active
-        rows = [[cell for cell in row] for row in ws.iter_rows(values_only=True)]
-        wb.close()
-        return rows
+        try:
+            ws = wb.active
+            return [[cell for cell in row] for row in ws.iter_rows(values_only=True)]
+        finally:
+            wb.close()
     raise ValueError(f"Unsupported tabular format: {ext}")
 
 
 def _suggest_mapping(headers: list[str]) -> dict[str, int | None]:
     mapping: dict[str, int | None] = {k: None for k in HEADER_SYNONYMS}
     normed = [_norm_header(h) for h in headers]
+    used_cols: set[int] = set()
+    # Pass 1: exact matches across all fields before fuzzy/word-boundary fallback
     for field, synonyms in HEADER_SYNONYMS.items():
         for idx, h in enumerate(normed):
+            if idx in used_cols:
+                continue
             if h in synonyms:
                 mapping[field] = idx
+                used_cols.add(idx)
                 break
-        if mapping[field] is None:
-            for idx, h in enumerate(normed):
-                if any(syn in h for syn in synonyms):
-                    mapping[field] = idx
-                    break
+    # Pass 2: word-boundary matches across remaining unmapped fields
+    for field, synonyms in HEADER_SYNONYMS.items():
+        if mapping[field] is not None:
+            continue
+        for idx, h in enumerate(normed):
+            if idx in used_cols or not h:
+                continue
+            if any(re.search(rf"\b{re.escape(syn)}\b", h) for syn in synonyms):
+                mapping[field] = idx
+                used_cols.add(idx)
+                break
     return mapping
 
 
@@ -145,16 +160,7 @@ def _find_header_row(grid: list[list[object]]) -> tuple[int, list[str], dict[str
 
 
 def _detect_acct_type_str(text: str) -> str:
-    up = str(text or "").upper()
-    if "CASH CREDIT" in up or "CC A/C" in up or "CC ACCOUNT" in up:
-        return "CC"
-    if "OVERDRAFT" in up or "OD A/C" in up:
-        return "OD"
-    if "CURRENT" in up:
-        return "CURRENT"
-    if "SAVING" in up or "SB " in up:
-        return "SAVINGS"
-    return "UNKNOWN"
+    return detect_account_type(str(text or ""))
 
 
 def _extract_idfc_tabular_info(
@@ -248,12 +254,14 @@ def _extract_idfc_tabular_info(
     period_from = ""
     period_to = ""
     per_raw = kv.get("STATEMENT PERIOD", "")
-    m_per = re.search(r"([0-9A-Za-z\-/]+)\s+TO\s+([0-9A-Za-z\-/]+)", per_raw, re.IGNORECASE)
+    m_per = re.search(r"([0-9A-Za-z\-/ ]+?)\s+TO\s+([0-9A-Za-z\-/ ]+)", per_raw, re.IGNORECASE)
     if m_per:
-        d1 = _parse_date(m_per.group(1))
-        d2 = _parse_date(m_per.group(2))
-        period_from = d1.strftime("%d-%m-%Y") if d1 else m_per.group(1)
-        period_to = d2.strftime("%d-%m-%Y") if d2 else m_per.group(2)
+        p1_s = m_per.group(1).strip()
+        p2_s = m_per.group(2).strip()
+        d1 = _parse_date(p1_s)
+        d2 = _parse_date(p2_s)
+        period_from = d1.strftime("%d-%m-%Y") if d1 else p1_s
+        period_to = d2.strftime("%d-%m-%Y") if d2 else p2_s
 
     bf_val = _parse_balance(summary_map["opening"])[0] if "opening" in summary_map else None
     exp_w = abs(_parse_decimal(summary_map["total_debit"])) if "total_debit" in summary_map else None
@@ -267,7 +275,10 @@ def _extract_idfc_tabular_info(
         for ci, s in enumerate(row_strs[:2]):
             sl = s.lower()
             if sl == "total":
-                nums = [c for c in row_strs[ci + 1 :] if re.search(r"\d+\.\d+", c)]
+                nums = [
+                    c for c in row_strs[ci + 1 :]
+                    if re.fullmatch(r"-?[\d,]+(?:\.\d+)?(?:\s*(?:Cr|Dr))?", c, re.IGNORECASE)
+                ]
                 if len(nums) >= 2:
                     if exp_w is None:
                         exp_w = abs(_parse_decimal(nums[0]))
@@ -372,7 +383,12 @@ def parse_tabular_file(
 
     if h_idx < len(grid):
         headers = [str(c or "").strip() for c in grid[h_idx]]
-    cmap = column_map if column_map is not None else auto_map
+    if column_map is not None:
+        cmap = column_map
+    elif header_row_index is not None and header_row_index != auto_idx:
+        cmap = _suggest_mapping(headers)
+    else:
+        cmap = auto_map
 
     date_col = cmap.get("date")
     part_col = cmap.get("particulars")
@@ -385,6 +401,7 @@ def parse_tabular_file(
     amt_col = cmap.get("amount")
     drcr_col = cmap.get("dr_cr")
     bal_col = cmap.get("balance")
+    acct_label = make_account_label(bank_name, account_type, account_no, path.name)
 
     transactions: list[RawTransaction] = []
     for r_i, row in enumerate(grid[h_idx + 1 :], start=1):
@@ -408,8 +425,17 @@ def parse_tabular_file(
                 deposit = abs(_parse_decimal(row[dep_col]))
         elif amt_col is not None and amt_col < len(row):
             amt_raw = _parse_decimal(row[amt_col])
+            raw_amt_s = str(row[amt_col] or "").strip().upper()
             drcr = str(row[drcr_col] or "").strip().upper() if drcr_col is not None and drcr_col < len(row) else ""
-            if drcr in ("CR", "CREDIT", "DEP", "DEPOSIT") or (not drcr and amt_raw > 0):
+            if drcr in ("CR", "C", "CREDIT", "DEP", "DEPOSIT"):
+                deposit = abs(amt_raw)
+            elif drcr in ("DR", "D", "DEBIT", "WD", "WITHDRAWAL"):
+                withdrawal = abs(amt_raw)
+            elif raw_amt_s.endswith("CR"):
+                deposit = abs(amt_raw)
+            elif raw_amt_s.endswith("DR"):
+                withdrawal = abs(amt_raw)
+            elif amt_raw > 0:
                 deposit = abs(amt_raw)
             else:
                 withdrawal = abs(amt_raw)
@@ -419,7 +445,6 @@ def parse_tabular_file(
         if bal_col is not None and bal_col < len(row):
             bal_val, bal_type = _parse_balance(row[bal_col])
 
-        acct_label = make_account_label(bank_name, account_type, account_no, path.name)
         transactions.append(
             RawTransaction(
                 txn_id=RawTransaction.make_id(
@@ -531,5 +556,7 @@ def parse_tabular_file(
         is_verified=len(transactions) > 0 and len(balance_errors) == 0,
         verification_mode=ver_mode,
         brought_forward=bf,
+        expected_dr_count=exp_dr_c,
+        expected_cr_count=exp_cr_c,
     )
     return ParsedStatement(metadata=meta, transactions=transactions, reconciliation=report)

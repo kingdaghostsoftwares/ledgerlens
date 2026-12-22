@@ -92,7 +92,7 @@ class TestSbiMultiBankAndVault(unittest.TestCase):
             writer = PdfWriter()
             for p in reader.pages:
                 writer.add_page(p)
-            secret = "Bryan@2026#Secret"
+            secret = "Sample@2026#Secret"
             writer.encrypt(secret)
             with enc_pdf.open("wb") as fh:
                 writer.write(fh)

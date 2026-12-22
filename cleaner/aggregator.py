@@ -16,11 +16,22 @@ def _d2f(val: Decimal | None) -> float | None:
     return float(val.quantize(Decimal("0.01")))
 
 
+def _norm_acct_digits(account_no: str | None) -> str:
+    s = re.sub(r"[^A-Z0-9]", "", str(account_no or "").upper())
+    if not s:
+        return ""
+    return s.lstrip("0") or "0"
+
+
 def _contra_account_key(t: CleanedTransaction) -> str:
-    acct = re.sub(r"\s+", "", str(t.account_no or "")).upper()
+    acct = _norm_acct_digits(t.account_no)
     if acct:
         return f"ACCT:{acct}"
-    return f"SRC:{(t.bank_name or '').strip().upper()}|{(t.account_label or '').strip().upper()}|{(t.source_file or '').strip().upper()}"
+    bank = _bank_short_token(t.bank_name) or (t.bank_name or "").strip().upper()
+    lbl = (t.account_label or "").strip().upper()
+    if bank or lbl:
+        return f"SRC:{bank}|{lbl}"
+    return f"SRC:{(t.source_file or '').strip().upper()}"
 
 
 def _bank_short_token(bank_name: str) -> str:
@@ -46,6 +57,33 @@ def _bank_short_token(bank_name: str) -> str:
     return b.split()[0] if b.split() else ""
 
 
+_SELF_OWN_WORD_RE = re.compile(r"\b(?:SELF|OWN)\b")
+_IFSC_RE = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")
+_UPI_VPA_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+")
+
+
+def _mentions_account_last4(last4: str, text_upper: str) -> bool:
+    """Return True only when last4 appears in an account-number context (not inside 8+ digit UTR or bare year)."""
+    if len(last4) != 4 or not text_upper:
+        return False
+    esc = re.escape(last4)
+    # Explicit account-number prefixes: XX1234, *1234, ..1234, A/C 1234, AC 1234, ACCT 1234
+    if re.search(rf"(?:XX+|X|\*|\.\.|A/C\.?\s*|ACCT\.?\s*|ACCOUNT\s+|AC\.?\s*){esc}(?!\d)", text_upper):
+        return True
+    # Bare 4-digit token not part of a longer number/UTR and not a calendar year 20xx
+    if not re.match(r"^20\d{2}$", last4) and re.search(rf"(?<![A-Z0-9]){esc}(?![A-Z0-9])", text_upper):
+        return True
+    return False
+
+
+def _mentions_bank_token(bank_tok: str, text_upper: str) -> bool:
+    """Match a bank name token while ignoring occurrences inside IFSC codes or UPI VPA handles."""
+    if not bank_tok or not text_upper:
+        return False
+    scrubbed = _UPI_VPA_RE.sub(" ", _IFSC_RE.sub(" ", text_upper))
+    return bool(re.search(rf"\b{re.escape(bank_tok)}\b", scrubbed))
+
+
 def _acct_display_short(t: CleanedTransaction) -> str:
     lbl = (t.account_label or "").strip()
     if lbl:
@@ -65,6 +103,14 @@ def _contra_pair_label(wd: CleanedTransaction, cr: CleanedTransaction) -> str:
     return f"SELF TRANSFER ({a_lbl} ↔ {b_lbl})"
 
 
+def _is_self_leg(t: CleanedTransaction) -> bool:
+    if t.entity_group == "SELF_OWN":
+        return True
+    if getattr(t, "category_locked", False):
+        return False
+    return bool(t.is_contra)
+
+
 def find_contra_pairs(
     txns: list[CleanedTransaction],
     max_days: int = 3,
@@ -72,6 +118,8 @@ def find_contra_pairs(
 ) -> list[tuple[CleanedTransaction, CleanedTransaction, str, str]]:
     """Find inter-account self-transfer pairs of equal amount across distinct accounts within ±max_days.
 
+    Scores all candidate pairs globally and assigns greedily 1-to-1 by best match rank so
+    strong same-UTR pairs are never stolen by weaker earlier pairs.
     Returns list of (withdrawal_txn, deposit_txn, contra_match_id, pair_label).
     """
     holders = [str(h).strip().upper() for h in (holder_aliases or []) if str(h).strip()]
@@ -81,27 +129,21 @@ def find_contra_pairs(
         if t.deposit > 0 and not t.is_duplicate:
             credits_by_amt[t.deposit].append(t)
 
-    # Sort debits deterministically by date, amount, account
-    debits.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
-    used_credit_ids: set[str] = set()
-    matches: list[tuple[CleanedTransaction, CleanedTransaction, str, str]] = []
-    pair_num = 0
+    debits.sort(key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
+    all_candidates: list[tuple[tuple, CleanedTransaction, CleanedTransaction]] = []
 
     for wd in debits:
         wd_key = _contra_account_key(wd)
         wd_last4 = re.sub(r"\D", "", wd.account_no or "")[-4:]
         wd_ref = _clean_ref_token(wd.reference_no)
         wd_part_u = (wd.particulars or "").upper()
-        wd_self = wd.entity_group == "SELF_OWN" or wd.is_contra
+        wd_self = _is_self_leg(wd)
         wd_holder = bool(holders) and (
             _is_holder_name(wd.party_name or "", holders) or _is_holder_name(wd.raw_party or "", holders)
         )
         wd_bank_tok = _bank_short_token(wd.bank_name)
 
-        candidates: list[tuple[tuple[int, int, int, int, int], CleanedTransaction]] = []
         for cr in credits_by_amt.get(wd.withdrawal, ()):
-            if cr.txn_id in used_credit_ids:
-                continue
             cr_key = _contra_account_key(cr)
             if cr_key == wd_key:
                 continue
@@ -112,46 +154,78 @@ def find_contra_pairs(
             cr_last4 = re.sub(r"\D", "", cr.account_no or "")[-4:]
             cr_ref = _clean_ref_token(cr.reference_no)
             cr_part_u = (cr.particulars or "").upper()
-            cr_self = cr.entity_group == "SELF_OWN" or cr.is_contra
+            cr_self = _is_self_leg(cr)
             cr_holder = bool(holders) and (
                 _is_holder_name(cr.party_name or "", holders) or _is_holder_name(cr.raw_party or "", holders)
             )
             cr_bank_tok = _bank_short_token(cr.bank_name)
 
             same_ref = bool(wd_ref and cr_ref and wd_ref == cr_ref)
-            acct_mention = bool(
-                (len(cr_last4) == 4 and cr_last4 in wd_part_u)
-                or (len(wd_last4) == 4 and wd_last4 in cr_part_u)
-            )
+            acct_mention = _mentions_account_last4(cr_last4, wd_part_u) or _mentions_account_last4(wd_last4, cr_part_u)
             both_self = wd_self and cr_self
             both_holder = wd_holder and cr_holder
             one_self_plus_hint = (
-                (wd_self and (cr_holder or (wd_bank_tok and wd_bank_tok in cr_part_u) or "SELF" in cr_part_u or "OWN" in cr_part_u))
-                or (cr_self and (wd_holder or (cr_bank_tok and cr_bank_tok in wd_part_u) or "SELF" in wd_part_u or "OWN" in wd_part_u))
+                (
+                    wd_self
+                    and (
+                        cr_holder
+                        or _mentions_bank_token(wd_bank_tok, cr_part_u)
+                        or bool(_SELF_OWN_WORD_RE.search(cr_part_u))
+                    )
+                )
+                or (
+                    cr_self
+                    and (
+                        wd_holder
+                        or _mentions_bank_token(cr_bank_tok, wd_part_u)
+                        or bool(_SELF_OWN_WORD_RE.search(wd_part_u))
+                    )
+                )
             )
 
             if not (same_ref or acct_mention or both_self or both_holder or one_self_plus_hint):
                 continue
 
-            # Lower tuple is better match
             score_rank = (
                 0 if same_ref else 1,
                 0 if acct_mention else 1,
                 0 if both_self else 1,
                 day_diff,
                 0 if (both_holder or one_self_plus_hint) else 1,
+                wd.date,
+                cr.date,
+                wd.source_file,
+                wd.stmt_seq,
+                wd.page_no,
+                wd.row_idx,
+                cr.source_file,
+                cr.stmt_seq,
+                cr.page_no,
+                cr.row_idx,
             )
-            candidates.append((score_rank, cr))
+            all_candidates.append((score_rank, wd, cr))
 
-        if not candidates:
+    if not all_candidates:
+        return []
+
+    all_candidates.sort(key=lambda item: item[0])
+    used_debit_ids: set[str] = set()
+    used_credit_ids: set[str] = set()
+    selected: list[tuple[CleanedTransaction, CleanedTransaction]] = []
+
+    for _rank, wd, cr in all_candidates:
+        if wd.txn_id in used_debit_ids or cr.txn_id in used_credit_ids:
             continue
-        candidates.sort(key=lambda item: (item[0], item[1].date, item[1].source_file, item[1].page_no, item[1].row_idx))
-        best_match = candidates[0][1]
-        pair_num += 1
+        used_debit_ids.add(wd.txn_id)
+        used_credit_ids.add(cr.txn_id)
+        selected.append((wd, cr))
+
+    selected.sort(key=lambda pair: (pair[0].date, pair[0].source_file, pair[0].stmt_seq, pair[0].page_no, pair[0].row_idx))
+    matches: list[tuple[CleanedTransaction, CleanedTransaction, str, str]] = []
+    for pair_num, (wd, cr) in enumerate(selected, start=1):
         cid = f"CONTRA-{pair_num:03d}"
-        pair_lbl = _contra_pair_label(wd, best_match)
-        used_credit_ids.add(best_match.txn_id)
-        matches.append((wd, best_match, cid, pair_lbl))
+        pair_lbl = _contra_pair_label(wd, cr)
+        matches.append((wd, cr, cid, pair_lbl))
 
     return matches
 
@@ -174,18 +248,286 @@ def detect_contra_pairs(
     return txns
 
 
+_UTR_LABEL_RE = re.compile(
+    r"(?:UTR(?:\s*NO\.?)?|RRN|REF(?:\s*NO\.?)?)[\s:/\-]*([A-Z0-9]{6,26})",
+    re.IGNORECASE,
+)
+_UTR_GENERIC_RE = re.compile(r"\b([A-Z0-9]{10,24})\b")
+
+
+def _extract_utr_tokens(t: CleanedTransaction) -> set[str]:
+    """Extract normalized UTR/reference tokens from both reference_no and particulars (including SBI formats)."""
+    tokens: set[str] = set()
+    ref_clean = _clean_ref_token(t.reference_no)
+    if ref_clean:
+        tokens.add(ref_clean)
+    part_u = (t.particulars or "").upper()
+    if not part_u:
+        return tokens
+    for m in _UTR_LABEL_RE.finditer(part_u):
+        tok = re.sub(r"[^A-Z0-9]", "", m.group(1).upper())
+        if len(tok) >= 6 and sum(1 for c in tok if c.isdigit()) >= 4:
+            tokens.add(tok)
+    for seg in re.split(r"[\s/*:;\-,]+", part_u):
+        tok = re.sub(r"[^A-Z0-9]", "", seg)
+        if 10 <= len(tok) <= 24 and sum(1 for c in tok if c.isdigit()) >= 6:
+            tokens.add(tok)
+    return tokens
+
+
+def _serialize_st_leg(t: CleanedTransaction, labels: dict[str, str]) -> dict:
+    amt = t.withdrawal if t.withdrawal > 0 else t.deposit
+    return {
+        "txn_id": t.txn_id,
+        "date": t.date.isoformat(),
+        "date_display": t.date.strftime("%d-%m-%Y"),
+        "fy": t.fy,
+        "source_file": t.source_file,
+        "account_label": _acct_display_short(t),
+        "bank_name": t.bank_name,
+        "account_no": t.account_no,
+        "particulars": t.particulars,
+        "reference_no": t.reference_no or "",
+        "party_name": t.party_name or "",
+        "raw_party": t.raw_party or "",
+        "entity_group": t.entity_group,
+        "entity_group_label": labels.get(t.entity_group, t.entity_group),
+        "category_locked": bool(getattr(t, "category_locked", False)),
+        "party_locked": bool(getattr(t, "party_locked", False)),
+        "is_manual_row": bool(getattr(t, "is_manual_row", False)),
+        "amount": _d2f(amt),
+    }
+
+
+def find_self_transfer_candidates(
+    txns: list[CleanedTransaction],
+    max_days: int = 3,
+    holder_aliases: list[str] | None = None,
+    include_amount_only: bool = True,
+    category_labels: dict[str, str] | None = None,
+) -> dict:
+    """Scan active inter-account transactions for likely self/own transfer pairs for manual review.
+
+    Unlike conservative find_contra_pairs(), this also extracts UTR tokens from sparse SBI
+    narrations and optionally surfaces exact amount+date-only matches as low-confidence
+    candidates so the user can review and explicitly apply Party Name & Category changes.
+    """
+    labels = category_labels or ENTITY_GROUP_LABELS
+    holders = [str(h).strip().upper() for h in (holder_aliases or []) if str(h).strip()]
+    active = [t for t in txns if not t.is_duplicate]
+    debits = [t for t in active if t.withdrawal > 0]
+    credits_by_amt: dict[Decimal, list[CleanedTransaction]] = defaultdict(list)
+    for t in active:
+        if t.deposit > 0:
+            credits_by_amt[t.deposit].append(t)
+
+    utr_cache: dict[str, set[str]] = {t.txn_id: _extract_utr_tokens(t) for t in active}
+    debits.sort(key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
+    all_candidates: list[tuple[tuple, CleanedTransaction, CleanedTransaction, str, str, str, int]] = []
+
+    for wd in debits:
+        wd_key = _contra_account_key(wd)
+        wd_last4 = re.sub(r"\D", "", wd.account_no or "")[-4:]
+        wd_utrs = utr_cache.get(wd.txn_id) or set()
+        wd_part_u = (wd.particulars or "").upper()
+        wd_self = _is_self_leg(wd)
+        wd_holder = bool(holders) and (
+            _is_holder_name(wd.party_name or "", holders) or _is_holder_name(wd.raw_party or "", holders)
+        )
+        wd_bank_tok = _bank_short_token(wd.bank_name)
+
+        for cr in credits_by_amt.get(wd.withdrawal, ()):
+            cr_key = _contra_account_key(cr)
+            if cr_key == wd_key:
+                continue
+            day_diff = abs((cr.date - wd.date).days)
+            if day_diff > max_days:
+                continue
+
+            cr_last4 = re.sub(r"\D", "", cr.account_no or "")[-4:]
+            cr_utrs = utr_cache.get(cr.txn_id) or set()
+            cr_part_u = (cr.particulars or "").upper()
+            cr_self = _is_self_leg(cr)
+            cr_holder = bool(holders) and (
+                _is_holder_name(cr.party_name or "", holders) or _is_holder_name(cr.raw_party or "", holders)
+            )
+            cr_bank_tok = _bank_short_token(cr.bank_name)
+
+            shared_utrs = wd_utrs & cr_utrs
+            same_utr = bool(shared_utrs)
+            cr_in_wd = _mentions_account_last4(cr_last4, wd_part_u)
+            wd_in_cr = _mentions_account_last4(wd_last4, cr_part_u)
+            acct_mention = cr_in_wd or wd_in_cr
+            both_self = wd_self and cr_self
+            both_holder = wd_holder and cr_holder
+            one_self_plus_hint = (
+                (
+                    wd_self
+                    and (
+                        cr_holder
+                        or _mentions_bank_token(wd_bank_tok, cr_part_u)
+                        or bool(_SELF_OWN_WORD_RE.search(cr_part_u))
+                    )
+                )
+                or (
+                    cr_self
+                    and (
+                        wd_holder
+                        or _mentions_bank_token(cr_bank_tok, wd_part_u)
+                        or bool(_SELF_OWN_WORD_RE.search(wd_part_u))
+                    )
+                )
+            )
+
+            if same_utr:
+                tier = 0
+                confidence = "high"
+                match_reason = "exact_utr"
+                match_detail = f"UTR {sorted(shared_utrs)[0]}"
+            elif acct_mention:
+                tier = 1
+                confidence = "high"
+                match_reason = "acct_mention"
+                hit = cr_last4 if cr_in_wd else wd_last4
+                match_detail = f"A/C ..{hit}"
+            elif both_self:
+                tier = 2
+                confidence = "high"
+                match_reason = "both_self"
+                match_detail = "Both Self / Own"
+            elif both_holder:
+                tier = 3
+                confidence = "high"
+                match_reason = "both_holder"
+                match_detail = "Client holder name match"
+            elif one_self_plus_hint:
+                tier = 4
+                confidence = "medium"
+                match_reason = "one_self_hint"
+                match_detail = "One Self / Own + hint"
+            elif include_amount_only:
+                tier = 5
+                confidence = "low"
+                match_reason = "amount_date_only"
+                match_detail = f"Same amount · ±{day_diff}d"
+            else:
+                continue
+
+            score_rank = (
+                tier,
+                day_diff,
+                wd.date,
+                cr.date,
+                wd.source_file,
+                wd.stmt_seq,
+                wd.page_no,
+                wd.row_idx,
+                cr.source_file,
+                cr.stmt_seq,
+                cr.page_no,
+                cr.row_idx,
+            )
+            all_candidates.append((score_rank, wd, cr, confidence, match_reason, match_detail, day_diff))
+
+    all_candidates.sort(key=lambda item: item[0])
+    used_debit_ids: set[str] = set()
+    used_credit_ids: set[str] = set()
+    pairs: list[dict] = []
+    matched_ids: set[str] = set()
+
+    for _rank, wd, cr, confidence, match_reason, match_detail, day_diff in all_candidates:
+        if wd.txn_id in used_debit_ids or cr.txn_id in used_credit_ids:
+            continue
+        used_debit_ids.add(wd.txn_id)
+        used_credit_ids.add(cr.txn_id)
+        matched_ids.add(wd.txn_id)
+        matched_ids.add(cr.txn_id)
+        pair_lbl = _contra_pair_label(wd, cr)
+        both_self_now = wd.entity_group == "SELF_OWN" and cr.entity_group == "SELF_OWN"
+        needs_review = (
+            not both_self_now
+            or (wd.party_name or "").strip().upper() != pair_lbl.upper()
+            or (cr.party_name or "").strip().upper() != pair_lbl.upper()
+        )
+        pairs.append(
+            {
+                "pair_id": f"ST-{wd.txn_id[:8]}-{cr.txn_id[:8]}",
+                "confidence": confidence,
+                "match_reason": match_reason,
+                "match_detail": match_detail,
+                "day_diff": day_diff,
+                "amount": _d2f(wd.withdrawal),
+                "suggested_party_name": pair_lbl,
+                "suggested_category": "SELF_OWN",
+                "both_already_self": both_self_now,
+                "needs_review": needs_review,
+                "has_locked_leg": bool(
+                    getattr(wd, "category_locked", False)
+                    or getattr(wd, "party_locked", False)
+                    or getattr(cr, "category_locked", False)
+                    or getattr(cr, "party_locked", False)
+                ),
+                "debit": _serialize_st_leg(wd, labels),
+                "credit": _serialize_st_leg(cr, labels),
+            }
+        )
+
+    pairs.sort(
+        key=lambda p: (
+            0 if p["needs_review"] else 1,
+            {"high": 0, "medium": 1, "low": 2}.get(p["confidence"], 3),
+            p["debit"]["date"],
+            -(p["amount"] or 0.0),
+        )
+    )
+
+    unmatched_self_txns = [
+        t for t in active if t.entity_group == "SELF_OWN" and t.txn_id not in matched_ids
+    ]
+    unmatched_self_txns.sort(key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx), reverse=True)
+    un_d = sum((r.deposit for r in unmatched_self_txns), Decimal("0.00"))
+    un_w = sum((r.withdrawal for r in unmatched_self_txns), Decimal("0.00"))
+
+    return {
+        "pairs": pairs,
+        "unmatched_self": [
+            {
+                **_serialize_st_leg(t, labels),
+                "direction": "IN" if t.deposit > 0 else "OUT",
+            }
+            for t in unmatched_self_txns
+        ],
+        "summary": {
+            "total_pairs": len(pairs),
+            "needs_review_count": sum(1 for p in pairs if p["needs_review"]),
+            "high_confidence_count": sum(1 for p in pairs if p["confidence"] == "high"),
+            "medium_confidence_count": sum(1 for p in pairs if p["confidence"] == "medium"),
+            "low_confidence_count": sum(1 for p in pairs if p["confidence"] == "low"),
+            "matched_volume": _d2f(sum((Decimal(str(p["amount"] or 0)) for p in pairs), Decimal("0.00"))),
+            "unmatched_self_count": len(unmatched_self_txns),
+            "unmatched_self_deposits": _d2f(un_d),
+            "unmatched_self_withdrawals": _d2f(un_w),
+            "unmatched_self_net": _d2f(un_d - un_w),
+        },
+    }
+
+
 def annotate_cts_pairs(
     txns: list[CleanedTransaction],
     mutate_entity_group: bool = True,
 ) -> list[CleanedTransaction]:
-    """Link same-day credit + bounce debit pairs sharing CTS instrument number & amount."""
-    by_key: dict[tuple[str, str, Decimal], list[CleanedTransaction]] = defaultdict(list)
+    """Link same-day credit + bounce debit pairs sharing account, CTS instrument number & amount."""
     for t in txns:
+        t.cts_pair_id = ""
+    by_key: dict[tuple[str, str, str, Decimal], list[CleanedTransaction]] = defaultdict(list)
+    for t in txns:
+        if t.is_duplicate:
+            continue
         if t.channel == "CTS CLEARING" and t.reference_no:
             amt = t.deposit if t.deposit > 0 else t.withdrawal
-            by_key[(t.date.isoformat(), t.reference_no, amt)].append(t)
+            by_key[(txn_account_key(t), t.date.isoformat(), t.reference_no, amt)].append(t)
 
-    for (d_str, inst, amt), group in by_key.items():
+    for (_akey, d_str, inst, _amt), group in by_key.items():
         has_dep = any(x.deposit > 0 for x in group)
         has_wd = any(x.withdrawal > 0 for x in group)
         if has_dep and has_wd:
@@ -280,8 +622,11 @@ def filter_transactions(
         exc_cats.add("SELF_OWN")
 
     pm = (party_mode or "").strip().upper()
-    if pm and pm not in ("ALL", ""):
+    has_inc = bool(inc_cats) or (bool(pm) and pm != "ALL")
+    if pm and pm != "ALL":
         inc_cats = (inc_cats & {pm}) if inc_cats else {pm}
+    if has_inc and not inc_cats:
+        return []
 
     af = (amount_field or "any").strip().lower()
     aop = (amount_op or "").strip().lower()
@@ -293,7 +638,7 @@ def filter_transactions(
     )
 
     p_q = (party_name or "").strip().lower()
-    q = search.strip().lower()
+    q = (search or "").strip().lower()
     out: list[CleanedTransaction] = []
     for t in txns:
         if scope == "fy" and fy and t.fy != fy:
@@ -347,7 +692,7 @@ def filter_transactions(
                 continue
         out.append(t)
 
-    out.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
+    out.sort(key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
     return out
 
 
@@ -575,7 +920,7 @@ def build_party_tallies(
 
     tallies: list[dict] = []
     for (party_name, group), rows in grouped.items():
-        rows.sort(key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
+        rows.sort(key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
         tot_d = sum((r.deposit for r in rows), Decimal("0.00"))
         tot_w = sum((r.withdrawal for r in rows), Decimal("0.00"))
         net = tot_d - tot_w
@@ -699,8 +1044,10 @@ def build_cash_summary(
     txns: list[CleanedTransaction],
     home_branch: str,
     include_transactions: bool = True,
+    category_labels: dict[str, str] | None = None,
 ) -> dict:
     """Segregate Cash Deposits into Home Branch vs Other Branches + Cash Handling Charges."""
+    home_branch = (home_branch or "SHILLONG").strip().upper()
     home_rows = [t for t in txns if t.entity_group == "CASH_HOME_BRANCH"]
     other_rows = [t for t in txns if t.entity_group == "CASH_OTHER_BRANCH"]
     charges = [t for t in txns if t.is_cash_handling_charge]
@@ -747,7 +1094,7 @@ def build_cash_summary(
         )
 
     return {
-        "home_branch": home_branch.upper(),
+        "home_branch": home_branch,
         "home_total": _d2f(home_total),
         "home_count": len(home_rows),
         "other_total": _d2f(other_total),
@@ -756,9 +1103,9 @@ def build_cash_summary(
         "total_count": len(home_rows) + len(other_rows),
         "cash_handling_charges_total": _d2f(charges_total),
         "branch_summary": branch_summary,
-        "home_transactions": [serialize_txn(t) for t in home_rows] if include_transactions else [],
-        "other_transactions": [serialize_txn(t) for t in other_rows] if include_transactions else [],
-        "charge_transactions": [serialize_txn(t) for t in charges] if include_transactions else [],
+        "home_transactions": [serialize_txn(t, category_labels=category_labels) for t in home_rows] if include_transactions else [],
+        "other_transactions": [serialize_txn(t, category_labels=category_labels) for t in other_rows] if include_transactions else [],
+        "charge_transactions": [serialize_txn(t, category_labels=category_labels) for t in charges] if include_transactions else [],
     }
 
 
@@ -766,25 +1113,42 @@ def build_monthly_summary(
     txns: list[CleanedTransaction],
     balance_txns: list[CleanedTransaction] | None = None,
 ) -> list[dict]:
-    """Compute month-by-month Deposits, Withdrawals, Net Flow, Cash Deposits, and Month-End Balance."""
+    """Compute month-by-month Deposits, Withdrawals, Net Flow, Cash Deposits, and combined Month-End Balance."""
     by_month: dict[str, list[CleanedTransaction]] = defaultdict(list)
     for t in txns:
         by_month[t.month_key].append(t)
 
+    bal_src = sorted(
+        (balance_txns if balance_txns is not None else txns),
+        key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx),
+    )
     bal_by_month: dict[str, list[CleanedTransaction]] = defaultdict(list)
-    for t in (balance_txns if balance_txns is not None else txns):
+    for t in bal_src:
         bal_by_month[t.month_key].append(t)
+
+    # Carry forward latest non-None balance per account through each month-end
+    all_bal_months = sorted(set(by_month.keys()) | set(bal_by_month.keys()))
+    latest_bal_by_acct: dict[str, Decimal] = {}
+    month_end_totals: dict[str, tuple[Decimal | None, str]] = {}
+    for mk in all_bal_months:
+        for r in bal_by_month.get(mk, ()):
+            if r.balance is not None:
+                latest_bal_by_acct[txn_account_key(r)] = r.balance
+        if latest_bal_by_acct:
+            combined = sum(latest_bal_by_acct.values(), Decimal("0.00"))
+            month_end_totals[mk] = (combined, "Dr" if combined < Decimal("0.00") else "Cr")
+        else:
+            month_end_totals[mk] = (None, "Cr")
 
     rows: list[dict] = []
     for m_key in sorted(by_month.keys()):
-        m_txns = sorted(by_month[m_key], key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
+        m_txns = sorted(by_month[m_key], key=lambda x: (x.date, x.source_file, x.stmt_seq, x.page_no, x.row_idx))
         tot_d = sum((t.deposit for t in m_txns), Decimal("0.00"))
         tot_w = sum((t.withdrawal for t in m_txns), Decimal("0.00"))
         cash_home = sum((t.deposit for t in m_txns if t.entity_group == "CASH_HOME_BRANCH"), Decimal("0.00"))
         cash_other = sum((t.deposit for t in m_txns if t.entity_group == "CASH_OTHER_BRANCH"), Decimal("0.00"))
         last = m_txns[-1]
-        bal_candidates = sorted(bal_by_month.get(m_key, m_txns), key=lambda x: (x.date, x.source_file, x.page_no, x.row_idx))
-        last_bal_txn = next((r for r in reversed(bal_candidates) if r.balance is not None), last)
+        me_bal, me_type = month_end_totals.get(m_key, (None, "Cr"))
         rows.append(
             {
                 "month_key": m_key,
@@ -797,8 +1161,8 @@ def build_monthly_summary(
                 "cash_home_deposits": _d2f(cash_home),
                 "cash_other_deposits": _d2f(cash_other),
                 "cash_total_deposits": _d2f(cash_home + cash_other),
-                "month_end_balance": _d2f(last_bal_txn.balance),
-                "month_end_balance_type": last_bal_txn.balance_type,
+                "month_end_balance": _d2f(me_bal),
+                "month_end_balance_type": me_type,
             }
         )
     return rows
@@ -812,6 +1176,7 @@ def build_yearly_comparison(
     party_tally_groups: set[str] | None = None,
 ) -> dict:
     """Build side-by-side Financial Year comparison matrices for Parties and Cash Deposits."""
+    home_branch = (home_branch or "SHILLONG").strip().upper()
     remarks = party_remarks or {}
     labels = category_labels or ENTITY_GROUP_LABELS
     fys = sorted({t.fy for t in all_txns})
@@ -870,7 +1235,7 @@ def build_yearly_comparison(
         r.pop("_sort_vol", None)
 
     # 2. Cash Deposit Side-by-Side Matrix (Home vs each Other Branch vs Total)
-    cash_txns = [t for t in all_txns if t.channel == "CASH DEPOSIT"]
+    cash_txns = [t for t in all_txns if t.entity_group in ("CASH_HOME_BRANCH", "CASH_OTHER_BRANCH")]
     home_by_fy = {fy: Decimal("0.00") for fy in fys}
     other_by_fy = {fy: Decimal("0.00") for fy in fys}
     branch_by_fy: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(lambda: {fy: Decimal("0.00") for fy in fys})
@@ -893,7 +1258,7 @@ def build_yearly_comparison(
         }
 
     cash_rows = [
-        _cash_row(f"Home Branch Total ({home_branch.upper()})", "HOME_SUMMARY", home_by_fy),
+        _cash_row(f"Home Branch Total ({home_branch})", "HOME_SUMMARY", home_by_fy),
         _cash_row("Other Branches Total", "OTHER_SUMMARY", other_by_fy),
     ]
     for (sc, br), vals in sorted(branch_by_fy.items(), key=lambda kv: (0 if kv[0][0] == "HOME_BRANCH" else 1, kv[0][1])):
@@ -922,6 +1287,11 @@ def build_self_and_other(
     base_groups = ["SELF_OWN", "BANK_CHARGES", "INTEREST_INCOME", "EXPORT_BILLS", "ATM_POS", "CTS_REVERSAL"]
     custom_groups = [c for c in labels.keys() if c not in ENTITY_GROUP_LABELS]
     groups = base_groups + custom_groups
+    excluded_from_auto = {"THIRD_PARTY", "CASH_HOME_BRANCH", "CASH_OTHER_BRANCH"}
+    for t in txns:
+        eg = t.entity_group
+        if eg and eg not in groups and eg not in excluded_from_auto:
+            groups.append(eg)
 
     summary = []
     buckets: dict[str, list[dict]] = {}
@@ -1020,12 +1390,12 @@ def build_kpis(
     bal_src = balance_txns if balance_txns is not None else txns
     acct_buckets: dict[str, list[CleanedTransaction]] = defaultdict(list)
     for t in txns:
-        akey = t.account_no or t.account_label or t.source_file
+        akey = txn_account_key(t)
         acct_buckets[akey].append(t)
 
     bal_acct_buckets: dict[str, list[CleanedTransaction]] = defaultdict(list)
     for t in bal_src:
-        akey = t.account_no or t.account_label or t.source_file
+        akey = txn_account_key(t)
         bal_acct_buckets[akey].append(t)
 
     all_acct_keys = set(acct_buckets.keys()) | set(bal_acct_buckets.keys())
@@ -1038,9 +1408,16 @@ def build_kpis(
         ref_rows = rows_sorted or bal_sorted
         ad = sum((r.deposit for r in rows_sorted), Decimal("0.00"))
         aw = sum((r.withdrawal for r in rows_sorted), Decimal("0.00"))
-        atype = next((r.account_type for r in ref_rows if r.account_type and r.account_type != "UNKNOWN"), "UNKNOWN")
+        atype = next(
+            (
+                (r.account_type or "").strip().upper()
+                for r in ref_rows
+                if (r.account_type or "").strip() and (r.account_type or "").strip().upper() != "UNKNOWN"
+            ),
+            "UNKNOWN",
+        )
         alabel = next((r.account_label for r in ref_rows if r.account_label), "") or akey
-        is_credit = atype.upper() in CREDIT_ACCOUNT_TYPES
+        is_credit = atype in CREDIT_ACCOUNT_TYPES
         last_with_bal = next((r for r in reversed(bal_sorted) if r.balance is not None), None)
         cbal = last_with_bal.balance if last_with_bal is not None else None
         cbtype = (
@@ -1064,10 +1441,16 @@ def build_kpis(
             }
         )
     account_summaries.sort(key=lambda a: (1 if a["is_credit_facility"] else 0, a["account_label"]))
+    acct_is_credit = {a["account_key"]: bool(a["is_credit_facility"]) for a in account_summaries}
 
     def _summarize_group(is_credit: bool) -> dict:
         grp_accts = [a for a in account_summaries if a["is_credit_facility"] is is_credit]
-        grp_txns = [t for t in txns if (t.account_type.upper() in CREDIT_ACCOUNT_TYPES) is is_credit]
+        grp_txns = [
+            t
+            for t in txns
+            if acct_is_credit.get(txn_account_key(t), (t.account_type or "").strip().upper() in CREDIT_ACCOUNT_TYPES)
+            is is_credit
+        ]
         gd = sum((r.deposit for r in grp_txns), Decimal("0.00"))
         gw = sum((r.withdrawal for r in grp_txns), Decimal("0.00"))
         bals = [Decimal(str(a["closing_balance"])) for a in grp_accts if a["closing_balance"] is not None]
@@ -1169,21 +1552,22 @@ def build_audit_alerts(
                 }
             )
 
-    # 2. SFT / Form 61A annual cash deposit thresholds (Savings >= 10L, Current/CC/OD >= 50L)
+    # 2. SFT / Form 61A annual cash deposit thresholds (Savings >= 10L, Current/CC/OD/Loan >= 50L aggregated together)
     fy_acct_cash: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     for t in txns:
         if t.channel == "CASH DEPOSIT" and t.deposit > 0:
-            atype = t.account_type if t.account_type != "UNKNOWN" else "CURRENT"
-            fy_acct_cash[(t.fy, atype)] += t.deposit
+            atype = (t.account_type or "").strip().upper()
+            bucket = "SAVINGS" if atype == "SAVINGS" else "CURRENT/CC/OD"
+            fy_acct_cash[(t.fy, bucket)] += t.deposit
 
     sft_cash = []
-    for (fy, atype), tot in sorted(fy_acct_cash.items()):
-        limit = Decimal("1000000.00") if atype == "SAVINGS" else Decimal("5000000.00")
+    for (fy, bucket), tot in sorted(fy_acct_cash.items()):
+        limit = Decimal("1000000.00") if bucket == "SAVINGS" else Decimal("5000000.00")
         if tot >= limit:
             sft_cash.append(
                 {
                     "fy": fy,
-                    "account_type": atype,
+                    "account_type": bucket,
                     "total_cash": _d2f(tot),
                     "threshold": _d2f(limit),
                 }

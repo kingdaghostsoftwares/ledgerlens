@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 import PyInstaller.__main__
@@ -19,6 +20,7 @@ def build(onefile: bool = False) -> Path:
     ico_path = BASE_DIR / "assets" / "ledgerlens.ico"
     ver_file = write_pyinstaller_version_file(ver, BASE_DIR / "build_version_info.txt")
 
+    sep = os.pathsep
     args = [
         str(BASE_DIR / "desktop_app.py"),
         "--name=LedgerLens",
@@ -30,9 +32,9 @@ def build(onefile: bool = False) -> Path:
         f"--workpath={BASE_DIR / 'build'}",
         f"--specpath={BASE_DIR}",
         f"--version-file={ver_file}",
-        f"--add-data={BASE_DIR / 'static'};static",
-        f"--add-data={BASE_DIR / 'VERSION'};.",
-        f"--add-data={BASE_DIR / 'assets'};assets",
+        f"--add-data={BASE_DIR / 'static'}{sep}static",
+        f"--add-data={BASE_DIR / 'VERSION'}{sep}.",
+        f"--add-data={BASE_DIR / 'assets'}{sep}assets",
         "--hidden-import=bottle",
         "--hidden-import=sqlite3",
         "--hidden-import=openpyxl",
@@ -53,6 +55,18 @@ def build(onefile: bool = False) -> Path:
         "--hidden-import=webview",
         "--hidden-import=pythonnet",
         "--hidden-import=clr_loader",
+        "--hidden-import=parsers.common",
+        "--hidden-import=parsers.router",
+        "--hidden-import=parsers.sib_pdf",
+        "--hidden-import=parsers.sbi_pdf",
+        "--hidden-import=parsers.federal_pdf",
+        "--hidden-import=parsers.hdfc_idfc_pdf",
+        "--hidden-import=parsers.icici_pdf",
+        "--hidden-import=parsers.generic_pdf",
+        "--hidden-import=parsers.tabular",
+        "--hidden-import=exporter.excel_export",
+        "--hidden-import=exporter.pdf_export",
+        "--hidden-import=exporter.csv_export",
         "--collect-all=rapidocr_onnxruntime",
         "--collect-all=onnxruntime",
         "--collect-all=pypdfium2",

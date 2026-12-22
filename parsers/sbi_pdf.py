@@ -10,6 +10,7 @@ import re
 import pdfplumber
 from pypdf import PdfReader
 
+from .common import open_pypdf_reader
 from .detect_utils import extract_pypdf_header_footer
 from .models import (
     ParsedStatement,
@@ -72,16 +73,7 @@ def _parse_bal(s: str) -> tuple[Decimal | None, str]:
 
 
 def _open_unlocked_reader(pdf_path: str | Path, password: str = "") -> PdfReader:
-    r = PdfReader(str(pdf_path))
-    if r.is_encrypted:
-        for cand in ([password] if password else []) + [""]:
-            try:
-                if r.decrypt(cand):
-                    return r
-            except Exception:
-                continue
-        raise PasswordRequiredError(Path(pdf_path).name, "Incorrect or missing PDF password")
-    return r
+    return open_pypdf_reader(pdf_path, password=password)
 
 
 def _collect_text_boxes(reader: PdfReader) -> list[dict]:
@@ -108,43 +100,52 @@ def _collect_text_boxes(reader: PdfReader) -> list[dict]:
 
 def is_sbi_pdf(pdf_path: str | Path, password: str = "", ocr_cache_dir: str | Path | None = None) -> bool:
     """Return True if PDF is an SBI Account Statement (text-based OR vector-outlined/scanned)."""
-    reader = _open_unlocked_reader(pdf_path, password=password)
-    if not reader.pages:
-        return False
-    p0 = reader.pages[0]
-    p0_txt = (p0.extract_text() or "").upper()
-    if p0_txt.strip():
-        hdr_txt, ftr_txt, _ = extract_pypdf_header_footer(p0)
-        hdr_upper = hdr_txt.upper()
-        hf_upper = f"{hdr_txt}\n{ftr_txt}".upper()
-        return (
-            "STATE BANK OF INDIA" in hf_upper
-            or "SBIN0" in hf_upper
-            or "SBI.CO.IN" in hf_upper
-            or "SBIYA" in hdr_upper
-            or "SBIY2" in hdr_upper
-        )
+    try:
+        reader = _open_unlocked_reader(pdf_path, password=password)
+        if not reader.pages:
+            return False
+        p0 = reader.pages[0]
+        p0_txt = (p0.extract_text() or "").upper()
+        if p0_txt.strip():
+            hdr_txt, ftr_txt, _ = extract_pypdf_header_footer(p0)
+            hdr_upper = hdr_txt.upper()
+            hf_upper = f"{hdr_txt}\n{ftr_txt}".upper()
+            return (
+                "STATE BANK OF INDIA" in hf_upper
+                or "SBIN0" in hf_upper
+                or "SBI.CO.IN" in hf_upper
+                or "SBIYA" in hdr_upper
+                or "SBIY2" in hdr_upper
+            )
 
-    pages, _ = ocr_pdf_pages(pdf_path, password=password, cache_dir=ocr_cache_dir, scale=2.5, max_pages=1)
-    if not pages:
+        pages, _ = ocr_pdf_pages(pdf_path, password=password, cache_dir=ocr_cache_dir, scale=2.5, max_pages=1)
+        if not pages:
+            return False
+        pg0 = pages[0]
+        h = float(pg0.get("height") or 842.0)
+        hf_boxes = [b for b in pg0["boxes"] if b["y"] <= h * 0.45 or b["y"] >= h * 0.86]
+        joined = " ".join(b["text"] for b in hf_boxes).upper()
+        return "STATE BANK OF INDIA" in joined or "SBIN0" in joined or ("VALUE DATE" in joined and "POST DATE" in joined)
+    except PasswordRequiredError:
+        raise
+    except Exception:
         return False
-    pg0 = pages[0]
-    h = float(pg0.get("height") or 842.0)
-    hf_boxes = [b for b in pg0["boxes"] if b["y"] <= h * 0.45 or b["y"] >= h * 0.86]
-    joined = " ".join(b["text"] for b in hf_boxes).upper()
-    return "STATE BANK OF INDIA" in joined or "SBIN0" in joined or ("VALUE DATE" in joined and "POST DATE" in joined)
 
 
 def _detect_sbi_acct_type(prod: str) -> str:
     up = prod.upper()
     if "CASH CREDIT" in up or re.search(r"\bCC\b", up):
         return "CC"
-    if "OVERDRAFT" in up or re.search(r"\bOD\b", up) or "LOAN" in up or "SME" in up:
+    if "OVERDRAFT" in up or re.search(r"\bOD\b", up):
         return "OD"
+    if "LOAN" in up:
+        return "LOAN"
     if "CURRENT" in up or re.search(r"\bCA\b", up) or up.startswith("CA-"):
         return "CURRENT"
     if re.search(r"\bSB\b", up) or "SAVING" in up:
         return "SAVINGS"
+    if "SME" in up:
+        return "OD"
     return "UNKNOWN"
 
 
@@ -155,6 +156,7 @@ def _extract_sbi_metadata_from_boxes(
     is_ocr: bool,
     is_readonly: bool,
     parser_used: str,
+    default_home_branch: str = "SHILLONG",
 ) -> StatementMetadata:
     top_boxes = sorted([b for b in page1_boxes if b["y"] < 435], key=lambda b: (round(b["y"] / 5.0), b["x"]))
     lines: list[str] = []
@@ -189,7 +191,7 @@ def _extract_sbi_metadata_from_boxes(
     if m_bc:
         branch_code = m_bc.group(1)
 
-    home_branch = "SHILLONG"
+    home_branch = (default_home_branch or "SHILLONG").upper()
     m_bn = re.search(r"BRANCH\s+NAME\s*[:\s]+([A-Z0-9 .\-]+)", up_text)
     if m_bn:
         home_branch = m_bn.group(1).strip()
@@ -209,7 +211,7 @@ def _extract_sbi_metadata_from_boxes(
         acct_type = _detect_sbi_acct_type(m_prod.group(1))
 
     holder = ""
-    m_h2 = re.search(r"(?:SHRI|SMT|MR|MS|MRS)\.?\s+([A-Z ]{3,})", up_text)
+    m_h2 = re.search(r"\b(?:SHRI|SMT|MR|MS|MRS)\.?\s+([A-Z ]{3,})", up_text)
     if m_h2:
         holder = m_h2.group(1).strip()
     if not holder:
@@ -278,7 +280,7 @@ def _extract_summary_from_boxes(boxes: list[dict]) -> dict:
     for b in val_boxes:
         t = b["text"].strip()
         x = b["x"]
-        amt_matches = re.findall(r"[\d,]+\.\d{2}(?:\s*(?:CR|DR))?", t, re.IGNORECASE)
+        amt_matches = re.findall(r"-?[\d,]+\.\d{2}(?:\s*(?:CR|DR))?", t, re.IGNORECASE)
         if x < 145 and len(amt_matches) >= 3:
             bf_val, _ = _parse_bal(amt_matches[0])
             tot_deb = _to_dec(amt_matches[1])
@@ -287,8 +289,8 @@ def _extract_summary_from_boxes(boxes: list[dict]) -> dict:
             bf_val, _ = _parse_bal(amt_matches[0])
         elif x > 450 and len(amt_matches) >= 1:
             closing_val, _ = _parse_bal(amt_matches[-1])
-        elif 140 <= x <= 250 and re.match(r"^\d+(\s+\d+)?$", t):
-            nums = [int(z) for z in t.split()]
+        elif 140 <= x <= 250 and re.match(r"^[\d,]+(?:\s+[\d,]+)?$", t):
+            nums = [int(z.replace(",", "")) for z in t.split()]
             if len(nums) == 2:
                 dr_count, cr_count = nums[0], nums[1]
             elif len(nums) == 1:
@@ -464,29 +466,58 @@ def parse_sbi_pdf(
     password: str = "",
     ocr_cache_dir: str | Path | None = None,
     is_readonly: bool = False,
+    default_home_branch: str = "SHILLONG",
 ) -> ParsedStatement:
     """Parse SBI Account Statement PDF (Corporate/SME, YONO text, or vector/scanned OCR) with 3-layer verification."""
     path = Path(pdf_path)
     reader = _open_unlocked_reader(path, password=password)
-    p0_txt = (reader.pages[0].extract_text() or "").strip() if reader.pages else ""
+    if not reader.pages:
+        raise ValueError("Empty SBI PDF")
+    p0_txt = (reader.pages[0].extract_text() or "").strip()
 
     if p0_txt:
         pages_data = _collect_text_boxes(reader)
         is_ocr = False
         metadata = _extract_sbi_metadata_from_boxes(
-            pages_data[0]["boxes"], path, len(pages_data), is_ocr=False, is_readonly=is_readonly, parser_used="sbi_pdf_text"
+            pages_data[0]["boxes"],
+            path,
+            len(pages_data),
+            is_ocr=False,
+            is_readonly=is_readonly,
+            parser_used="sbi_pdf_text",
+            default_home_branch=default_home_branch,
         )
         all_rows, summary = _parse_sbi_via_pdfplumber_tables(path, password, metadata)
-        if not summary:
-            summary = _extract_summary_from_boxes(pages_data[-1]["boxes"]) if pages_data else {}
+        for pg in reversed(pages_data[-2:]):
+            box_sum = _extract_summary_from_boxes(pg["boxes"])
+            if box_sum:
+                for k, v in box_sum.items():
+                    if v is not None and (k not in summary or summary.get(k) is None or (k == "brought_forward" and summary.get("bf_source") != "summary")):
+                        summary[k] = v
+                if box_sum.get("brought_forward") is not None:
+                    summary["bf_source"] = "summary"
+                break
     else:
         pages_data, _ = ocr_pdf_pages(path, password=password, cache_dir=ocr_cache_dir, scale=3.0)
+        if not pages_data:
+            raise ValueError("Empty SBI OCR output")
         is_ocr = True
         metadata = _extract_sbi_metadata_from_boxes(
-            pages_data[0]["boxes"], path, len(pages_data), is_ocr=True, is_readonly=is_readonly, parser_used="sbi_pdf_ocr"
+            pages_data[0]["boxes"],
+            path,
+            len(pages_data),
+            is_ocr=True,
+            is_readonly=is_readonly,
+            parser_used="sbi_pdf_ocr",
+            default_home_branch=default_home_branch,
         )
         all_rows = []
-        summary = _extract_summary_from_boxes(pages_data[-1]["boxes"]) if pages_data else {}
+        summary = {}
+        for pg in reversed(pages_data[-2:]):
+            box_sum = _extract_summary_from_boxes(pg["boxes"])
+            if box_sum:
+                summary = box_sum
+                break
 
     # Coordinate-box fallback (used for all OCR PDFs AND any borderless text SBI PDFs)
     if not all_rows:
@@ -628,6 +659,17 @@ def parse_sbi_pdf(
     exp_dr_c = summary.get("dr_count")
     exp_cr_c = summary.get("cr_count")
 
+    if exp_w is not None and tot_w != exp_w:
+        balance_errors.append(f"Total Debit mismatch: computed {tot_w}, expected {exp_w}")
+    if exp_d is not None and tot_d != exp_d:
+        balance_errors.append(f"Total Credit mismatch: computed {tot_d}, expected {exp_d}")
+    if exp_bal is not None and closing != exp_bal:
+        balance_errors.append(f"Closing Balance mismatch: computed {closing}, expected {exp_bal}")
+    if exp_dr_c is not None and dr_count != exp_dr_c:
+        balance_errors.append(f"Debit count mismatch: computed {dr_count}, expected {exp_dr_c}")
+    if exp_cr_c is not None and cr_count != exp_cr_c:
+        balance_errors.append(f"Credit count mismatch: computed {cr_count}, expected {exp_cr_c}")
+
     is_verified = (
         len(all_rows) > 0
         and len(balance_errors) == 0
@@ -652,5 +694,7 @@ def parse_sbi_pdf(
         is_verified=is_verified,
         verification_mode=ver_mode,
         brought_forward=eff_bf,
+        expected_dr_count=exp_dr_c,
+        expected_cr_count=exp_cr_c,
     )
     return ParsedStatement(metadata=metadata, transactions=all_rows, reconciliation=rep)

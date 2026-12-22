@@ -10,6 +10,7 @@ import re
 import pdfplumber
 from pypdf import PdfReader
 
+from .common import detect_account_type, open_pypdf_reader
 from .models import (
     ParsedStatement,
     PasswordRequiredError,
@@ -20,17 +21,33 @@ from .models import (
 )
 from .ocr_engine import ocr_pdf_pages
 
-DATE_TOKEN_RE = re.compile(r"^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{2}\s+[A-Za-z]{3}\s+\d{2,4})$")
+DATE_TOKEN_RE = re.compile(
+    r"^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{2}[-\s][A-Za-z]{3}[-\s]\d{2,4})$"
+)
 _DATE_PREFIX_RE = re.compile(
     r"^(\d{2}[/-]\d{2}[/-]\d{2})(?=\d{2}:)"
-    r"|^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{2}\s+[A-Za-z]{3}\s+\d{2,4})(?=[\s/]|$)"
+    r"|^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{2}[-\s][A-Za-z]{3}[-\s]\d{2,4})(?=[\s/]|$)"
 )
 NUM_TOKEN_RE = re.compile(r"^-?[\d,]+\.\d{2}(?:\s*(?:Cr|Dr))?$", re.IGNORECASE)
+_STOP_LINE_RE = re.compile(
+    r"^(?:PAGE\s+\d+|GRAND\s+TOTAL\b|TOTAL\s*:|CLOSING\s+BALANCE\b|THIS\s+IS\s+A\s+(?:SYSTEM|COMPUTER))",
+    re.IGNORECASE,
+)
 
 
 def _parse_date(s: str):
     s = s.strip()
-    for fmt in ("%d/%m/%Y", "%d/%m/%y", "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d", "%d %b %Y", "%d %b %y"):
+    for fmt in (
+        "%d/%m/%Y",
+        "%d/%m/%y",
+        "%d-%m-%Y",
+        "%d-%m-%y",
+        "%Y-%m-%d",
+        "%d-%b-%Y",
+        "%d-%b-%y",
+        "%d %b %Y",
+        "%d %b %y",
+    ):
         try:
             return datetime.strptime(s, fmt).date()
         except ValueError:
@@ -109,16 +126,101 @@ def _detect_bank_and_type(
         if bank != "Imported PDF Bank":
             break
 
-    acct_type = "UNKNOWN"
-    if "CASH CREDIT" in text_upper or "CC A/C" in text_upper:
-        acct_type = "CC"
-    elif "OVERDRAFT" in text_upper or "OD A/C" in text_upper:
-        acct_type = "OD"
-    elif "CURRENT" in text_upper:
-        acct_type = "CURRENT"
-    elif "SAVING" in text_upper:
-        acct_type = "SAVINGS"
+    acct_type = detect_account_type(header_footer_upper) if header_footer_upper else "UNKNOWN"
+    if acct_type == "UNKNOWN":
+        acct_type = detect_account_type(re.sub(r"\bCURRENT\s+BALANCE\b", "", text_upper))
     return bank, acct_type
+
+
+def _extract_generic_tables(
+    tables_per_page: list[list[list[list[object]]]],
+    path: Path,
+    bank_name: str,
+    acct_no: str,
+    acct_type: str,
+    acct_label: str,
+) -> list[RawTransaction]:
+    txns: list[RawTransaction] = []
+    last_col_map: dict[str, int] | None = None
+    row_counter = 0
+
+    for page_no, tables in enumerate(tables_per_page, start=1):
+        for tbl in tables:
+            if not tbl:
+                continue
+            hdr_idx = -1
+            col_map: dict[str, int] = {}
+            for ri, row in enumerate(tbl[:5]):
+                cells = [re.sub(r"\s+", " ", str(c or "").strip().lower()) for c in row]
+                joined = " ".join(cells)
+                if "date" in joined and any(
+                    k in joined for k in ("particular", "narration", "description", "details", "remark")
+                ) and any(k in joined for k in ("debit", "withdrawal", "credit", "deposit", "amount", "balance")):
+                    hdr_idx = ri
+                    for ci, h in enumerate(cells):
+                        if "date" in h and "value" not in h and "date" not in col_map:
+                            col_map["date"] = ci
+                        elif any(k in h for k in ("particular", "narration", "description", "details", "remark")):
+                            col_map.setdefault("particulars", ci)
+                        elif any(k in h for k in ("chq", "cheque", "ref")):
+                            col_map.setdefault("chq", ci)
+                        elif any(k in h for k in ("withdrawal", "debit")):
+                            col_map.setdefault("wd", ci)
+                        elif any(k in h for k in ("deposit", "credit")):
+                            col_map.setdefault("dep", ci)
+                        elif "balance" in h:
+                            col_map.setdefault("bal", ci)
+                    if "date" in col_map and "particulars" in col_map and (
+                        "wd" in col_map or "dep" in col_map or "bal" in col_map
+                    ):
+                        last_col_map = col_map
+                    else:
+                        col_map = {}
+                        hdr_idx = -1
+                    break
+            if hdr_idx < 0:
+                if last_col_map is not None:
+                    col_map = last_col_map
+                else:
+                    continue
+            max_ci = max(col_map.values())
+            for row in tbl[hdr_idx + 1 :]:
+                if not row or len(row) <= max_ci:
+                    continue
+                d_raw = str(row[col_map["date"]] or "").strip()
+                txn_date = _parse_leading_date(d_raw)
+                if txn_date is None:
+                    continue
+                part = re.sub(r"\s+", " ", str(row[col_map["particulars"]] or "").strip())
+                if not part:
+                    continue
+                chq = str(row[col_map["chq"]] or "").strip() if "chq" in col_map else ""
+                wd = abs(_to_dec(row[col_map["wd"]])) if "wd" in col_map else Decimal("0.00")
+                dep = abs(_to_dec(row[col_map["dep"]])) if "dep" in col_map else Decimal("0.00")
+                bal, btype = _parse_bal(row[col_map["bal"]]) if "bal" in col_map else (None, "Cr")
+                if wd == Decimal("0.00") and dep == Decimal("0.00") and bal is None:
+                    continue
+                row_counter += 1
+                txns.append(
+                    RawTransaction(
+                        txn_id=RawTransaction.make_id(path.name, page_no, row_counter, txn_date, wd, dep, bal, part),
+                        date=txn_date,
+                        particulars=part,
+                        chq_no=chq,
+                        withdrawal=wd,
+                        deposit=dep,
+                        balance=bal,
+                        balance_type=btype,
+                        page_no=page_no,
+                        row_idx=row_counter,
+                        source_file=path.name,
+                        bank_name=bank_name,
+                        account_no=acct_no,
+                        account_type=acct_type,
+                        account_label=acct_label,
+                    )
+                )
+    return txns
 
 
 def parse_generic_pdf(
@@ -130,21 +232,11 @@ def parse_generic_pdf(
 ) -> ParsedStatement:
     """Parse any bank statement PDF using pdfplumber tables/words with automatic OCR fallback."""
     path = Path(pdf_path)
-    reader = PdfReader(str(path))
-    if reader.is_encrypted:
-        ok = False
-        for cand in ([password] if password else []) + [""]:
-            try:
-                if reader.decrypt(cand):
-                    ok = True
-                    break
-            except Exception:
-                continue
-        if not ok:
-            raise PasswordRequiredError(path.name, "Incorrect or missing PDF password")
+    open_pypdf_reader(path, password=password)
 
-    # Gather words from pdfplumber; if none exist, fall back to offline OCR
+    # Gather words and tables from pdfplumber; if none exist, fall back to offline OCR
     pages_words: list[list[dict]] = []
+    pages_tables: list[list[list[list[object]]]] = []
     full_texts: list[str] = []
     page_heights: list[float] = []
     with pdfplumber.open(str(path), password=password or None) as pdf:
@@ -160,6 +252,7 @@ def parse_generic_pdf(
                     for w in words
                 ]
             )
+            pages_tables.append(p.extract_tables() or [])
             p.flush_cache()
 
     used_ocr = False
@@ -167,6 +260,7 @@ def parse_generic_pdf(
         ocr_pages, _ = ocr_pdf_pages(path, password=password, cache_dir=ocr_cache_dir, scale=3.0)
         used_ocr = True
         pages_words = [pg["boxes"] for pg in ocr_pages]
+        pages_tables = [[] for _ in ocr_pages]
         page_heights = [float(pg.get("height") or 842.0) for pg in ocr_pages]
         full_texts = [" ".join(b["text"] for b in pg["boxes"]) for pg in ocr_pages]
 
@@ -180,9 +274,13 @@ def parse_generic_pdf(
 
     bank_name, acct_type = _detect_bank_and_type(combined_upper, path.name, header_footer_upper=header_footer_upper)
     acct_no = ""
-    m_ac = re.search(r"A/?C\s*(?:NO|NUMBER)?\s*[:\-]?\s*([0-9]{6,20})", combined_upper)
-    if m_ac:
-        acct_no = m_ac.group(1)
+    for target in (header_footer_upper, combined_upper):
+        if not target:
+            continue
+        m_ac = re.search(r"A/?C\s*(?:NO|NUMBER)?\s*[:\-]?\s*([0-9]{6,20})", target)
+        if m_ac:
+            acct_no = m_ac.group(1)
+            break
     ifsc = ""
     m_ifsc = re.search(r"IFSC\s*(?:CODE)?\s*[:\-]?\s*([A-Z]{4}0[A-Z0-9]{6})", header_footer_upper or combined_upper)
     if not m_ifsc and header_footer_upper:
@@ -195,139 +293,158 @@ def parse_generic_pdf(
     acct_label = make_account_label(bank_name, acct_type, acct_no, path.name)
 
     transactions: list[RawTransaction] = []
-    row_counter = 0
+    if not used_ocr and any(pages_tables):
+        transactions = _extract_generic_tables(pages_tables, path, bank_name, acct_no, acct_type, acct_label)
 
-    for page_no, words in enumerate(pages_words, start=1):
-        if not words:
-            continue
-        # Detect header y and column centers for Date, Particulars, Debit/Withdrawal, Credit/Deposit, Balance
-        words_sorted = sorted(words, key=lambda w: (round(w["y"] / 4.0), w["x"]))
-        # Group into horizontal lines
-        lines: list[list[dict]] = []
-        for w in words_sorted:
-            if not lines or abs(w["y"] - lines[-1][0]["y"]) > 5.0:
-                lines.append([w])
-            else:
-                lines[-1].append(w)
-
+    if not transactions:
+        row_counter = 0
         col_wd_x: float | None = None
         col_dep_x: float | None = None
         col_bal_x: float | None = None
-        header_y = -1.0
 
-        for line in lines:
-            joined = " ".join(w["text"].lower() for w in line)
-            if "date" in joined and any(k in joined for k in ("debit", "withdrawal", "credit", "deposit", "balance")):
-                header_y = max(w["y2"] for w in line)
-                for w in line:
-                    wl = w["text"].lower()
-                    cx = (w["x"] + w["x2"]) / 2.0
-                    if any(k in wl for k in ("debit", "withdrawal")) or wl in ("dr", "dr."):
-                        col_wd_x = cx
-                    elif any(k in wl for k in ("credit", "deposit")) or wl in ("cr", "cr."):
-                        col_dep_x = cx
-                    elif "balance" in wl:
-                        col_bal_x = cx
-                break
-
-        # Anchor transactions on date tokens at x < 140 below header_y
-        date_lines = []
-        for li, line in enumerate(lines):
-            if line[0]["y"] <= header_y:
+        for page_no, words in enumerate(pages_words, start=1):
+            if not words:
                 continue
-            first = line[0]["text"].strip()
-            if line[0]["x"] < 140:
-                dt = _parse_leading_date(first)
-                if dt is not None:
-                    date_lines.append((li, dt))
+            words_sorted = sorted(words, key=lambda w: (round(w["y"] / 4.0), w["x"]))
+            lines: list[list[dict]] = []
+            for w in words_sorted:
+                if not lines or abs(w["y"] - lines[-1][0]["y"]) > 5.0:
+                    lines.append([w])
+                else:
+                    lines[-1].append(w)
 
-        for di, (li, txn_date) in enumerate(date_lines):
-            end_li = date_lines[di + 1][0] if di + 1 < len(date_lines) else len(lines)
-            chunk = [w for line in lines[li:end_li] for w in line]
-            # Extract numeric tokens at right side
-            num_toks = [w for w in chunk if NUM_TOKEN_RE.match(w["text"].strip()) and w["x"] > 260]
-            num_toks.sort(key=lambda w: w["x"])
+            header_y = -1.0
+            for line in lines:
+                joined = " ".join(w["text"].lower() for w in line)
+                if "date" in joined and any(k in joined for k in ("debit", "withdrawal", "credit", "deposit", "balance")):
+                    header_y = max(w["y2"] for w in line)
+                    for w in line:
+                        wl = w["text"].lower()
+                        cx = (w["x"] + w["x2"]) / 2.0
+                        if any(k in wl for k in ("debit", "withdrawal")) or wl in ("dr", "dr."):
+                            col_wd_x = cx
+                        elif any(k in wl for k in ("credit", "deposit")) or wl in ("cr", "cr."):
+                            col_dep_x = cx
+                        elif "balance" in wl:
+                            col_bal_x = cx
+                    break
 
-            part_words = [
-                w["text"]
-                for w in chunk
-                if w not in num_toks and not DATE_TOKEN_RE.match(w["text"].strip())
-            ]
-            particulars = re.sub(r"\s+", " ", " ".join(part_words)).strip()
-            if not particulars or not num_toks:
-                continue
+            date_lines = []
+            for li, line in enumerate(lines):
+                if line[0]["y"] <= header_y:
+                    continue
+                first = line[0]["text"].strip()
+                if line[0]["x"] < 140:
+                    dt = _parse_leading_date(first)
+                    if dt is not None:
+                        date_lines.append((li, dt))
 
-            bal: Decimal | None = None
-            btype = "Cr"
-            wd = Decimal("0.00")
-            dep = Decimal("0.00")
-
-            if len(num_toks) >= 2:
-                bal_tok = num_toks[-1]
-                bal_str = bal_tok["text"].strip()
-                suffix_word = None
-                for w in chunk:
-                    if w is bal_tok:
-                        continue
-                    wt = w["text"].strip()
-                    if wt.upper() in ("DR", "CR") and abs(w["y"] - bal_tok["y"]) <= 4.5 and w["x"] > bal_tok["x2"] - 2.0:
-                        bal_str = f"{bal_str} {wt}"
-                        suffix_word = w
+            for di, (li, txn_date) in enumerate(date_lines):
+                end_li = date_lines[di + 1][0] if di + 1 < len(date_lines) else len(lines)
+                chunk: list[dict] = []
+                for ln in lines[li:end_li]:
+                    ln_up = " ".join(w["text"] for w in ln).strip().upper()
+                    if _STOP_LINE_RE.match(ln_up):
                         break
-                if suffix_word is not None:
-                    part_words = [
-                        w["text"]
-                        for w in chunk
-                        if w not in num_toks and w is not suffix_word and not DATE_TOKEN_RE.match(w["text"].strip())
-                    ]
-                    particulars = re.sub(r"\s+", " ", " ".join(part_words)).strip()
-                bal, btype = _parse_bal(bal_str)
-                amt_tok = num_toks[-2]
-                amt = _to_dec(amt_tok["text"])
-                prev_bal = transactions[-1].balance if transactions else None
-                if prev_bal is not None and bal is not None:
-                    if prev_bal + amt == bal:
-                        dep = amt
-                    elif prev_bal - amt == bal:
-                        wd = amt
+                    chunk.extend(ln)
+
+                num_toks = [w for w in chunk if NUM_TOKEN_RE.match(w["text"].strip()) and w["x"] > 260]
+                num_toks.sort(key=lambda w: w["x"])
+
+                part_words = [
+                    w["text"]
+                    for w in chunk
+                    if w not in num_toks and not DATE_TOKEN_RE.match(w["text"].strip())
+                ]
+                particulars = re.sub(r"\s+", " ", " ".join(part_words)).strip()
+                if not particulars or not num_toks:
+                    continue
+
+                bal: Decimal | None = None
+                btype = "Cr"
+                wd = Decimal("0.00")
+                dep = Decimal("0.00")
+
+                if len(num_toks) >= 2:
+                    bal_tok = num_toks[-1]
+                    bal_str = bal_tok["text"].strip()
+                    suffix_word = None
+                    for w in chunk:
+                        if w is bal_tok:
+                            continue
+                        wt = w["text"].strip()
+                        if wt.upper() in ("DR", "CR") and abs(w["y"] - bal_tok["y"]) <= 4.5 and w["x"] > bal_tok["x2"] - 2.0:
+                            bal_str = f"{bal_str} {wt}"
+                            suffix_word = w
+                            break
+                    if suffix_word is not None:
+                        part_words = [
+                            w["text"]
+                            for w in chunk
+                            if w not in num_toks and w is not suffix_word and not DATE_TOKEN_RE.match(w["text"].strip())
+                        ]
+                        particulars = re.sub(r"\s+", " ", " ".join(part_words)).strip()
+                    bal, btype = _parse_bal(bal_str)
+                    amt_tok = num_toks[-2]
+                    if len(num_toks) >= 3:
+                        non_zero = [t for t in num_toks[:-1] if _to_dec(t["text"]) > Decimal("0.00")]
+                        if non_zero:
+                            amt_tok = non_zero[0]
+                    amt = _to_dec(amt_tok["text"])
+                    prev_bal = transactions[-1].balance if transactions else None
+                    if prev_bal is not None and bal is not None:
+                        if prev_bal + amt == bal:
+                            dep = amt
+                        elif prev_bal - amt == bal:
+                            wd = amt
+                        elif col_wd_x and col_dep_x:
+                            cx = (amt_tok["x"] + amt_tok["x2"]) / 2.0
+                            if abs(cx - col_dep_x) < abs(cx - col_wd_x):
+                                dep = amt
+                            else:
+                                wd = amt
+                        else:
+                            wd = amt
                     elif col_wd_x and col_dep_x:
                         cx = (amt_tok["x"] + amt_tok["x2"]) / 2.0
                         if abs(cx - col_dep_x) < abs(cx - col_wd_x):
                             dep = amt
                         else:
                             wd = amt
-                elif col_wd_x and col_dep_x:
+                    else:
+                        wd = amt
+                elif col_bal_x is None and col_wd_x is not None and col_dep_x is not None:
+                    amt_tok = num_toks[0]
+                    amt = _to_dec(amt_tok["text"])
                     cx = (amt_tok["x"] + amt_tok["x2"]) / 2.0
                     if abs(cx - col_dep_x) < abs(cx - col_wd_x):
                         dep = amt
                     else:
                         wd = amt
                 else:
-                    wd = amt
-            else:
-                # Single numeric token -> could be amount or balance; skip ambiguous
-                continue
+                    # Single numeric token with balance column present -> ambiguous; skip
+                    continue
 
-            row_counter += 1
-            transactions.append(
-                RawTransaction(
-                    txn_id=RawTransaction.make_id(path.name, page_no, row_counter, txn_date, wd, dep, bal, particulars),
-                    date=txn_date,
-                    particulars=particulars,
-                    chq_no="",
-                    withdrawal=wd,
-                    deposit=dep,
-                    balance=bal,
-                    balance_type=btype,
-                    page_no=page_no,
-                    row_idx=row_counter,
-                    source_file=path.name,
-                    bank_name=bank_name,
-                    account_no=acct_no,
-                    account_type=acct_type,
-                    account_label=acct_label,
+                row_counter += 1
+                transactions.append(
+                    RawTransaction(
+                        txn_id=RawTransaction.make_id(path.name, page_no, row_counter, txn_date, wd, dep, bal, particulars),
+                        date=txn_date,
+                        particulars=particulars,
+                        chq_no="",
+                        withdrawal=wd,
+                        deposit=dep,
+                        balance=bal,
+                        balance_type=btype,
+                        page_no=page_no,
+                        row_idx=row_counter,
+                        source_file=path.name,
+                        bank_name=bank_name,
+                        account_no=acct_no,
+                        account_type=acct_type,
+                        account_label=acct_label,
+                    )
                 )
-            )
 
     bal_errors: list[str] = []
     for i in range(1, len(transactions)):

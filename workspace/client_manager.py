@@ -10,6 +10,17 @@ import re
 import shutil
 import sys
 import time
+import uuid
+
+_CLIENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def validate_client_id(client_id: str) -> str:
+    """Validate client_id to prevent path traversal or invalid directory names."""
+    cid = str(client_id or "").strip()
+    if not _CLIENT_ID_RE.match(cid):
+        raise ValueError(f"Invalid client ID: {client_id!r}")
+    return cid
 
 
 def resolve_data_root(explicit_data_dir: str | Path | None = None) -> Path:
@@ -32,6 +43,28 @@ def resolve_data_root(explicit_data_dir: str | Path | None = None) -> Path:
 def _slugify(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
     return slug[:40] or "client"
+
+
+def _atomic_write_json(target: Path, data: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    payload = json.dumps(data, indent=2, ensure_ascii=False)
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                tmp.replace(target)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 class ClientManager:
@@ -63,40 +96,46 @@ class ClientManager:
             return {"active_client_id": "", "clients": []}
         try:
             data = json.loads(self.index_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("clients_index.json root is not an object")
             return {
-                "active_client_id": data.get("active_client_id", ""),
+                "active_client_id": str(data.get("active_client_id") or ""),
                 "clients": list(data.get("clients") or []),
             }
         except Exception:
+            try:
+                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                bak = self.index_path.with_name(f"{self.index_path.name}.corrupt.{ts}.bak")
+                if not bak.exists():
+                    shutil.copy2(self.index_path, bak)
+            except OSError:
+                pass
             return {"active_client_id": "", "clients": []}
 
     def _save_index(self, data: dict) -> None:
-        tmp = self.index_path.with_suffix(".tmp")
-        payload = json.dumps(data, indent=2, ensure_ascii=False)
-        for attempt in range(5):
-            tmp.write_text(payload, encoding="utf-8")
-            try:
-                tmp.replace(self.index_path)
-                return
-            except PermissionError:
-                if attempt == 4:
-                    raise
-                time.sleep(0.05)
+        _atomic_write_json(self.index_path, data)
 
     def _bootstrap_seed_client(self, root_dir: Path) -> None:
         """Auto-create default client from existing bank folders in dev workspace (migration-safe)."""
         linked_folders: list[str] = []
         if root_dir.exists():
-            for child in sorted(root_dir.iterdir()):
+            try:
+                children = sorted(root_dir.iterdir())
+            except OSError:
+                children = []
+            for child in children:
                 if not child.is_dir():
                     continue
                 app_dir_name = Path(__file__).resolve().parents[1].name.lower()
                 if child.name.lower() in (app_dir_name, "txn_cleaner", "ledgerlens", ".git", "__pycache__", "dist", "build"):
                     continue
-                has_stmt = any(
-                    f.is_file() and f.suffix.lower() in (".pdf", ".csv", ".xlsx", ".xlsm")
-                    for f in child.iterdir()
-                )
+                try:
+                    has_stmt = any(
+                        f.is_file() and f.suffix.lower() in (".pdf", ".csv", ".xlsx", ".xlsm")
+                        for f in child.iterdir()
+                    )
+                except OSError:
+                    has_stmt = False
                 if has_stmt:
                     linked_folders.append(str(child))
 
@@ -106,10 +145,10 @@ class ClientManager:
 
         self._save_index({"active_client_id": "", "clients": []})
         profile = self.create_client(
-            name="Bryan Kingsley Khongdeit",
+            name="Default Workspace",
             pan="",
             gstin="",
-            holder_aliases=["BRYAN KINGSLEY KHONGDEIT", "BRYAN KINGSLEY KHONG", "BRYAN KI", "BRYAN SL"],
+            holder_aliases=[],
             default_home_branch="SHILLONG",
             linked_folders=linked_folders,
         )
@@ -144,18 +183,21 @@ class ClientManager:
         return ""
 
     def set_active_client(self, client_id: str) -> dict:
+        cid = validate_client_id(client_id)
         idx = self._load_index()
-        match = next((c for c in idx["clients"] if c["id"] == client_id), None)
+        match = next((c for c in idx["clients"] if c["id"] == cid), None)
         if not match:
-            raise ValueError(f"Client '{client_id}' not found")
-        idx["active_client_id"] = client_id
+            raise ValueError(f"Client '{cid}' not found")
+        idx["active_client_id"] = cid
         self._save_index(idx)
-        return self.get_profile(client_id)
+        return self.get_profile(cid)
 
-    def get_client_paths(self, client_id: str) -> tuple[Path, Path, Path, Path]:
-        cdir = self.clients_dir / client_id
+    def get_client_paths(self, client_id: str, create_dirs: bool = True) -> tuple[Path, Path, Path, Path]:
+        cid = validate_client_id(client_id)
+        cdir = self.clients_dir / cid
         uploads_dir = cdir / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
+        if create_dirs:
+            uploads_dir.mkdir(parents=True, exist_ok=True)
         return (
             cdir / "client_profile.json",
             uploads_dir,
@@ -164,33 +206,38 @@ class ClientManager:
         )
 
     def get_client_db_path(self, client_id: str) -> Path:
-        cdir = self.clients_dir / client_id
+        cid = validate_client_id(client_id)
+        cdir = self.clients_dir / cid
         cdir.mkdir(parents=True, exist_ok=True)
         return cdir / "workspace.db"
 
     def get_profile(self, client_id: str) -> dict:
         if not client_id:
             return {}
-        p_path, _, _, _ = self.get_client_paths(client_id)
+        cid = validate_client_id(client_id)
+        p_path, _, _, _ = self.get_client_paths(cid, create_dirs=False)
         if not p_path.exists():
             return {}
-        return json.loads(p_path.read_text(encoding="utf-8"))
+        try:
+            return json.loads(p_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
 
     def save_profile(self, profile: dict) -> dict:
-        cid = profile["id"]
-        p_path, _, _, _ = self.get_client_paths(cid)
-        p_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(p_path)
+        cid = validate_client_id(profile["id"])
+        p_path, _, _, _ = self.get_client_paths(cid, create_dirs=True)
+        _atomic_write_json(p_path, profile)
 
         idx = self._load_index()
+        updated = False
         for entry in idx["clients"]:
             if entry["id"] == cid:
                 entry["name"] = profile["name"]
                 entry["pan"] = profile.get("pan", "")
                 entry["gstin"] = profile.get("gstin", "")
-        self._save_index(idx)
+                updated = True
+        if updated:
+            self._save_index(idx)
         return profile
 
     def create_client(
@@ -211,13 +258,16 @@ class ClientManager:
         base_slug = _slugify(clean_name)
         cid = base_slug
         n = 2
-        while cid in existing_ids:
+        while cid in existing_ids or (self.clients_dir / cid).exists():
             cid = f"{base_slug}_{n}"
             n += 1
 
-        aliases = [a.strip().upper() for a in (holder_aliases or [clean_name]) if a.strip()]
-        if clean_name.upper() not in aliases:
-            aliases.insert(0, clean_name.upper())
+        if holder_aliases is None:
+            aliases = [clean_name.upper()]
+        else:
+            aliases = [a.strip().upper() for a in holder_aliases if a and a.strip()]
+            if clean_name.upper() not in aliases and holder_aliases:
+                aliases.insert(0, clean_name.upper())
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
         profile = {
@@ -231,7 +281,9 @@ class ClientManager:
             "linked_folders": list(linked_folders or []),
             "created_at": now_str,
         }
-        self.get_client_paths(cid)
+        # Write profile first so index never points at an uninitialized client folder
+        p_path, _, _, _ = self.get_client_paths(cid, create_dirs=True)
+        _atomic_write_json(p_path, profile)
         idx["clients"].append(
             {
                 "id": cid,
@@ -243,16 +295,20 @@ class ClientManager:
         )
         idx["active_client_id"] = cid
         self._save_index(idx)
-        self.save_profile(profile)
         return profile
 
     def update_client(self, client_id: str, updates: dict) -> dict:
-        profile = self.get_profile(client_id)
+        cid = validate_client_id(client_id)
+        profile = self.get_profile(cid)
         if not profile:
-            raise ValueError(f"Client '{client_id}' not found")
+            raise ValueError(f"Client '{cid}' not found")
         for key in ("name", "pan", "gstin", "default_home_branch"):
             if key in updates and updates[key] is not None:
                 val = str(updates[key]).strip()
+                if key == "name" and not val:
+                    raise ValueError("Client name cannot be empty")
+                if key == "default_home_branch" and not val:
+                    raise ValueError("Default home branch cannot be empty")
                 profile[key] = val.upper() if key in ("pan", "gstin", "default_home_branch") else val
         if "holder_aliases" in updates and isinstance(updates["holder_aliases"], list):
             profile["holder_aliases"] = [str(a).strip().upper() for a in updates["holder_aliases"] if str(a).strip()]
@@ -265,11 +321,12 @@ class ClientManager:
         return self.save_profile(profile)
 
     def delete_client(self, client_id: str) -> None:
+        cid = validate_client_id(client_id)
         idx = self._load_index()
-        idx["clients"] = [c for c in idx["clients"] if c["id"] != client_id]
-        if idx["active_client_id"] == client_id:
+        idx["clients"] = [c for c in idx["clients"] if c["id"] != cid]
+        if idx["active_client_id"] == cid:
             idx["active_client_id"] = idx["clients"][0]["id"] if idx["clients"] else ""
         self._save_index(idx)
-        cdir = self.clients_dir / client_id
+        cdir = self.clients_dir / cid
         if cdir.exists():
             shutil.rmtree(cdir, ignore_errors=True)

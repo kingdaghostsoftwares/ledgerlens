@@ -67,7 +67,8 @@ def load_workspace_state(state_path: str | Path) -> dict:
         merged["party_categories"] = dict(merged.get("party_categories") or {})
         return merged
     except Exception:
-        return dict(DEFAULT_STATE)
+        import copy
+        return copy.deepcopy(DEFAULT_STATE)
 
 
 def save_workspace_state(state_path: str | Path, state: dict) -> None:
@@ -80,14 +81,14 @@ def save_workspace_state(state_path: str | Path, state: dict) -> None:
 
 
 def resolve_alias(name: str, aliases: dict[str, str]) -> str:
-    """Follow alias chain up to 10 hops to canonical name."""
+    """Follow alias chain to canonical name with cycle protection."""
     cur = name
-    seen = set()
-    for _ in range(10):
+    visited: set[str] = set()
+    while cur and cur not in visited:
         nxt = aliases.get(cur)
-        if not nxt or nxt in seen:
+        if not nxt or nxt == cur:
             break
-        seen.add(cur)
+        visited.add(cur)
         cur = nxt
     return cur
 
@@ -141,7 +142,11 @@ def _should_use_liability_sign(
     non_manual = [t for t in stmt_cleaned if not t.is_manual_row and t.balance is not None]
     if len(non_manual) < 2:
         return False
-    if any(t.balance < Decimal("0.00") or t.balance_type == "Dr" for t in non_manual if t.balance is not None):
+    if any(
+        t.balance < Decimal("0.00") or (t.balance_type or "").strip().upper() == "DR"
+        for t in non_manual
+        if t.balance is not None
+    ):
         return False
 
     std_hits = 0
@@ -176,6 +181,7 @@ def reconcile_statement_transactions(
     mode_cfg = stmt_modes.get(src_file) or {}
     balance_mode = str(mode_cfg.get("balance_mode") or "auto").strip().lower()
     swap_dr_cr = bool(mode_cfg.get("swap_dr_cr", False))
+    explicit_liab_mode = balance_mode == "liability_positive"
 
     manual_by_id = {
         m["txn_id"]: m
@@ -188,15 +194,24 @@ def reconcile_statement_transactions(
     use_liability_sign = _should_use_liability_sign(statement, stmt_cleaned, balance_mode)
     if use_liability_sign:
         for t in stmt_cleaned:
-            if not t.is_manual_row and t.balance is not None and t.balance > Decimal("0.00"):
-                t.balance = (-abs(t.balance)).quantize(Decimal("0.01"))
-                t.balance_type = "Dr"
-        if not has_opening_ov and opening_bal is not None and opening_bal > Decimal("0.00"):
-            opening_bal = (-abs(opening_bal)).quantize(Decimal("0.01"))
+            if not t.is_manual_row and t.balance is not None and t.balance != Decimal("0.00"):
+                if explicit_liab_mode:
+                    t.balance = (-t.balance).quantize(Decimal("0.01"))
+                    t.balance_type = "Dr" if t.balance < Decimal("0.00") else "Cr"
+                elif t.balance > Decimal("0.00"):
+                    t.balance = (-abs(t.balance)).quantize(Decimal("0.01"))
+                    t.balance_type = "Dr"
+        if not has_opening_ov and opening_bal is not None and opening_bal != Decimal("0.00"):
+            if explicit_liab_mode:
+                opening_bal = (-opening_bal).quantize(Decimal("0.01"))
+            elif opening_bal > Decimal("0.00"):
+                opening_bal = (-abs(opening_bal)).quantize(Decimal("0.01"))
 
     balance_errors: list[str] = []
     cascading = False
     any_edited = has_opening_ov or bool(manual_by_id)
+    last_known_bal: Decimal | None = opening_bal
+    pending_net_flow = Decimal("0.00")
 
     for idx, t in enumerate(stmt_cleaned):
         t.stmt_seq = idx + 1
@@ -246,12 +261,22 @@ def reconcile_statement_transactions(
                 cascading = True
 
         manual_recalc = bool(t.is_manual_row and (t.balance is None or (m_entry and m_entry.get("recalc_balance"))))
+        opening_recalc = bool(
+            idx == 0
+            and has_opening_ov
+            and (
+                t.balance is None
+                or bool(ov and ov.get("recalc_balance"))
+                or cascading
+                or statement.metadata.parser_used in ("manual", "manual_entry")
+            )
+        )
         should_recalc = (
             numeric_edited
             or manual_recalc
             or bool(ov and ov.get("recalc_balance"))
             or cascading
-            or (idx == 0 and has_opening_ov)
+            or opening_recalc
         )
         if should_recalc:
             base = t.prev_balance if t.prev_balance is not None else Decimal("0.00")
@@ -269,9 +294,8 @@ def reconcile_statement_transactions(
                     )
                     balance_errors.append(t.mismatch_note)
         else:
-            prev_b = stmt_cleaned[idx - 1].balance
-            if prev_b is not None and t.balance is not None:
-                exp = (prev_b + t.deposit - t.withdrawal).quantize(Decimal("0.01"))
+            if last_known_bal is not None and t.balance is not None:
+                exp = (last_known_bal + pending_net_flow + t.deposit - t.withdrawal).quantize(Decimal("0.01"))
                 if exp != t.balance:
                     t.has_balance_mismatch = True
                     t.expected_balance = exp
@@ -279,6 +303,12 @@ def reconcile_statement_transactions(
                         f"Page {t.page_no} Row {t.row_idx} ({t.date}): expected {exp:.2f}, found {t.balance:.2f}"
                     )
                     balance_errors.append(t.mismatch_note)
+
+        if t.balance is not None:
+            last_known_bal = t.balance
+            pending_net_flow = Decimal("0.00")
+        elif last_known_bal is not None:
+            pending_net_flow += t.deposit - t.withdrawal
 
     tot_w = sum((t.withdrawal for t in stmt_cleaned), Decimal("0.00"))
     tot_d = sum((t.deposit for t in stmt_cleaned), Decimal("0.00"))
@@ -292,8 +322,11 @@ def reconcile_statement_transactions(
     def _adj_bal(val: Decimal | None) -> Decimal | None:
         if val is None:
             return None
-        if use_liability_sign and val > Decimal("0.00"):
-            return (-abs(val)).quantize(Decimal("0.01"))
+        if use_liability_sign and val != Decimal("0.00"):
+            if explicit_liab_mode:
+                return (-val).quantize(Decimal("0.01"))
+            if val > Decimal("0.00"):
+                return (-abs(val)).quantize(Decimal("0.01"))
         return val
 
     new_page_checks: list[PageCheck] = []
@@ -384,6 +417,14 @@ def apply_workspace_rules(
         if m.get("txn_id") and str(m.get("party_name") or "").strip()
     }
 
+    def _sync_cash_scope(t: CleanedTransaction) -> None:
+        if t.entity_group == "CASH_HOME_BRANCH":
+            t.cash_scope = "HOME_BRANCH"
+        elif t.entity_group == "CASH_OTHER_BRANCH":
+            t.cash_scope = "OTHER_BRANCH"
+        else:
+            t.cash_scope = ""
+
     for t in txns:
         if getattr(t, "is_frozen", False):
             # Frozen rows keep their persisted (assigned_party, assigned_category).
@@ -397,13 +438,14 @@ def apply_workspace_rules(
                     t.party_name = str(ov["party_name"]).strip().upper()
                 if ov.get("entity_group"):
                     t.entity_group = str(ov["entity_group"]).strip().upper()
+                    _sync_cash_scope(t)
                 if "remark" in ov:
                     t.remark = str(ov["remark"] or "")
             continue
 
         # Dynamic re-evaluation of Home vs Other Branch for cash deposits (legacy/non-frozen rows)
         if t.channel == "CASH DEPOSIT" and t.cash_branch:
-            eff_home = acct_branches.get(t.account_no, default_home)
+            eff_home = acct_branches.get(t.account_no) or default_home
             if _is_home_branch(t.cash_branch, eff_home):
                 t.entity_group = "CASH_HOME_BRANCH"
                 t.cash_scope = "HOME_BRANCH"
@@ -421,6 +463,7 @@ def apply_workspace_rules(
         pcat = party_categories.get(t.party_name)
         if pcat:
             t.entity_group = str(pcat).strip().upper()
+            _sync_cash_scope(t)
 
         # Apply per-transaction override if any (highest precedence — do NOT re-alias explicit edits)
         ov = overrides.get(t.txn_id)
@@ -432,6 +475,7 @@ def apply_workspace_rules(
                 t.party_name = str(ov["party_name"]).strip().upper()
             if ov.get("entity_group"):
                 t.entity_group = str(ov["entity_group"]).strip().upper()
+                _sync_cash_scope(t)
             if "remark" in ov:
                 t.remark = str(ov["remark"] or "")
 
@@ -488,13 +532,25 @@ def _score_name_pair(
         return 93, "Same party name with branch/location suffix"
     # Fast length-ratio pre-filter: token_sort_ratio cannot reach 84% if lengths differ by > ~28%
     if pre_ratio is None:
-        la, lb = len(a), len(b)
+        la, lb = len(sa), len(sb)
         if la and lb and (min(la, lb) / max(la, lb)) < 0.72:
             return 0, ""
     ratio = int(pre_ratio if pre_ratio is not None else fuzz.token_sort_ratio(a, b, score_cutoff=84))
     if ratio >= 84:
         return ratio, f"Similar spelling ({ratio}%)"
     return 0, ""
+
+
+def _norm_dismissed_set(raw_dismissed: list | None) -> set[tuple[str, str]]:
+    out: set[tuple[str, str]] = set()
+    for pair in (raw_dismissed or []):
+        if not pair or len(pair) < 2:
+            continue
+        a = str(pair[0] or "").strip().upper()
+        b = str(pair[1] or "").strip().upper()
+        if a and b:
+            out.add((a, b) if a <= b else (b, a))
+    return out
 
 
 def find_merge_suggestions(
@@ -505,7 +561,7 @@ def find_merge_suggestions(
     max_score: int = 100,
 ) -> list[dict]:
     """Suggest likely duplicate counterparty names for merging, filtered to [min_score, max_score]."""
-    dismissed = {tuple(sorted(pair)) for pair in (state.get("dismissed_suggestions") or [])}
+    dismissed = _norm_dismissed_set(state.get("dismissed_suggestions"))
     suggestions: list[dict] = []
 
     merge_groups = sorted(set(get_party_tally_groups(state)) | {"THIRD_PARTY", "SELF_OWN"})
@@ -513,7 +569,9 @@ def find_merge_suggestions(
         counts: dict[str, int] = {}
         for t in txns:
             if t.entity_group == group and t.party_name:
-                counts[t.party_name] = counts.get(t.party_name, 0) + 1
+                p_u = str(t.party_name).strip().upper()
+                if p_u:
+                    counts[p_u] = counts.get(p_u, 0) + 1
         names = sorted(counts.keys())
         n = len(names)
         if n < 2:
@@ -660,21 +718,51 @@ def cluster_and_apply_merges(
                 aliases[m] = canonical
                 changed[m] = canonical
 
-    # Flatten any existing alias chains pointing into merged members
-    for k, v in list(aliases.items()):
-        if v in merged_to_canonical and aliases[k] != merged_to_canonical[v]:
-            new_c = merged_to_canonical[v]
-            aliases[k] = new_c
-            changed[k] = new_c
-
+    # Remove self-loops / back-edges on canonicals first
     for m in set(merged_to_canonical.values()):
         aliases.pop(m, None)
         changed.pop(m, None)
 
+    # Transitively flatten ALL existing alias chains and prune ALL edges participating in cycles (including 2-cycles)
+    snapshot = dict(aliases)
+    resolved_targets: dict[str, str] = {}
+    cycle_keys: set[str] = set()
+    for k in snapshot:
+        path = [k]
+        visited = {k}
+        cur = snapshot.get(k, "")
+        has_cycle = False
+        while cur:
+            if cur in visited:
+                has_cycle = True
+                cycle_start = path.index(cur)
+                cycle_keys.update(path[cycle_start:])
+                break
+            nxt = (
+                merged_to_canonical.get(cur)
+                if cur in merged_to_canonical and cur != merged_to_canonical[cur]
+                else snapshot.get(cur, "")
+            )
+            if not nxt or nxt == cur:
+                break
+            visited.add(cur)
+            path.append(cur)
+            cur = nxt
+        if not has_cycle and cur and cur != k:
+            resolved_targets[k] = cur
+    for k in cycle_keys:
+        aliases.pop(k, None)
+        changed.pop(k, None)
     for k in list(aliases.keys()):
-        if resolve_alias(k, aliases) == k:
+        if k in cycle_keys:
+            continue
+        target = resolved_targets.get(k, "")
+        if not target or target == k:
             aliases.pop(k, None)
             changed.pop(k, None)
+        elif aliases.get(k) != target:
+            aliases[k] = target
+            changed[k] = target
 
     return changed
 
@@ -727,7 +815,8 @@ def auto_merge_for_new_statement(
     if not new_txns:
         return {}, {}
 
-    dismissed = {tuple(sorted(pair)) for pair in (state.get("dismissed_suggestions") or [])}
+    dismissed = _norm_dismissed_set(state.get("dismissed_suggestions"))
+    existing_aliases = state.get("aliases") or {}
     overrides = state.get("txn_overrides") or {}
     merge_groups = sorted(set(get_party_tally_groups(state)) | {"THIRD_PARTY", "SELF_OWN"})
 
@@ -771,23 +860,49 @@ def auto_merge_for_new_statement(
         anchor_names = sorted(anchor_counts.keys())
         anchor_stripped = [_strip_alnum(n) for n in anchor_names]
         anchor_cores = [_core_party_key(n) for n in anchor_names]
+        cand_new_names = [nm for nm in sorted(new_counts.keys()) if nm not in anchor_counts]
 
-        if anchor_names:
-            for nm in sorted(new_counts.keys()):
-                if nm in anchor_counts:
-                    continue
+        if anchor_names and cand_new_names:
+            use_cdist_p1 = len(cand_new_names) * len(anchor_names) <= 250_000
+            p1_mat = (
+                process.cdist(
+                    cand_new_names,
+                    anchor_names,
+                    scorer=fuzz.token_sort_ratio,
+                    score_cutoff=max(84, min_score),
+                )
+                if use_cdist_p1
+                else None
+            )
+            for ni, nm in enumerate(cand_new_names):
                 s_nm = _strip_alnum(nm)
                 if not s_nm:
                     continue
                 c_nm = _core_party_key(nm)
                 best: tuple[int, int, int, str] | None = None
                 for idx, anch in enumerate(anchor_names):
-                    if tuple(sorted((nm, anch))) in dismissed:
-                        continue
                     s_anch = anchor_stripped[idx]
                     if not s_anch:
                         continue
-                    sc, _ = _score_name_pair(nm, anch, s_nm, s_anch, None, c_nm, anchor_cores[idx])
+                    pre_sc = int(p1_mat[ni][idx]) if p1_mat is not None else None
+                    if p1_mat is not None and pre_sc < max(84, min_score):
+                        if (
+                            s_nm != s_anch
+                            and not (c_nm[0] and c_nm[0] == anchor_cores[idx][0])
+                            and not (min(len(s_nm), len(s_anch)) >= 8 and (s_nm.startswith(s_anch) or s_anch.startswith(s_nm)))
+                        ):
+                            continue
+                    if (nm, anch) in dismissed or (anch, nm) in dismissed:
+                        continue
+                    sc, _ = _score_name_pair(
+                        nm,
+                        anch,
+                        s_nm,
+                        s_anch,
+                        pre_sc if (pre_sc is not None and pre_sc >= 84) else None,
+                        c_nm,
+                        anchor_cores[idx],
+                    )
                     if sc >= min_score:
                         rank = (sc, anchor_counts[anch], len(anch), anch)
                         if best is None or rank > best:
@@ -813,10 +928,17 @@ def auto_merge_for_new_statement(
                         sb = stripped[j]
                         if not sb:
                             continue
-                        a, b = remaining_names[i], remaining_names[j]
-                        if tuple(sorted((a, b))) in dismissed:
-                            continue
                         pre_sc = int(mat[i][j])
+                        if pre_sc < max(84, min_score):
+                            if (
+                                sa != sb
+                                and not (cores[i][0] and cores[i][0] == cores[j][0])
+                                and not (min(len(sa), len(sb)) >= 8 and (sa.startswith(sb) or sb.startswith(sa)))
+                            ):
+                                continue
+                        a, b = remaining_names[i], remaining_names[j]
+                        if (a, b) in dismissed or (b, a) in dismissed:
+                            continue
                         sc, _ = _score_name_pair(
                             a, b, sa, sb, pre_sc if pre_sc >= 84 else None, cores[i], cores[j]
                         )
@@ -840,20 +962,27 @@ def auto_merge_for_new_statement(
                             buckets[f"T:{tc[:3]}"].append(idx)
                 seen_pairs: set[tuple[int, int]] = set()
                 for grp_idxs in buckets.values():
-                    if len(grp_idxs) < 2 or len(grp_idxs) > 80:
+                    if len(grp_idxs) < 2:
                         continue
-                    for k1 in range(len(grp_idxs)):
-                        for k2 in range(k1 + 1, len(grp_idxs)):
-                            p = (grp_idxs[k1], grp_idxs[k2]) if grp_idxs[k1] < grp_idxs[k2] else (grp_idxs[k2], grp_idxs[k1])
-                            if p in seen_pairs:
-                                continue
-                            seen_pairs.add(p)
-                            a, b = remaining_names[p[0]], remaining_names[p[1]]
-                            if tuple(sorted((a, b))) in dismissed:
-                                continue
-                            sc, _ = _score_name_pair(a, b, stripped[p[0]], stripped[p[1]], None, cores[p[0]], cores[p[1]])
-                            if sc >= min_score:
-                                pairs.append((a, b))
+                    sub_groups = [grp_idxs]
+                    if len(grp_idxs) > 80:
+                        sub_b: dict[str, list[int]] = defaultdict(list)
+                        for ix in grp_idxs:
+                            sub_b[stripped[ix][:8] if len(stripped[ix]) >= 8 else stripped[ix]].append(ix)
+                        sub_groups = [v for v in sub_b.values() if 2 <= len(v) <= 80]
+                    for sg in sub_groups:
+                        for k1 in range(len(sg)):
+                            for k2 in range(k1 + 1, len(sg)):
+                                p = (sg[k1], sg[k2]) if sg[k1] < sg[k2] else (sg[k2], sg[k1])
+                                if p in seen_pairs:
+                                    continue
+                                seen_pairs.add(p)
+                                a, b = remaining_names[p[0]], remaining_names[p[1]]
+                                if (a, b) in dismissed or (b, a) in dismissed:
+                                    continue
+                                sc, _ = _score_name_pair(a, b, stripped[p[0]], stripped[p[1]], None, cores[p[0]], cores[p[1]])
+                                if sc >= min_score:
+                                    pairs.append((a, b))
             if pairs:
                 temp_aliases: dict[str, str] = {}
                 within_map = cluster_and_apply_merges(pairs, new_counts, temp_aliases)
@@ -872,10 +1001,59 @@ def auto_merge_for_new_statement(
                 txn_party_map[t.txn_id] = target
 
         for src, can in combined_map.items():
-            if src and can and src != can and src not in existing_active_names:
+            if (
+                src
+                and can
+                and src != can
+                and src not in existing_active_names
+                and resolve_alias(can, existing_aliases) != src
+            ):
                 safe_aliases[src] = can
 
     return txn_party_map, safe_aliases
+
+
+def apply_saved_aliases_for_new_statement(
+    new_txns: list[CleanedTransaction],
+    state: dict,
+) -> dict[str, str]:
+    """Apply saved manual aliases ONLY to unlocked rows of a newly imported statement.
+
+    Never modifies categories or existing statements. Returns {txn_id: canonical_party_name}.
+    """
+    if not new_txns:
+        return {}
+    raw_aliases = state.get("aliases") or {}
+    if not raw_aliases:
+        return {}
+    norm_aliases: dict[str, str] = {}
+    for k, v in raw_aliases.items():
+        ku = str(k or "").strip().upper()
+        vu = str(v or "").strip().upper()
+        if ku and vu and ku != vu:
+            norm_aliases[ku] = vu
+    if not norm_aliases:
+        return {}
+
+    overrides = state.get("txn_overrides") or {}
+    out: dict[str, str] = {}
+    for t in new_txns:
+        if getattr(t, "party_locked", False) or t.txn_id in overrides:
+            continue
+        cur = str(t.party_name or "").strip().upper()
+        raw_p = str(getattr(t, "raw_party", "") or "").strip().upper()
+        target = cur
+        if cur:
+            res_cur = resolve_alias(cur, norm_aliases)
+            if res_cur and res_cur != cur:
+                target = res_cur
+        if target == cur and raw_p:
+            res_raw = resolve_alias(raw_p, norm_aliases)
+            if res_raw and res_raw != raw_p and res_raw != cur:
+                target = res_raw
+        if target and target != cur:
+            out[t.txn_id] = target
+    return out
 
 
 def update_suggestions_after_merge(
@@ -892,19 +1070,33 @@ def update_suggestions_after_merge(
     if existing is None:
         return None
 
-    removed_names = {s.strip().upper() for s in sources if s.strip()}
-    can_up = canonical.strip().upper()
+    removed_names = {str(s).strip().upper() for s in sources if str(s).strip()}
+    can_up = str(canonical or "").strip().upper()
     affected = removed_names | {can_up}
-    dismissed = {tuple(sorted(pair)) for pair in (state.get("dismissed_suggestions") or [])}
+    dismissed = _norm_dismissed_set(state.get("dismissed_suggestions"))
 
-    kept = [s for s in existing if s["a"] not in affected and s["b"] not in affected]
+    affected_by_group: dict[str, set[str]] = defaultdict(set)
+    for t in txns:
+        p_u = str(t.party_name or "").strip().upper()
+        if p_u in affected:
+            affected_by_group[t.entity_group].add(p_u)
+    kept = [
+        s
+        for s in existing
+        if not (
+            (s["a"] in affected_by_group.get(s.get("entity_group", ""), set()) or s["a"] in removed_names)
+            or (s["b"] in affected_by_group.get(s.get("entity_group", ""), set()) or s["b"] in removed_names)
+        )
+    ]
 
     merge_groups = sorted(set(get_party_tally_groups(state)) | {"THIRD_PARTY", "SELF_OWN"})
     for group in merge_groups:
         counts: dict[str, int] = {}
         for t in txns:
             if t.entity_group == group and t.party_name:
-                counts[t.party_name] = counts.get(t.party_name, 0) + 1
+                p_u = str(t.party_name).strip().upper()
+                if p_u:
+                    counts[p_u] = counts.get(p_u, 0) + 1
         if can_up not in counts or len(counts) < 2:
             continue
         s_can = _strip_alnum(can_up)
@@ -914,7 +1106,7 @@ def update_suggestions_after_merge(
         for other, other_count in counts.items():
             if other == can_up:
                 continue
-            pair_key = tuple(sorted((can_up, other)))
+            pair_key = (can_up, other) if can_up <= other else (other, can_up)
             if pair_key in dismissed:
                 continue
             s_other = _strip_alnum(other)

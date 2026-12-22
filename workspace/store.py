@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import date, datetime
 from decimal import Decimal
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from typing import Iterable
@@ -26,7 +27,10 @@ def _dec_to_str(val: Decimal | None) -> str | None:
 
 
 def _str_to_dec(val: str | None) -> Decimal | None:
-    return None if val is None else Decimal(val)
+    if val is None:
+        return None
+    s = str(val).strip()
+    return None if not s else Decimal(s)
 
 
 def _now_str() -> str:
@@ -43,11 +47,15 @@ class WorkspaceStore:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA temp_store = MEMORY")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def _create_tables(self, conn: sqlite3.Connection) -> None:
         """Create all core statement tables and per-client user state tables additively."""
@@ -183,8 +191,8 @@ class WorkspaceStore:
         """Apply additive-only migrations without ever dropping existing tables."""
         conn = self._connect()
         try:
+            self._create_tables(conn)
             with conn:
-                self._create_tables(conn)
                 row = conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'"
                 ).fetchone()
@@ -202,10 +210,6 @@ class WorkspaceStore:
                     ):
                         if col_name not in existing_cols:
                             conn.execute(f"ALTER TABLE txn_overrides ADD COLUMN {col_name} {col_def}")
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-                        (str(SCHEMA_VERSION),),
-                    )
                 if cur_ver < 3:
                     existing_cols = {
                         r["name"]
@@ -213,15 +217,6 @@ class WorkspaceStore:
                     }
                     if "particulars" not in existing_cols:
                         conn.execute("ALTER TABLE txn_overrides ADD COLUMN particulars TEXT NOT NULL DEFAULT ''")
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-                        (str(SCHEMA_VERSION),),
-                    )
-                if cur_ver < 4:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-                        (str(SCHEMA_VERSION),),
-                    )
                 if cur_ver < 5:
                     stmt_cols = {
                         r["name"]
@@ -245,6 +240,7 @@ class WorkspaceStore:
                             conn.execute(
                                 f"ALTER TABLE raw_transactions ADD COLUMN {col_name} {col_def}"
                             )
+                if cur_ver < SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                         (str(SCHEMA_VERSION),),
@@ -255,7 +251,8 @@ class WorkspaceStore:
     def _hydrate_statement_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> ParsedStatement:
         source_file = row["source_file"]
         meta_dict = json.loads(row["metadata_json"])
-        metadata = StatementMetadata(**meta_dict)
+        valid_fields = StatementMetadata.__dataclass_fields__
+        metadata = StatementMetadata(**{k: v for k, v in meta_dict.items() if k in valid_fields})
 
         rec_dict = json.loads(row["reconciliation_json"])
         page_checks = [
@@ -517,9 +514,33 @@ class WorkspaceStore:
                 ).fetchone()
                 if old_row is None:
                     return
+                exists_new = conn.execute(
+                    "SELECT 1 FROM statements WHERE source_file = ?",
+                    (new_source_file,),
+                ).fetchone()
+                if exists_new is not None:
+                    raise ValueError(f"Statement '{new_source_file}' already exists")
+
+                meta_json = old_row["metadata_json"]
+                try:
+                    meta_obj = json.loads(meta_json)
+                    if isinstance(meta_obj, dict):
+                        meta_obj["source_file"] = new_source_file
+                        meta_json = json.dumps(meta_obj, ensure_ascii=False)
+                except Exception:
+                    pass
+                rec_json = old_row["reconciliation_json"]
+                try:
+                    rec_obj = json.loads(rec_json)
+                    if isinstance(rec_obj, dict):
+                        rec_obj["source_file"] = new_source_file
+                        rec_json = json.dumps(rec_obj, ensure_ascii=False)
+                except Exception:
+                    pass
+
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO statements (
+                    INSERT INTO statements (
                         source_file, file_path, file_sha256, file_size, file_mtime_ns,
                         mapping_hash, is_readonly, metadata_json, reconciliation_json, parsed_at,
                         auto_merged_at
@@ -533,8 +554,8 @@ class WorkspaceStore:
                         old_row["file_mtime_ns"],
                         old_row["mapping_hash"],
                         old_row["is_readonly"],
-                        old_row["metadata_json"],
-                        old_row["reconciliation_json"],
+                        meta_json,
+                        rec_json,
                         old_row["parsed_at"],
                         old_row["auto_merged_at"],
                     ),
@@ -547,14 +568,17 @@ class WorkspaceStore:
                     "UPDATE manual_transactions SET source_file = ? WHERE source_file = ?",
                     (new_source_file, old_source_file),
                 )
+                conn.execute("DELETE FROM statement_opening_overrides WHERE source_file = ?", (new_source_file,))
                 conn.execute(
                     "UPDATE statement_opening_overrides SET source_file = ? WHERE source_file = ?",
                     (new_source_file, old_source_file),
                 )
+                conn.execute("DELETE FROM excluded_files WHERE source_file = ?", (new_source_file,))
                 conn.execute(
                     "UPDATE excluded_files SET source_file = ? WHERE source_file = ?",
                     (new_source_file, old_source_file),
                 )
+                conn.execute("DELETE FROM tabular_mappings WHERE source_file = ?", (new_source_file,))
                 conn.execute(
                     "UPDATE tabular_mappings SET source_file = ? WHERE source_file = ?",
                     (new_source_file, old_source_file),
@@ -570,15 +594,20 @@ class WorkspaceStore:
             to_delete = [r["source_file"] for r in rows if r["source_file"] not in valid_source_files]
             if to_delete:
                 with conn:
+                    params = [(fn,) for fn in to_delete]
                     conn.executemany(
                         """
                         DELETE FROM txn_overrides
-                        WHERE txn_id IN (SELECT txn_id FROM manual_transactions WHERE source_file = ?)
+                        WHERE txn_id IN (SELECT txn_id FROM raw_transactions WHERE source_file = ?)
+                           OR txn_id IN (SELECT txn_id FROM manual_transactions WHERE source_file = ?)
                         """,
-                        [(fn,) for fn in to_delete],
+                        [(fn, fn) for fn in to_delete],
                     )
-                    conn.executemany("DELETE FROM manual_transactions WHERE source_file = ?", [(fn,) for fn in to_delete])
-                    conn.executemany("DELETE FROM statements WHERE source_file = ?", [(fn,) for fn in to_delete])
+                    conn.executemany("DELETE FROM manual_transactions WHERE source_file = ?", params)
+                    conn.executemany("DELETE FROM statement_opening_overrides WHERE source_file = ?", params)
+                    conn.executemany("DELETE FROM excluded_files WHERE source_file = ?", params)
+                    conn.executemany("DELETE FROM tabular_mappings WHERE source_file = ?", params)
+                    conn.executemany("DELETE FROM statements WHERE source_file = ?", params)
         finally:
             conn.close()
 
@@ -726,7 +755,8 @@ class WorkspaceStore:
             except OSError:
                 pass
             return True
-        except Exception:
+        except Exception as exc:
+            logging.warning("Failed to migrate legacy JSON state %s: %s", json_path, exc)
             return False
         finally:
             conn.close()
@@ -1117,7 +1147,9 @@ class WorkspaceStore:
         conn = self._connect()
         try:
             with conn:
-                conn.execute("DELETE FROM categories WHERE code = ? AND is_builtin = 0", (code_u,))
+                cur = conn.execute("DELETE FROM categories WHERE code = ? AND is_builtin = 0", (code_u,))
+                if (cur.rowcount or 0) == 0:
+                    return
                 if target_u and target_u != code_u:
                     conn.execute(
                         "UPDATE party_categories SET category_code = ?, updated_at = ? WHERE category_code = ?",
@@ -1225,20 +1257,24 @@ class WorkspaceStore:
         old_list = sorted({str(n).strip().upper() for n in old_names if str(n).strip() and str(n).strip().upper() != new_u})
         if not old_list or not new_u:
             return 0
-        placeholders = ",".join("?" for _ in old_list)
         now_str = _now_str()
+        total = 0
         conn = self._connect()
         try:
             with conn:
-                cur1 = conn.execute(
-                    f"UPDATE txn_overrides SET party_name = ?, updated_at = ? WHERE party_name IN ({placeholders})",
-                    [new_u, now_str, *old_list],
-                )
-                cur2 = conn.execute(
-                    f"UPDATE manual_transactions SET party_name = ?, updated_at = ? WHERE party_name IN ({placeholders})",
-                    [new_u, now_str, *old_list],
-                )
-                return (cur1.rowcount or 0) + (cur2.rowcount or 0)
+                for i in range(0, len(old_list), 500):
+                    chunk = old_list[i : i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cur1 = conn.execute(
+                        f"UPDATE txn_overrides SET party_name = ?, updated_at = ? WHERE party_name IN ({placeholders})",
+                        [new_u, now_str, *chunk],
+                    )
+                    cur2 = conn.execute(
+                        f"UPDATE manual_transactions SET party_name = ?, updated_at = ? WHERE party_name IN ({placeholders})",
+                        [new_u, now_str, *chunk],
+                    )
+                    total += (cur1.rowcount or 0) + (cur2.rowcount or 0)
+            return total
         finally:
             conn.close()
 
@@ -1358,7 +1394,7 @@ class WorkspaceStore:
                         [cat_u, now_str, *chunk],
                     )
                     conn.execute(
-                        f"UPDATE txn_overrides SET entity_group = ?, updated_at = ? WHERE txn_id IN ({ph})",
+                        f"UPDATE txn_overrides SET entity_group = ?, updated_at = ? WHERE entity_group != '' AND txn_id IN ({ph})",
                         [cat_u, now_str, *chunk],
                     )
                     updated += (c1.rowcount or 0) + (c2.rowcount or 0)
@@ -1411,10 +1447,18 @@ class WorkspaceStore:
                         conn.execute(
                             f"""
                             UPDATE txn_overrides
-                            SET party_name = ?, entity_group = ?, updated_at = ?
-                            WHERE txn_id IN ({ph})
+                            SET party_name = ?, updated_at = ?
+                            WHERE party_name != '' AND txn_id IN ({ph})
                             """,
-                            [party_u, cat_u, now_str, *chunk],
+                            [party_u, now_str, *chunk],
+                        )
+                        conn.execute(
+                            f"""
+                            UPDATE txn_overrides
+                            SET entity_group = ?, updated_at = ?
+                            WHERE entity_group != '' AND txn_id IN ({ph})
+                            """,
+                            [cat_u, now_str, *chunk],
                         )
                     else:
                         c1 = conn.execute(
@@ -1437,7 +1481,7 @@ class WorkspaceStore:
                             f"""
                             UPDATE txn_overrides
                             SET party_name = ?, updated_at = ?
-                            WHERE txn_id IN ({ph})
+                            WHERE party_name != '' AND txn_id IN ({ph})
                             """,
                             [party_u, now_str, *chunk],
                         )

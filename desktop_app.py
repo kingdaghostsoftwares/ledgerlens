@@ -32,6 +32,7 @@ from version import get_version
 
 class _ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
     daemon_threads = True
+    allow_reuse_address = True
 
 
 class _QuietWSGIHandler(WSGIRequestHandler):
@@ -89,6 +90,8 @@ def _run_self_test(port: int, out_path: str | None) -> int:
         import rapidfuzz  # noqa: F401
         import reportlab  # noqa: F401
         import webview  # noqa: F401
+        import parsers.common  # noqa: F401
+        import parsers.router  # noqa: F401
         from parsers.ocr_engine import get_ocr_engine
 
         engine = get_ocr_engine()
@@ -108,7 +111,7 @@ def _run_self_test(port: int, out_path: str | None) -> int:
 
 def main() -> None:
     _ensure_std_streams()
-    parser = argparse.ArgumentParser(description="Standalone Transaction Cleaner Desktop App")
+    parser = argparse.ArgumentParser(description="Standalone LedgerLens Desktop App")
     parser.add_argument("--clean-start", action="store_true", help="Start with empty client list for CA onboarding")
     parser.add_argument("--browser", action="store_true", help="Open in default web browser instead of native window")
     parser.add_argument("--data-dir", default=None)
@@ -161,10 +164,11 @@ def main() -> None:
     if args.self_test:
         exit_code = _run_self_test(port, args.self_test_out)
         srv.shutdown()
+        srv.server_close()
         sys.exit(exit_code)
 
     url = f"http://127.0.0.1:{port}"
-    print(f"Transaction Cleaner running locally at {url}")
+    print(f"LedgerLens running locally at {url}")
 
     if not args.browser:
         try:
@@ -180,6 +184,7 @@ def main() -> None:
             )
             webview.start()
             srv.shutdown()
+            srv.server_close()
             return
         except Exception as exc:
             print(f"Native window unavailable ({exc}); opening browser at {url}")
@@ -190,6 +195,7 @@ def main() -> None:
             time.sleep(1)
     except KeyboardInterrupt:
         srv.shutdown()
+        srv.server_close()
 
 
 if __name__ == "__main__":

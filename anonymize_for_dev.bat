@@ -22,6 +22,12 @@ if /I "%EXT%"==".pdf" (
 )
 
 python "%~dp0anonymize_statement.py" "%INFILE%" --out "%OUTFILE%" --blueprint-txt
+if errorlevel 1 (
+  echo.
+  echo [ERROR] Anonymization failed. No valid output file should be shared.
+  pause
+  exit /b 1
+)
 echo.
 echo Created real anonymized file: "%OUTFILE%"
 echo Inspect it in your PDF viewer before sharing anywhere.

@@ -271,7 +271,10 @@ class TestFederalBankParser(unittest.TestCase):
         self.assertEqual(mb_imps.raw_party, "ANITA SHARMA")
         self.assertEqual(mb_imps.entity_group, "THIRD_PARTY")
 
-        mb_self = classify_transaction(_mk("MB IMPS/P2A/888888888888/SIBL0000578/BRYAN KINGSLEY", w="5000.00"))
+        mb_self = classify_transaction(
+            _mk("MB IMPS/P2A/888888888888/SIBL0000578/JOHN DOE", w="5000.00"),
+            account_holder="JOHN DOE",
+        )
         self.assertEqual(mb_self.entity_group, "SELF_OWN")
 
         pos = classify_transaction(_mk("POS/112233445566/CAFE COFFEE DAY\\SHILLONG/20:51", w="450.00"))
